@@ -2,6 +2,7 @@
 #include "settings.h"
 #define CARPLAY_CONTROLS_CAIRO
 #include "carplay_controls.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,86 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+void settings_clear_hotspot_info(AllPlaySettings *s) {
+    // A deadline denotes a live socket, including fd 0 in a detached view.
+    if (s->hotspot_info.deadline) close(s->hotspot_info.fd);
+    explicit_bzero(&s->hotspot_info, sizeof s->hotspot_info);
+}
+
+static int request_hotspot_info(void) {
+    const char *path = getenv("ALLPLAY_ROOTD_SIM_INFO");
+    if (!path || !*path) path = HOTSPOT_INFO_PATH;
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (*path != '/' || strlen(path) >= sizeof addr.sun_path) return -1;
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct ucred peer;
+    socklen_t size = sizeof peer;
+    uid_t owner = !strcmp(path, HOTSPOT_INFO_PATH) ? 0 : geteuid();
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) ||
+        getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) ||
+        size != sizeof peer || peer.uid != owner) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool valid_hotspot_text(const char *text, size_t capacity) {
+    // Reject invalid UTF-8, control characters and directional overrides.
+    // Ignore edge spaces only for validation. Render the original verbatim.
+    if (!memchr(text, 0, capacity)) return false;
+    text += strspn(text, " ");
+    size_t n = strlen(text);
+    while (n && text[n-1] == ' ') --n;
+    char clean[sizeof ((HotspotInfo *)0)->password];
+    bool valid = device_copy_name(clean, sizeof clean, text) && strlen(clean) == n &&
+                 !memcmp(clean, text, n);
+    explicit_bzero(clean, sizeof clean);
+    return valid;
+}
+
+// One private packet per request. Poll alongside the regular 250 ms state
+// refresh so the settings page never waits for rootd or the radio service.
+static bool refresh_hotspot_info(AllPlaySettings *s, long long now) {
+    bool visible = s->hotspot_info.value.ssid[0] != 0;
+    if (!s->open || s->search.phones.adapter[0] || s->confirm_id[0] ||
+        s->sim_share.state <= 0 || s->sim_share.wait_until || !s->hotspot.on ||
+        s->hotspot.pending || s->hotspot.unknown || s->hotspot.wait_until ||
+        s->radios.wifi != WIFI_READY || !hotspot_valid(&s->network)) {
+        settings_clear_hotspot_info(s);
+        return visible;
+    }
+    if (!s->hotspot_info.deadline) {
+        if (now < s->hotspot_info.next_request) return false;
+        int fd = request_hotspot_info();
+        if (fd >= 0) {
+            s->hotspot_info.fd = fd;
+            s->hotspot_info.deadline = now + 3000;
+            return false;
+        }
+    } else if (now < s->hotspot_info.deadline) {
+        HotspotInfo next;
+        ssize_t n = recv(s->hotspot_info.fd, &next, sizeof next, MSG_TRUNC | MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+        bool valid = n == sizeof next && valid_hotspot_text(next.ssid, sizeof next.ssid) &&
+                     valid_hotspot_text(next.password, sizeof next.password);
+        if (valid) {
+            bool changed = memcmp(&s->hotspot_info.value, &next, sizeof next) != 0;
+            settings_clear_hotspot_info(s);
+            s->hotspot_info.value = next;
+            s->hotspot_info.next_request = now + 5000;
+            explicit_bzero(&next, sizeof next);
+            return changed;
+        }
+        explicit_bzero(&next, sizeof next);
+    }
+    settings_clear_hotspot_info(s);
+    s->hotspot_info.next_request = now + 3000;
+    return visible;
+}
+
 static void toggle(SettingsSwitch *s, const char *name) {
     s->on = !s->on;
     if (!s->on) s->starting = false;
@@ -70,6 +151,23 @@ static bool sync_switch(SettingsSwitch *s, int actual, unsigned mask, unsigned b
     return changed;
 }
 
+// Never show an optimistic change. In particular, a transition from waiting
+// for the hotspot to active does not acknowledge a pending request to stop.
+static bool sync_confirmed(ConfirmedSwitch *s, int state, long long now) {
+    bool changed = s->state != state;
+    if (changed && (s->state <= 0 || state <= 0)) {
+        s->wait_until = 0;
+        s->error = NULL;
+    }
+    s->state = state;
+    if (s->wait_until && now >= s->wait_until) {
+        s->wait_until = 0;
+        s->error = "确认超时，请重试";
+        changed = true;
+    }
+    return changed;
+}
+
 static bool refresh_switches(AllPlaySettings *s, long long now) {
     // Each snapshot is atomically replaced in /run. Reopen it to follow
     // restarts and changes made outside the settings page.
@@ -81,29 +179,21 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
         const char *path = getenv("ALLPLAY_ROOTD_HOTSPOT");
         if (!hotspot_read(path && *path ? path : HOTSPOT_PATH, &network)) network = (Hotspot){0};
     }
+    bool new_network = !hotspot_equal(&s->network, &network);
+    if (new_network) settings_clear_hotspot_info(s);
     bool changed = s->radios.hci != next.radios.hci || s->radios.role != next.radios.role ||
-                   s->radios.wifi != next.radios.wifi || !hotspot_equal(&s->network, &network);
+                   s->radios.wifi != next.radios.wifi || new_network;
     s->radios = next.radios;
     s->network = network;
-    // Keep the switch at the last confirmed position until rootd publishes
-    // the opposite value. A missing or older snapshot cannot confirm either.
-    bool known = available && next.va_block >= 0;
-    bool blocked = known && next.va_block == 1;
-    if (s->va_block.available != known || s->va_block.on != blocked) {
-        s->va_block.available = known;
-        s->va_block.on = blocked;
-        s->va_block.wait_until = 0;
-        s->va_block.error = NULL;
+    if (sync_confirmed(&s->va_block, available ? next.va_block : -1, now)) changed = true;
+    if (sync_confirmed(&s->sim_share, available ? next.sim_share : SIM_SHARE_UNAVAILABLE, now))
         changed = true;
-    } else if (s->va_block.wait_until && now >= s->va_block.wait_until) {
-        s->va_block.wait_until = 0;
-        s->va_block.error = "确认超时，请重试";
-        changed = true;
+    if (available) {
+        if (sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now)) changed = true;
+        if (sync_switch(&s->hotspot, next.hotspot, next.pending, 2, now)) changed = true;
     }
-    if (!available) return changed;
-    bool bt_changed = sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now);
-    bool hotspot_changed = sync_switch(&s->hotspot, next.hotspot, next.pending, 2, now);
-    return changed || bt_changed || hotspot_changed;
+    if (refresh_hotspot_info(s, now)) changed = true;
+    return changed;
 }
 
 enum {
@@ -112,6 +202,7 @@ enum {
     SWITCH_X = PAGE_W - 150, STATS_X = SWITCH_X - 178,
     FIRST_Y = 246, ROW_H = 114, DEVICES_Y = 468, LIST_Y = 518,
     DEVICE_ROW_H = 88, ADVANCED_HEADER_H = 64, ADVANCED_ROW_H = 80,
+    HOTSPOT_INFO_H = 64,
     DELAY_STEP = 90, DELAY_X = SWITCH_X - DELAY_STEP,
     BOTTOM_PAD = 14,
     PAGE_H = LIST_Y + SETTINGS_ROWS * DEVICE_ROW_H + ADVANCED_HEADER_H + ADVANCED_ROW_H + BOTTOM_PAD,
@@ -152,14 +243,18 @@ static int advanced_top(const AllPlaySettings *s) {
     return LIST_Y + device_rows(s) * DEVICE_ROW_H + ADVANCED_HEADER_H;
 }
 
+static int hotspot_info_height(const AllPlaySettings *s) {
+    return s->hotspot_info.value.ssid[0] ? HOTSPOT_INFO_H : 0;
+}
+
 static int advanced_height(const AllPlaySettings *s) {
-    return ADVANCED_ROW_H * (s->native ? 3 : 1);
+    return ADVANCED_ROW_H * (s->native ? 4 : 2) + hotspot_info_height(s);
 }
 
 // The original settings page defines the initial scale and top inset.
 // New rows extend below it without shrinking controls on a short display.
 static int scroll_limit(const AllPlaySettings *s, int w, int h) {
-    if (!s->open || !s->native || searching(s)) return 0;
+    if (!s->open || searching(s)) return 0;
     double scale = page_scale(w, h);
     int bottom = advanced_top(s) + advanced_height(s) + BOTTOM_PAD;
     double overflow = (h - PAGE_H * scale) / 2 + bottom * scale - h;
@@ -339,15 +434,20 @@ static SettingsAction width_action(unsigned flags) {
     return flags & ALLPLAY_CAN_EXPAND ? SETTINGS_EXPAND : SETTINGS_DISABLED;
 }
 
-static SettingsAction va_block_action(const AllPlaySettings *s) {
-    if (!s->va_block.available || s->va_block.wait_until) return SETTINGS_DISABLED;
+static SettingsAction confirmed_action(const AllPlaySettings *s, bool sim) {
+    const ConfirmedSwitch *control = sim ? &s->sim_share : &s->va_block;
+    if (control->state < 0 || control->wait_until) return SETTINGS_DISABLED;
     // A change between press and release invalidates the original gesture.
-    return s->va_block.on ? SETTINGS_VA_BLOCK_OFF : SETTINGS_VA_BLOCK_ON;
+    if (sim) return control->state ? SETTINGS_SIM_SHARE_OFF : SETTINGS_SIM_SHARE_ON;
+    return control->state ? SETTINGS_VA_BLOCK_OFF : SETTINGS_VA_BLOCK_ON;
 }
 
 static SettingsAction advanced_action(const AllPlaySettings *s, double x, double y) {
-    if (y < ADVANCED_ROW_H) return va_block_action(s);
-    if (y < 2 * ADVANCED_ROW_H) return SETTINGS_AUTO_RESTORE;
+    if (y < ADVANCED_ROW_H) return confirmed_action(s, false);
+    if (y < 2 * ADVANCED_ROW_H) return confirmed_action(s, true);
+    y -= hotspot_info_height(s);
+    if (y < 2 * ADVANCED_ROW_H) return SETTINGS_DISABLED;
+    if (y < 3 * ADVANCED_ROW_H) return SETTINGS_AUTO_RESTORE;
     x -= DELAY_X;
     if (x >= -3*DELAY_STEP/2 && x < -DELAY_STEP/2 && s->restore_seconds > ALLPLAY_RESTORE_MIN_SECONDS)
         return SETTINGS_DELAY_DECREASE;
@@ -432,6 +532,7 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         if (action == SETTINGS_DISCOVER) {
             if (searching(s)) return;
             if (ask_allplay_rootd("discover", s->devices.adapter)) {
+                settings_clear_hotspot_info(s);
                 s->scroll_y = 0;
                 strcpy(s->search.phones.adapter, s->devices.adapter);
                 s->search.hci = s->radios.hci;
@@ -463,25 +564,30 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         size_t index = s->page * SETTINGS_ROWS + row;
         if (index >= s->devices.count || s->confirm_id[0]) return;
         const PairedDevice *d = &s->devices.items[index];
-        if (forget && can_forget(d)) strcpy(s->confirm_id, d->id);
-        else if (!forget && can_connect(s, d)) device_request(s, d, false);
+        if (forget && can_forget(d)) {
+            settings_clear_hotspot_info(s);
+            strcpy(s->confirm_id, d->id);
+        } else if (!forget && can_connect(s, d)) device_request(s, d, false);
         return;
     }
     switch (action) {
     case SETTINGS_OPEN:
+        s->open = true;
         s->next_refresh = 0;
         settings_refresh(s);
         s->confirm_id[0] = 0;
         s->notice = NULL;
         s->page = 0;
         s->scroll_y = 0;
-        s->open = true;
         break;
     case SETTINGS_CANCEL_SEARCH: end_search(s, true); break;
     case SETTINGS_BACK:
         s->scroll_y = 0;
         if (searching(s)) end_search(s, true);
-        else s->open = false;
+        else {
+            settings_clear_hotspot_info(s);
+            s->open = false;
+        }
         break;
     case SETTINGS_STATS: s->show_stats = !s->show_stats; break;
     case SETTINGS_BLUETOOTH:
@@ -489,6 +595,7 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         toggle(&s->bluetooth, "bluetooth");
         break;
     case SETTINGS_HOTSPOT:
+        settings_clear_hotspot_info(s);
         toggle(&s->hotspot, "hotspot");
         break;
     case SETTINGS_AUTO_RESTORE:
@@ -502,14 +609,19 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
             ++s->restore_seconds;
         break;
     case SETTINGS_VA_BLOCK_ON:
-    case SETTINGS_VA_BLOCK_OFF: {
+    case SETTINGS_VA_BLOCK_OFF:
+    case SETTINGS_SIM_SHARE_ON:
+    case SETTINGS_SIM_SHARE_OFF: {
         if (!s->open || searching(s) || s->confirm_id[0]) break;
         long long now = now_ms();
         refresh_switches(s, now);
-        if (action != va_block_action(s)) break;
-        bool sent = ask_allplay_rootd("va-block", action == SETTINGS_VA_BLOCK_ON ? "on" : "off");
-        s->va_block.wait_until = sent ? now + 3000 : 0;
-        s->va_block.error = sent ? NULL : "发送失败，请重试";
+        bool sim = action == SETTINGS_SIM_SHARE_ON || action == SETTINGS_SIM_SHARE_OFF;
+        if (action != confirmed_action(s, sim)) break;
+        ConfirmedSwitch *control = sim ? &s->sim_share : &s->va_block;
+        bool sent = ask_allplay_rootd(sim ? "sim-share" : "va-block", control->state ? "off" : "on");
+        if (sim && sent) settings_clear_hotspot_info(s);
+        control->wait_until = sent ? now + 3000 : 0;
+        control->error = sent ? NULL : "发送失败，请重试";
         break;
     }
     case SETTINGS_PREVIOUS: if (s->page) --s->page; break;
@@ -848,6 +960,19 @@ static void begin_advanced_icon(cairo_t *c, int y) {
     cairo_set_line_width(c, 3);
 }
 
+static void draw_confirmed_switch(cairo_t *c, int y, const ConfirmedSwitch *control) {
+    if (control->state < 0) {
+        color(c, MUTED);
+        carplay_label(c, "不可用", SWITCH_X, y, 22, false);
+        return;
+    }
+    if (control->wait_until)
+        label(c, "切换中", SWITCH_X - 154, y, 22, false, SECONDARY);
+    else if (control->error)
+        label(c, control->error, SWITCH_X - 230, y, 21, false, FAILED);
+    draw_switch(c, y, control->state > 0);
+}
+
 static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
     begin_advanced_icon(c, y);
     cairo_move_to(c, 0, -18);
@@ -860,16 +985,57 @@ static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
     cairo_stroke(c);
     cairo_restore(c);
     label(c, "屏蔽 OTA 更新", 188, y, 30, true, INK);
-    if (!s->va_block.available) {
-        color(c, MUTED);
-        carplay_label(c, "不可用", SWITCH_X, y, 22, false);
-        return;
+    draw_confirmed_switch(c, y, &s->va_block);
+}
+
+static void hotspot_detail(cairo_t *c, int y, const char *title, const char *value) {
+    label(c, title, 188, y, 21, false, SECONDARY);
+    // The preceding label selected the same typeface and size. Fit even
+    // a 64-character value without ellipsis or a formatted password copy.
+    cairo_text_extents_t ext;
+    cairo_text_extents(c, value, &ext);
+    double width = ext.x_bearing + ext.width;
+    double room = PAGE_W - MARGIN - 40 - 300;
+    cairo_save(c);
+    cairo_translate(c, 300, y);
+    if (width > room) cairo_scale(c, room / width, 1);
+    label(c, value, 0, 0, 21, false, INK);
+    cairo_restore(c);
+}
+
+static void draw_sim_share(cairo_t *c, const AllPlaySettings *s, int y) {
+    begin_advanced_icon(c, y);
+    cairo_move_to(c, -14, -18);
+    cairo_line_to(c, 4, -18);
+    cairo_line_to(c, 14, -8);
+    cairo_line_to(c, 14, 18);
+    cairo_line_to(c, -14, 18);
+    cairo_close_path(c);
+    cairo_stroke(c);
+    carplay_rounded(c, 0, 4, 15, 14, 3);
+    cairo_move_to(c, 0, -3);
+    cairo_line_to(c, 0, 11);
+    cairo_stroke(c);
+    cairo_restore(c);
+    label(c, "热点共享 SIM 流量", 188, y-15, 28, true, INK);
+    label(c, "连接热点的设备上网时会消耗车载流量", 188, y+18, 21, false, SECONDARY);
+    if (hotspot_info_height(s)) {
+        hotspot_detail(c, y+51, "热点名称", s->hotspot_info.value.ssid);
+        hotspot_detail(c, y+82, "热点密码", s->hotspot_info.value.password);
     }
-    if (s->va_block.wait_until)
-        label(c, "切换中", SWITCH_X - 154, y, 22, false, SECONDARY);
-    else if (s->va_block.error)
-        label(c, s->va_block.error, SWITCH_X - 230, y, 21, false, FAILED);
-    draw_switch(c, y, s->va_block.on);
+    draw_confirmed_switch(c, y, &s->sim_share);
+    if (s->sim_share.wait_until || s->sim_share.error) return;
+    const char *status;
+    unsigned tint = PENDING;
+    switch (s->sim_share.state) {
+    case SIM_SHARE_WAIT_AP: status = "等待热点"; break;
+    case SIM_SHARE_WAIT_CELL: status = "等待蜂窝网络"; break;
+    case SIM_SHARE_ACTIVE: status = "共享中"; tint = CONNECTED; break;
+    case SIM_SHARE_ERROR: status = "配置异常"; tint = FAILED; break;
+    default: return;
+    }
+    disc(c, SWITCH_X - 222, y, 5, tint);
+    label(c, status, SWITCH_X - 206, y, 22, false, tint == FAILED ? FAILED : SECONDARY);
 }
 
 static void draw_auto_restore(cairo_t *c, const AllPlaySettings *s, int y) {
@@ -924,8 +1090,11 @@ static void advanced_settings(cairo_t *c, const AllPlaySettings *s) {
     carplay_rounded(c, PAGE_W/2, top + height/2, PAGE_W - 2*MARGIN, height, 28);
     cairo_fill(c);
     draw_va_block(c, s, top + ADVANCED_ROW_H/2);
-    if (!s->native) return;
     top += ADVANCED_ROW_H;
+    divider(c, top);
+    draw_sim_share(c, s, top + ADVANCED_ROW_H/2);
+    if (!s->native) return;
+    top += ADVANCED_ROW_H + hotspot_info_height(s);
     divider(c, top);
     draw_auto_restore(c, s, top + ADVANCED_ROW_H/2);
     top += ADVANCED_ROW_H;

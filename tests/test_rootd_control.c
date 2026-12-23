@@ -1,4 +1,4 @@
-// Private Linux datagrams and inert receiver callbacks only.
+// Private Linux sockets and inert receiver callbacks only.
 #define _GNU_SOURCE
 #include "rootd_control.h"
 #include "rootd_iap2.h"
@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -82,6 +84,57 @@ static void send_ready_from_other_pid(int sender) {
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+static void check_info_peer(int listener, const struct sockaddr_un *addr, bool allowed) {
+    int client = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    CHECK(client >= 0 && !connect(client, (const struct sockaddr *)addr, sizeof *addr));
+    int peer = rootd_control_info_accept(listener);
+    if (allowed) {
+        CHECK(peer >= 0 && (fcntl(peer, F_GETFL) & O_NONBLOCK));
+        CHECK(fcntl(peer, F_GETFD) & FD_CLOEXEC);
+        close(peer);
+    } else {
+        CHECK(peer == -1 && errno == EACCES);
+    }
+    char byte;
+    CHECK(recv(client, &byte, 1, MSG_DONTWAIT) == 0);
+    close(client);
+}
+
+static void test_info_socket(int fd) {
+    char dir[] = "/tmp/allplay-control-XXXXXX";
+    CHECK(mkdtemp(dir));
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s/info", dir);
+    const char *path = addr.sun_path;
+    CHECK(!symlink(SELF, path));
+    CHECK(rootd_control_info_listen(path, getgid()) == -1 && errno == EEXIST);
+    struct stat st;
+    CHECK(!lstat(path, &st) && S_ISLNK(st.st_mode) && !unlink(path));
+    int listener = rootd_control_info_listen(path, getgid());
+    CHECK(listener >= 0);
+    close(listener); // Simulate a daemon exit before unlink.
+    listener = rootd_control_info_listen(path, getgid());
+    CHECK(listener >= 0 && (fcntl(listener, F_GETFL) & O_NONBLOCK));
+    CHECK(fcntl(listener, F_GETFD) & FD_CLOEXEC);
+    CHECK(!lstat(path, &st) && S_ISSOCK(st.st_mode) && st.st_gid == getgid());
+    CHECK((st.st_mode & 0777) == 0660);
+    CHECK(rootd_control_info_accept(listener) == -1 && errno == EAGAIN);
+
+    CHECK(rootd_control_start(fd, getuid(), SELF, SELF, NULL) >= 0);
+    check_info_peer(listener, &addr, true);
+    rootd_control_stop();
+    check_info_peer(listener, &addr, false);
+    // Even root cannot stand in for the viewer with a different executable or UID.
+    CHECK(rootd_control_start(fd, getuid(), SELF, "/bin/sh", NULL) >= 0);
+    check_info_peer(listener, &addr, false);
+    rootd_control_stop();
+    CHECK(rootd_control_start(fd, getuid() ? 0 : 1, SELF, SELF, NULL) >= 0);
+    check_info_peer(listener, &addr, false);
+    rootd_control_stop();
+    close(listener);
+    CHECK(!unlink(path) && !rmdir(dir));
+}
+
 int main(void) {
     alarm(15);
     int pair[2], yes = 1;
@@ -104,6 +157,10 @@ int main(void) {
     submit(sender, "va-block 1");
     submit(sender, "va-block on example.com");
     submit(sender, "va-block off\nva-block on");
+    submit(sender, "sim-share");
+    submit(sender, "sim-share true");
+    submit(sender, "sim-share on eth0.2");
+    submit(sender, "sim-share off\nsim-share on");
     const char bad_block[] = "va-block on\0extra";
     CHECK(send(sender, bad_block, sizeof bad_block, 0) == sizeof bad_block);
     const char embedded[] = "bluetooth on\0extra";
@@ -146,44 +203,58 @@ int main(void) {
     CHECK(!rootd_control_device(&command) && !rootd_control_pending() && !atomic_load(&pauses));
     CHECK(!rootd_control_pair(&pairing) && pairing.action == PAIR_NONE);
     CHECK(rootd_control_take_va_block() == -1);
+    CHECK(rootd_control_take_sim_share() == -1);
 
-    // This switch is independent of Bluetooth and hotspot readiness.
+    // Advanced switches are independent of Bluetooth and hotspot readiness.
     submit(sender, "va-block on\n");
     CHECK(take_wake(wake) == 1 && !rootd_control_pending() && !atomic_load(&pauses));
     CHECK(rootd_control_take_va_block() == 1 && rootd_control_take_va_block() == -1);
+    submit(sender, "sim-share on\n");
+    CHECK(take_wake(wake) == 1 && !rootd_control_pending() && !atomic_load(&pauses));
+    CHECK(rootd_control_take_sim_share() == 1 && rootd_control_take_sim_share() == -1);
 
     // Simulate the main thread waiting on ConnMan. All heartbeats still
     // arrive and a burst of requests leaves only the last of each switch.
     submit(sender, "bluetooth on\n");
     submit(sender, "hotspot off");
     submit(sender, "va-block on");
+    submit(sender, "sim-share on");
     for (int i = 0; i < 128; ++i) submit(sender, "rx connecting");
     submit(sender, " \tbluetooth off\r\n");
     submit(sender, "hotspot on");
+    submit(sender, "sim-share off");
     submit(sender, "va-block off");
     submit(sender, "rx active");
     wait_beats(131, RX_ACTIVE);
     CHECK(atomic_load(&confirmations) == 1);
-    CHECK(take_wake(wake) == 6 && atomic_load(&pauses) == 4);
+    CHECK(take_wake(wake) == 8 && atomic_load(&pauses) == 4);
     CHECK(rootd_control_pending() == 3 && rootd_control_take(true) == 0);
     CHECK(rootd_control_pending() == 2 && rootd_control_take(false) == 1);
     CHECK(!rootd_control_pending() && rootd_control_take(false) == -1);
     CHECK(rootd_control_take_va_block() == 0 && rootd_control_take_va_block() == -1);
+    CHECK(rootd_control_take_sim_share() == 0 && rootd_control_take_sim_share() == -1);
     submit(sender, "rx stopped");
     submit(sender, "rx inputs ready");
     submit(sender, "rx idle");
     submit(sender, "rx inputs waiting");
     submit(sender, PAIR PHONE);
     submit(sender, "va-block on");
+    submit(sender, "sim-share on");
     submit(sender, "rx active");
     wait_beats(134, RX_ACTIVE);
     CHECK(atomic_load(&live_pid) == getpid());
     CHECK(atomic_load(&confirmations) == 1);
-    CHECK(take_wake(wake) == 2);
+    CHECK(take_wake(wake) == 3);
 
-    // Both commands precede the last heartbeat and must expire by the
-    // time the reader stops reporting a live PID.
-    for (int i = 0; i < 400 && atomic_load(&live_pid); ++i) usleep(20000);
+    // While the receiver lease runs out, simulate two slow main-loop turns.
+    // Enabling sharing expires after three seconds, disabling it never does.
+    sleep(3);
+    CHECK(rootd_control_take_sim_share() == -1);
+    submit(sender, "sim-share off");
+    CHECK(take_wake(wake) == 1);
+    sleep(3);
+    CHECK(rootd_control_take_sim_share() == 0);
+    for (int i = 0; i < 100 && atomic_load(&live_pid); ++i) usleep(20000);
     CHECK(!atomic_load(&live_pid));
     CHECK(rootd_control_take_va_block() == -1);
     CHECK(!rootd_control_pair(&pairing) && pairing.action == PAIR_NONE);
@@ -241,11 +312,14 @@ int main(void) {
     CHECK(take_wake(wake) == 1 && rootd_control_pending() == 1);
     submit(sender, "va-block on");
     CHECK(take_wake(wake) == 1 && rootd_control_pending() == 1);
+    submit(sender, "sim-share on");
+    CHECK(take_wake(wake) == 1 && rootd_control_pending() == 1);
     rootd_control_stop();
     rootd_control_stop();
     CHECK(fcntl(wake, F_GETFD) == -1 && errno == EBADF);
     CHECK(fcntl(fd, F_GETFD) >= 0 && !rootd_control_pending() && !rootd_control_device(&command));
     CHECK(rootd_control_take_va_block() == -1);
+    CHECK(rootd_control_take_sim_share() == -1);
     CHECK(!rootd_control_pair(&pairing));
 
     // UID alone cannot authenticate either the viewer or the receiver.
@@ -263,16 +337,18 @@ int main(void) {
     CHECK(rootd_control_take(false) == 1 && !rootd_control_device(&command));
     CHECK(!rootd_control_pair(&pairing));
     rootd_control_stop();
-    // A matching UID with a different executable cannot change the VA block.
+    // A matching UID with a different executable cannot change advanced settings.
     // Root is allowed even when it isn't the viewer.
     wake = rootd_control_start(fd, getuid(), SELF, "/proc/self/status", NULL);
     CHECK(wake >= 0);
     previous = atomic_load(&beats);
     submit(sender, "va-block on");
+    submit(sender, "sim-share on");
     submit(sender, "rx idle");
     wait_beats(previous + 1, RX_IDLE);
     CHECK(rootd_control_take_va_block() == (getuid() == 0 ? 1 : -1));
-    if (getuid() == 0) CHECK(take_wake(wake) == 1);
+    CHECK(rootd_control_take_sim_share() == (getuid() == 0 ? 1 : -1));
+    if (getuid() == 0) CHECK(take_wake(wake) == 2);
     else {
         struct pollfd p = {wake, POLLIN, 0};
         CHECK(poll(&p, 1, 0) == 0);
@@ -289,6 +365,7 @@ int main(void) {
         submit(sender, PAIR PHONE);
         submit(sender, CANCEL);
         submit(sender, "va-block on");
+        submit(sender, "sim-share on");
         for (int i = 0; i < 128; ++i) {
             submit(sender, "rx idle");
             submit(sender, "bluetooth on");
@@ -296,9 +373,11 @@ int main(void) {
         struct pollfd p = {wake, POLLIN, 0};
         CHECK(poll(&p, 1, 25) == 0 && !rootd_control_device(&command) && !rootd_control_pair(&pairing));
         CHECK(rootd_control_take_va_block() == -1);
+        CHECK(rootd_control_take_sim_share() == -1);
         rootd_control_stop();
         CHECK(atomic_load(&beats) == previous + 1 && atomic_load(&pauses) == 6);
     }
+    test_info_socket(fd);
     close(sender);
     close(fd);
     puts("PASS control credentials, input reports, receiver leases, viewer actions, coalescing and shutdown");

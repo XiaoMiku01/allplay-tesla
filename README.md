@@ -106,6 +106,8 @@ cmake --install build/release --prefix dist/allplay-tesla
 
 以后只要这两个开关开着，已配对的 iPhone 靠近时会自动连接。
 
+如需共享车载流量，在「高级功能」中打开「热点共享 SIM 流量」（默认关闭），开关下方会显示热点名称和密码。
+
 ### 在 B 站等 App 中使用 TV 投屏
 
 1. 保持 P 挡、车速为零、无线 CarPlay 已连接，并让车机的 AllPlay 界面保持可见。

@@ -15,6 +15,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,8 +26,8 @@ static char *receiver_path, *view_path;
 static pthread_mutex_t device_lock = PTHREAD_MUTEX_INITIALIZER;
 static DeviceCommand device;
 static PairCommand pairing;
-static time_t device_expires, pair_expires, va_expires;
-static int va_block = -1;
+static time_t device_expires, pair_expires, va_expires, share_expires;
+static int va_block = -1, sim_share = -1;
 enum { COMMAND_SECONDS = 6 };
 static pid_t current;
 static time_t last_heartbeat;
@@ -42,6 +43,46 @@ static bool is_program(pid_t pid, const char *program) {
     snprintf(path, sizeof path, "/proc/%ld/exe", (long)pid);
     return pid > 0 && !stat(program, &expected) && !stat(path, &sender) &&
            expected.st_ino == sender.st_ino && expected.st_dev == sender.st_dev;
+}
+
+int rootd_control_info_listen(const char *path, gid_t group) {
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (!path || path[0] != '/' || group == (gid_t)-1) { errno = EINVAL; return -1; }
+    if (strlen(path) >= sizeof addr.sun_path) { errno = ENAMETOOLONG; return -1; }
+    strcpy(addr.sun_path, path);
+
+    // The daemon lock excludes a live predecessor. Only replace our own
+    // stale socket, never a symlink or unrelated file.
+    struct stat st;
+    if (!lstat(path, &st)) {
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) { errno = EEXIST; return -1; }
+        if (unlink(path)) return -1;
+    } else if (errno != ENOENT) return -1;
+
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    // Set permissions before listen without changing the daemon's shared umask.
+    bool bound = !bind(fd, (struct sockaddr *)&addr, sizeof addr);
+    if (bound && !chown(path, (uid_t)-1, group) && !chmod(path, 0660) && !listen(fd, 4))
+        return fd;
+    int err = errno;
+    close(fd);
+    if (bound) unlink(path);
+    errno = err;
+    return -1;
+}
+
+int rootd_control_info_accept(int listener) {
+    int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) return -1;
+    struct ucred peer;
+    socklen_t len = sizeof peer;
+    if (wake >= 0 && viewer != (uid_t)-1 &&
+        !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) && len == sizeof peer &&
+        peer.uid == viewer && is_program(peer.pid, view_path)) return fd;
+    close(fd);
+    errno = EACCES;
+    return -1;
 }
 
 static void heartbeat(const char *line, pid_t pid, bool *confirmed) {
@@ -190,12 +231,18 @@ static void receive_one(bool *confirmed) {
         request_pair(PAIR_CANCEL, cmd + 7, cred.pid);
         return;
     }
-    if (!strcmp(cmd, "va-block on") || !strcmp(cmd, "va-block off")) {
+    bool share = !strcmp(cmd, "sim-share on") || !strcmp(cmd, "sim-share off");
+    if (share || !strcmp(cmd, "va-block on") || !strcmp(cmd, "va-block off")) {
         if (cred.uid != 0 && !is_program(cred.pid, view_path)) return;
         // Do not apply a stale tap after a slow ConnMan operation.
         pthread_mutex_lock(&device_lock);
-        va_block = !strcmp(cmd, "va-block on");
-        va_expires = seconds_now() + 3;
+        if (share) {
+            sim_share = !strcmp(cmd, "sim-share on");
+            share_expires = seconds_now() + 3;
+        } else {
+            va_block = !strcmp(cmd, "va-block on");
+            va_expires = seconds_now() + 3;
+        }
         pthread_mutex_unlock(&device_lock);
         notify(wake);
         return;
@@ -270,6 +317,15 @@ int rootd_control_take_va_block(void) {
     return value;
 }
 
+int rootd_control_take_sim_share(void) {
+    pthread_mutex_lock(&device_lock);
+    // A request to stop using cellular data must survive a busy main loop.
+    int value = sim_share == 1 && seconds_now() >= share_expires ? -1 : sim_share;
+    sim_share = -1;
+    pthread_mutex_unlock(&device_lock);
+    return value;
+}
+
 unsigned rootd_control_pending(void) {
     return (atomic_load(&bluetooth) >= 0 ? 1u : 0u) |
            (atomic_load(&hotspot) >= 0 ? 2u : 0u);
@@ -291,4 +347,5 @@ void rootd_control_stop(void) {
     atomic_store(&bluetooth, -1);
     atomic_store(&hotspot, -1);
     va_block = -1;
+    sim_share = -1;
 }

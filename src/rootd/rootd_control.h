@@ -28,12 +28,18 @@ typedef void (*InputPeersTick)(const char *receiver_path, uid_t user, pid_t live
 // binding it. Poll and read the returned eventfd before taking commands.
 int rootd_control_start(int fd, uid_t uid, const char *receiver_path, const char *view_path,
                         InputPeersTick tick);
+// Main thread only. The caller holds the daemon lock, owns the socket path
+// in a trusted directory and closes both listener and accepted descriptors.
+int rootd_control_info_listen(const char *path, gid_t group);
+// Only the configured viewer UID and executable may receive a reply.
+int rootd_control_info_accept(int listener);
 bool rootd_control_device(DeviceCommand *command);
 bool rootd_control_pair(PairCommand *out);
 // Each switch retains only its latest request. -1 means no new request.
 int rootd_control_take(bool bluetooth);
-// A VA block request wakes the consumer without pausing radio reconnection.
+// Advanced switches wake the consumer without pausing radio reconnection.
 int rootd_control_take_va_block(void);
+int rootd_control_take_sim_share(void);
 unsigned rootd_control_pending(void); // bit 0 Bluetooth, bit 1 hotspot
 void rootd_control_stop(void);
 

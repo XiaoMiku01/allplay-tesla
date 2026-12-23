@@ -2,54 +2,9 @@
 // global INPUT/OUTPUT rule when the firmware has no dedicated hotspot chain.
 #define _GNU_SOURCE
 #include "rootd_firewall.h"
-#include <errno.h>
-#include <fcntl.h>
+#include "rootd_net.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-#ifdef ROOTD_FIREWALL_TEST
-extern int firewall_exec(const char *const args[], char *output, size_t cap);
-#else
-static int firewall_exec(const char *const args[], char *output, size_t cap) {
-    // No shell expansion. Bound the xtables lock wait and discard diagnostics.
-    const char *argv[32] = {"/usr/sbin/iptables", "--wait", "1"};
-    for (size_t i = 0; args[i]; ++i) {
-        if (i + 4 >= sizeof argv / sizeof *argv) return -1;
-        argv[3 + i] = args[i];
-    }
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC)) return -1;
-    pid_t pid = fork();
-    if (!pid) {
-        int nullfd = open("/dev/null", O_RDWR);
-        if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0 || dup2(nullfd, STDERR_FILENO) < 0 ||
-            dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        execv(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    close(fds[1]);
-    size_t used = 0;
-    bool ok = pid > 0;
-    while (ok && output) {
-        ssize_t n = read(fds[0], output + used, cap - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = !n; break; }
-        used += (size_t)n;
-        if (used == cap) ok = false; // Reject truncated listings.
-    }
-    close(fds[0]);
-    if (pid < 0) return -1;
-    int status;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) return -1;
-    if (!ok || !WIFEXITED(status)) return -1;
-    if (output) output[used] = 0;
-    return WEXITSTATUS(status);
-}
-#endif
 
 typedef struct {
     Hotspot link;

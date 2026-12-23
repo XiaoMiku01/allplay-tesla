@@ -12,6 +12,6 @@ foreach(target IN ITEMS rootd-iap2 rootd-devices rootd-adapter rootd-bluetooth)
 endforeach()
 
 add_executable(allplay-rootd allplay_rootd.c rootd_state.c rootd_control.c rootd_domain.c
-    rootd_input_peers.c rootd_restore.c rootd_wifi.c rootd_firewall.c)
+    rootd_input_peers.c rootd_restore.c rootd_wifi.c rootd_firewall.c rootd_net.c rootd_sim_share.c)
 target_link_libraries(allplay-rootd PRIVATE rootd-adapter rootd-bluetooth OpenSSL::Crypto
     allplay_appbox_offsets)

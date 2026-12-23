@@ -2,8 +2,8 @@
 //
 // carplay-view runs as the unprivileged tesla user.  It sends one datagram per
 // switch change to /run/allplay-rootd.sock; this daemon (started as root by
-// restart_media.sh) manages Bluetooth advertising, Wi-Fi SoftAP and an
-// optional single-host resolution override.
+// restart_media.sh) manages Bluetooth advertising, Wi-Fi SoftAP, optional
+// cellular sharing and a single-host resolution override.
 //
 // CarPlay Bluetooth advertising is the sequence verified on 200.11:
 //   1. select and power a BR/EDR controller and clear BlueZ's 180-second discoverable timeout
@@ -27,6 +27,8 @@
 #include "rootd_state.h"
 #include "rootd_wifi.h"
 #include "rootd_firewall.h"
+#include "rootd_sim_share.h"
+#include "hotspot_info.h"
 #include "rootd_control.h"
 #include "rootd_discovery.h"
 #include "rootd_domain.h"
@@ -79,6 +81,9 @@ static RootdRadios radios = {.hci = HCI_UNKNOWN};
 static gid_t viewer_group;
 static uid_t viewer_uid;
 static Hotspot hotspot;
+static bool share_requested;
+static SimShareState share_state = SIM_SHARE_OFF;
+static int info_listener = -1;
 static bool handoff_ready;
 static char failed_adapter[18];
 // A radio may already be in use by the vehicle when CarPlay starts.
@@ -96,7 +101,7 @@ static long long next_switch_check;
 static int actual_bt = -1, actual_hotspot = -1;
 
 static void publish_switches(int bluetooth, unsigned pending) {
-    rootd_state_publish(bluetooth, actual_hotspot, pending, radios, rootd_domain_status());
+    rootd_state_publish(bluetooth, actual_hotspot, pending, radios, rootd_domain_status(), share_state);
 }
 
 // Main thread only. Keep the pre-suspend intent separate from the live
@@ -134,7 +139,6 @@ static void qtcar_tick(void);
 static void bt_tick(void);
 static const char *root_base(void);
 static void base_path(char *out, size_t cap, const char *rel);
-static bool connman_get_string(const char *property, char *out, size_t cap);
 static void refresh_iap2_config(void);
 static int sap_enabled(void);
 static void clear_handoff(void) {
@@ -144,7 +148,30 @@ static void clear_handoff(void) {
     next_iap2_refresh = 0;
 }
 
+static void sync_sharing(const Hotspot *ap) {
+    if (share_requested && ap) {
+        if (info_listener < 0) {
+            info_listener = rootd_control_info_listen(HOTSPOT_INFO_PATH, viewer_group);
+            if (info_listener < 0) logmsg("hotspot info listener: %s", strerror(errno));
+        }
+    } else if (info_listener >= 0) {
+        close(info_listener);
+        info_listener = -1;
+        unlink(HOTSPOT_INFO_PATH);
+    }
+    SimShareState next = rootd_sim_share_sync(share_requested, ap, now_ms());
+    if (next != share_state) {
+        const char *status = next == SIM_SHARE_OFF ? "off" :
+                             next == SIM_SHARE_WAIT_AP ? "waiting for hotspot" :
+                             next == SIM_SHARE_WAIT_CELL ? "waiting for cellular" :
+                             next == SIM_SHARE_ACTIVE ? "routing active" : "rule update failed";
+        logmsg("sim-share: %s", status);
+        share_state = next;
+    }
+}
+
 static void withdraw_hotspot(void) {
+    sync_sharing(NULL);
     clear_handoff();
     if (hotspot.index) rootd_reconnect_hotspot_changed();
     hotspot = (Hotspot){0};
@@ -537,8 +564,10 @@ static void sync_switches(void) {
             radios.wifi = WIFI_UNKNOWN;
         }
     }
-    const bool usable = actual_bt == 1 && actual_hotspot == 1 && hotspot.index &&
-                        radios.wifi == WIFI_READY && !(radio.repair & WAKE_AP);
+    const bool ap_ready = actual_hotspot == 1 && hotspot.index && radios.wifi == WIFI_READY &&
+                          !(radio.repair & WAKE_AP);
+    sync_sharing(ap_ready && running && !(rootd_control_pending() & WAKE_AP) ? &hotspot : NULL);
+    const bool usable = actual_bt == 1 && ap_ready;
     // Keep the firmware's policy if it does not use interface-specific chains.
     // Never add a broad fallback to the host's INPUT or OUTPUT chain.
     static bool policy_warned;
@@ -557,7 +586,7 @@ static void sync_switches(void) {
     next_switch_check = now_ms() + 3000;
 }
 
-static bool connman_get_string(const char *property, char *out, size_t cap) {
+static bool connman_get_string(const char *property, char *out, size_t cap, int timeout_ms) {
     if (cap) out[0] = '\0';
     DBusMessage *msg = dbus_message_new_method_call(
         CONNMAN_DEST, CONNMAN_PATH, "org.freedesktop.DBus.Properties", "Get");
@@ -568,7 +597,7 @@ static bool connman_get_string(const char *property, char *out, size_t cap) {
         dbus_message_unref(msg);
         return false;
     }
-    DBusMessage *reply = bus_call(msg, 5000);
+    DBusMessage *reply = bus_call(msg, timeout_ms);
     if (!reply) return false;
     bool ok = false;
     DBusMessageIter it, var;
@@ -578,14 +607,29 @@ static bool connman_get_string(const char *property, char *out, size_t cap) {
         if (dbus_message_iter_get_arg_type(&var) == DBUS_TYPE_STRING) {
             const char *s = NULL;
             dbus_message_iter_get_basic(&var, &s);
-            if (s && cap) {
-                snprintf(out, cap, "%s", s);
+            if (s && *s && strlen(s) < cap) {
+                strcpy(out, s);
                 ok = true;
             }
         }
     }
     dbus_message_unref(reply);
     return ok;
+}
+
+// Never put AP credentials in the public state or on the command socket.
+// The accepted peer is the verified settings executable, even without BT.
+static void reply_hotspot_info(void) {
+    int fd = rootd_control_info_accept(info_listener);
+    if (fd < 0) return;
+    HotspotInfo info = {0};
+    if (share_requested && hotspot.index && actual_hotspot == 1 &&
+        !(rootd_control_pending() & WAKE_AP) && sap_enabled() == 1 &&
+        connman_get_string("SapSsid", info.ssid, sizeof info.ssid, 600) &&
+        connman_get_string("SapPwd", info.password, sizeof info.password, 600) && running)
+        send(fd, &info, sizeof info, MSG_NOSIGNAL | MSG_DONTWAIT);
+    explicit_bzero(&info, sizeof info);
+    close(fd);
 }
 
 static bool read_one_line(const char *path, char *out, size_t cap) {
@@ -634,8 +678,8 @@ static void refresh_iap2_config(void) {
     bool ok = false;
     if (!rootd_bluetooth_running() || adapter_live() != 1 ||
         !allplay_publish_address(ADAPTER_ADDRESS_PATH, adapter.address, viewer_group)) goto done;
-    if (!connman_get_string("SapSsid", ssid, sizeof ssid) ||
-        !connman_get_string("SapPwd", pwd, sizeof pwd)) goto done;
+    if (!connman_get_string("SapSsid", ssid, sizeof ssid, 5000) ||
+        !connman_get_string("SapPwd", pwd, sizeof pwd, 5000)) goto done;
     base_path(path, sizeof path, "phone-state/device_id");
     if (!read_one_line(path, dev, sizeof dev) || !phone_pubkey_hex(pk)) goto done;
     base_path(identity, sizeof identity, "identity");
@@ -1217,6 +1261,16 @@ static void qtcar_tick(void) {
 // The reader keeps consuming receiver heartbeats while ConnMan is busy.
 // Only this thread changes radio state or publishes a confirmed switch value.
 static void apply_switches(void) {
+    int share = rootd_control_take_sim_share();
+    if (share >= 0) {
+        share_requested = share != 0;
+        if (!share_requested) {
+            sync_sharing(NULL);
+            publish_switches(actual_bt, pending_switches());
+        }
+        // Reprobe the live AP before enabling, even if the last poll was recent.
+        next_switch_check = 0;
+    }
     int block = rootd_control_take_va_block();
     if (block >= 0) {
         if (!rootd_domain_set(block != 0))
@@ -1248,13 +1302,13 @@ static void apply_switches(void) {
 static int send_request(int argc, char **argv) {
     // allplay-rootd --request bluetooth on
     if (argc != 4 || (strcmp(argv[2], "bluetooth") && strcmp(argv[2], "hotspot") &&
-                      strcmp(argv[2], "va-block")) ||
+                      strcmp(argv[2], "va-block") && strcmp(argv[2], "sim-share")) ||
         (strcmp(argv[3], "on") && strcmp(argv[3], "off"))) {
-        fputs("usage: allplay-rootd --request <bluetooth|hotspot|va-block> <on|off>\n", stderr);
+        fputs("usage: allplay-rootd --request <bluetooth|hotspot|va-block|sim-share> <on|off>\n", stderr);
         return 2;
     }
-    if (!strcmp(argv[2], "va-block") && getuid() != 0) {
-        fputs("allplay-rootd: va-block requires root\n", stderr);
+    if ((!strcmp(argv[2], "va-block") || !strcmp(argv[2], "sim-share")) && getuid() != 0) {
+        fprintf(stderr, "allplay-rootd: %s requires root\n", argv[2]);
         return 1;
     }
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -1292,6 +1346,7 @@ static int serve(void) {
         return 1;
     }
     carplay_limit_log(CARPLAY_LOG_LIMIT);
+    sync_sharing(NULL); // Recover only our rules after an unclean exit.
 
     // A bind mount can outlive an abruptly terminated daemon. Each new
     // session starts with the factory hosts file, never a saved request.
@@ -1359,11 +1414,11 @@ static int serve(void) {
 
     while (running) {
         bool refresh = false;
-        struct pollfd p = { wake, POLLIN, 0 };
-        int pr = poll(&p, 1, rootd_discovery_active() ? 500 : 1000);
+        struct pollfd p[] = {{wake, POLLIN, 0}, {info_listener, POLLIN, 0}};
+        int pr = poll(p, 2, rootd_discovery_active() ? 500 : 1000);
         carplay_limit_log(CARPLAY_LOG_LIMIT);
         observe_suspend();
-        if (pr > 0 && (p.revents & POLLIN)) {
+        if (pr > 0 && (p[0].revents & POLLIN)) {
             eventfd_t events;
             if (eventfd_read(wake, &events) == 0 && running) {
                 apply_switches();
@@ -1371,6 +1426,8 @@ static int serve(void) {
             }
         }
         if (!running) break;
+        if (pr > 0 && (p[1].revents & POLLIN) && info_listener == p[1].fd)
+            reply_hotspot_info();
         qtcar_tick();
         bt_tick();
         PairCommand pair;
@@ -1399,6 +1456,8 @@ static int serve(void) {
     }
 
     rootd_reconnect_ready(false);
+    share_requested = false;
+    sync_sharing(NULL);
     rootd_control_stop();
     bool restored = rootd_restore_close();
     if (!rootd_domain_set(false)) {
@@ -1408,6 +1467,7 @@ static int serve(void) {
     rootd_input_peers_close();
     rootd_state_close();
     withdraw_hotspot();
+    if (share_state != SIM_SHARE_OFF) restored = false;
     bluetooth_disable();
     unlink(CONTROL_PATH);
     close(fd);
@@ -1457,6 +1517,7 @@ int main(int argc, char **argv) {
               "  allplay-rootd\n"
               "  allplay-rootd --request bluetooth on|off\n"
               "  allplay-rootd --request hotspot on|off\n"
+              "  allplay-rootd --request sim-share on|off  (root only)\n"
               "  allplay-rootd --request va-block on|off  (va.tesla.cn, root only)\n", stderr);
         return 0;
     }

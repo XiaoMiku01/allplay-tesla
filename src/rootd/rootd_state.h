@@ -12,6 +12,11 @@ enum { HCI_MISSING = -2, HCI_UNKNOWN = -1 };
 typedef enum {
     WIFI_UNKNOWN, WIFI_MISSING, WIFI_STANDBY, WIFI_READY, WIFI_NO_LINK, WIFI_STARTING
 } WifiDevice;
+// Positive states mean sharing is requested. Only ACTIVE confirms routing.
+typedef enum {
+    SIM_SHARE_UNAVAILABLE = -1, SIM_SHARE_OFF = 0, SIM_SHARE_WAIT_AP,
+    SIM_SHARE_WAIT_CELL, SIM_SHARE_ACTIVE, SIM_SHARE_ERROR
+} SimShareState;
 typedef struct {
     int hci; // HCI index or one of the negative values above
     AdapterRole role;
@@ -22,10 +27,11 @@ typedef struct {
     unsigned pending;
     RootdRadios radios;
     int va_block; // -1 unavailable, 0 off, 1 on
+    SimShareState sim_share;
 } RootdState;
 
-// v3 <bluetooth> <hotspot> <pending> <hci> <role> <wifi> <va_block>
-// v1 carries the first three values and v2 the first six.
+// v4 <bluetooth> <hotspot> <pending> <hci> <role> <wifi> <va_block> <sim_share>
+// v1 carries the first three values, v2 the first six and v3 the first seven.
 bool rootd_state_read(const char *path, RootdState *out);
 
 #ifndef DEVICES_VIEW_ONLY
@@ -35,7 +41,7 @@ bool rootd_state_previous(int *bluetooth, int *hotspot);
 // Pending bit 0 means Bluetooth is changing, bit 1 means hotspot is changing.
 // No passwords, network names or device addresses.
 void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios,
-                         int va_block);
+                         int va_block, SimShareState sim_share);
 void rootd_state_close(void);
 #endif
 

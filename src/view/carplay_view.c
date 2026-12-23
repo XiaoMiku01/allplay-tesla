@@ -166,7 +166,8 @@ static void update_overlay(View *v) {
     XRenderPictFormat *fmt = XRenderFindStandardFormat(d, PictStandardARGB32);
     if (!fmt) {
         fputs("AllPlay settings require XRender ARGB32\n", stderr);
-        v->allplay = false;
+        settings_clear_hotspot_info(&v->settings);
+        v->allplay = v->settings.open = false;
         v->overlay = None;
         return;
     }
@@ -182,6 +183,7 @@ static void update_overlay(View *v) {
         v->overlay = XRenderCreatePicture(d, pix, fmt, 0, NULL);
     } else {
         fprintf(stderr, "AllPlay settings unavailable: %s\n", cairo_status_to_string(status));
+        settings_clear_hotspot_info(&v->settings);
         v->allplay = v->settings.open = false;
         v->overlay = None;
     }
@@ -757,7 +759,7 @@ static bool settings_touch(View *v, int phase, long x, long y) {
     if (phase == DOWN && v->dynamic && v->host.w == WIDE && x < CARPLAY_SYSTEM_EDGE)
         return false;
     SettingsAction hit = settings_hit(&v->settings, v->window.w, content_height(v), x, y);
-    const bool page = v->qtcar_native && v->settings.open;
+    const bool page = v->settings.open;
     if (phase == DOWN) {
         // Blank space between rows can start a scroll, too.
         v->settings_action = page && hit == SETTINGS_NONE ? SETTINGS_DISABLED : hit;
@@ -1052,6 +1054,10 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             case UnmapNotify:
                 if (v->qtcar_native) fprintf(stderr, "[AllPlayLayer] viewer=unmap xid=%lu\n", v->win);
                 v->mapped = false;
+                if (v->settings.open) {
+                    settings_clear_hotspot_info(&v->settings);
+                    update_overlay(v);
+                }
                 if (v->park.next) {
                     printf("parkview 0 0\n");
                     v->park.next = 0;
@@ -1072,7 +1078,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (ev.xbutton.button == Button1)
                     handle_pointer(v, ev.type == ButtonPress ? DOWN : UP, ev.xbutton.send_event,
                                    ev.xbutton.x, ev.xbutton.y, ev.xbutton.x_root, ev.xbutton.y_root);
-                else if (v->qtcar_native && v->settings.open && ev.type == ButtonPress &&
+                else if (v->settings.open && ev.type == ButtonPress &&
                          (ev.xbutton.button == Button4 || ev.xbutton.button == Button5)) {
                     v->settings_action = SETTINGS_NONE;
                     scroll_settings(v, ev.xbutton.button == Button4 ? -80 : 80);
@@ -1133,7 +1139,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 break;
             }
         }
-        const bool refreshed = v->settings.open && settings_refresh(&v->settings);
+        const bool refreshed = v->mapped && v->settings.open && settings_refresh(&v->settings);
         if (refreshed || (v->settings.open && v->settings_scrolled)) {
             // A refreshed list may place a different phone under the finger.
             if (refreshed && v->settings_action >= SETTINGS_CONNECT) v->settings_action = SETTINGS_NONE;
@@ -1465,6 +1471,7 @@ int main(int argc, char **argv) {
         present_clock_open(&v.clock, DisplayString(d), DefaultRootWindow(d));
 #endif
     int status = run(&v, close_atom, protocols, input);
+    settings_clear_hotspot_info(&v.settings);
 #ifdef ALLPLAY_PRESENT_CLOCK
     present_clock_close(&v.clock);
 #endif

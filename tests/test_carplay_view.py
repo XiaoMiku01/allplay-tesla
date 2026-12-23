@@ -272,13 +272,13 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     click(1030, advanced_title_y())
     click(next_x, devices_y)
     wait_for(lambda: name_pixels() == alice and advanced_track(1) == 0x21B667)
-    # With one paired device all three advanced controls fit without scrolling.
-    assert color(1042, advanced_y(1) + 160 + 12) == 0xE5F5EB
-    click(1030, advanced_y(1) + 80)
-    wait_for(lambda: color(1030, advanced_y(1) + 80 + 18) == 0xC7C9CD)
+    # With one paired device the restore controls are still reachable.
+    assert color(1042, advanced_y(1) + 240 + 12) == 0xE5F5EB
+    click(1030, advanced_y(1) + 160)
+    wait_for(lambda: color(1030, advanced_y(1) + 160 + 18) == 0xC7C9CD)
     assert advanced_track(1) == 0x21B667
     assert not select.select([daemon], [], [], 0)[0]
-    click(940, advanced_y())  # Delay label in the former three-device switch row.
+    click(940, advanced_y(1) + 240)  # Delay label.
     click(1030, advanced_title_y(1))
     click(800, first_y)
     assert daemon.recv(128) == f"connect {adapter} {last}\n".encode()
@@ -556,6 +556,129 @@ def check_wireless_labels(pixmap, bluetooth, hotspot, publish, switches, on, off
     print("OK: wireless labels, Bluetooth startup and cancellation, hotspot changes, faults and v1 states")
 
 
+def check_sim_share(win, pixmap, left, tmp, native):
+    # On a 1020px display the standalone page reaches its limit after 40px.
+    y = 966 + 40 - (80 if native else 40)
+    off, on, white = 0xC7C9CD, 0x21B667, 0xFFFFFF
+
+    def drag(start, end):
+        root_pointer(win, 4, 500, start, left)
+        root_pointer(win, 6, 500, end, left)
+        root_pointer(win, 5, 500, end, left)
+
+    def publish(state, va=0):
+        path = Path(tmp, "next")
+        path.write_text(f"v3 0 1 0 12 2 3 {va}\n" if state is None else
+                        f"v4 0 1 0 12 2 3 {va} {state}\n")
+        path.replace(Path(tmp, "state"))
+
+    def track():
+        return pixel(pixmap, 1030, y + 18)
+
+    def status():
+        return pixel(pixmap, 808, y)
+
+    def tap():
+        root_click(win, 1030, y, left)
+
+    def endpoint(index):
+        path = Path(tmp, "hotspot.next")
+        stream = writers.enter_context(path.open("w"))
+        stream.write(f"v1 {index} wlan1 192.168.22.2 24\n")
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o640)
+        fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path.replace(Path(tmp, "hotspot"))
+
+    def detail_ink(dx, dy):
+        # Sample the values beyond the labels. No real credentials or screenshots.
+        image = c.c_void_p(x11.XGetImage(display, pixmap, dx, y + dy - 10, 90, 20, c.c_ulong(-1), 2))
+        assert image
+        try:
+            return any(x11.XGetPixel(image, x, row) < 0x808080
+                       for x in range(90) for row in range(20))
+        finally:
+            x11.XDestroyImage(image)
+
+    with ExitStack() as writers:
+        daemon = writers.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        daemon.bind(tmp + "/sock")
+        daemon.settimeout(3)
+        info = writers.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+        info.bind(tmp + "/info")
+        info.listen()
+        info.settimeout(3)
+        endpoint(3)
+        publish(0)
+        drag(700, 620)
+        wait_for(lambda: track() == off)
+        publish(None)  # A v3 daemon cannot participate in SIM sharing.
+        wait_for(lambda: track() == white)
+        tap()
+        publish(0)
+        wait_for(lambda: track() == off)
+        assert not select.select([daemon], [], [], 0)[0]
+        tap()
+        assert daemon.recv(64) == b"sim-share on\n"
+        tap()
+        publish(0, va=1)
+        wait_for(lambda: pixel(pixmap, 1030, y - 80 + 18) == on)
+        assert track() == off and not select.select([daemon, info], [], [], 0)[0]
+        Path(tmp, "hotspot").unlink()
+        publish(1)
+        wait_for(lambda: track() == on and status() == 0xD58A15)
+        assert not select.select([info], [], [], 0)[0]
+        publish(3)
+        wait_for(lambda: status() == 0x18A058)
+        if native:
+            drag(700, 646)
+            y -= 54
+            wait_for(lambda: status() == 0x18A058)
+            endpoint(4)
+            packet = ("测试" + "W" * 26).encode() + b"\0" + b"W" * 64 + b"\0"
+            with info.accept()[0] as peer:
+                peer.sendall(packet)
+            wait_for(lambda: detail_ink(510, 51) and detail_ink(820, 82))
+            assert not select.select([info], [], [], 0)[0]
+            endpoint(5)  # A changed index alone invalidates the previous details.
+            with info.accept()[0] as peer:
+                wait_for(lambda: not detail_ink(510, 51) and not detail_ink(820, 82))
+                peer.sendall(b"\xff" + packet[1:])  # Invalid UTF-8 must never reach Cairo.
+            publish(3, va=1)
+            wait_for(lambda: pixel(pixmap, 1030, y - 80 + 18) == on)
+            assert not detail_ink(510, 51) and not detail_ink(820, 82)
+            endpoint(6)
+            with info.accept()[0] as peer:
+                peer.settimeout(3)
+                Path(tmp, "hotspot").unlink()
+                assert peer.recv(1) == b""  # Cancel the outstanding request on AP loss.
+            endpoint(7)
+            with info.accept()[0] as peer:
+                peer.sendall(packet)
+            wait_for(lambda: detail_ink(510, 51) and detail_ink(820, 82))
+            drag(646, 700)
+            y += 54
+            wait_for(lambda: status() == 0x18A058)
+        publish(2)
+        wait_for(lambda: status() == 0xD58A15)
+        publish(4)
+        wait_for(lambda: status() == 0xD64545)
+        tap()  # A configuration error must still allow turning sharing off.
+        assert daemon.recv(64) == b"sim-share off\n"
+        publish(3, va=1)  # Recovery is not an acknowledgment of "off".
+        wait_for(lambda: pixel(pixmap, 1030, y - 80 + 18) == on)
+        if native:
+            assert not detail_ink(510, 51)
+        tap()
+        publish(0)
+        wait_for(lambda: track() == off and status() == white)
+        assert not select.select([daemon, info], [], [], 0)[0]
+        drag(620, 700)
+        wait_for(lambda: pixel(pixmap, 1030, 290) == off and pixel(pixmap, 1030, 404) == on)
+    Path(tmp, "sock").unlink()
+    print("OK: SIM sharing, old daemon, confirmations, waiting, active and configuration errors")
+
+
 def check_settings(mode, name, height):
     size = f"1180x{height}"
     offset = (height - 940) // 2
@@ -567,6 +690,7 @@ def check_settings(mode, name, height):
             raw="1180x1020", name=name, env=dict(os.environ, ALLPLAY_ROOTD_SOCK=tmp+"/sock",
                                                  ALLPLAY_ROOTD_STATE=tmp+"/state",
                                                  ALLPLAY_ROOTD_HOTSPOT=tmp+"/hotspot",
+                                                 ALLPLAY_ROOTD_SIM_INFO=tmp+"/info",
                                                  ALLPLAY_ROOTD_PAIRING=tmp+"/pairing",
                                                  ALLPLAY_RAW_TIMING="1" if timed else "0",
                                                  ALLPLAY_PACING="off",
@@ -812,6 +936,8 @@ def check_settings(mode, name, height):
         assert stats_track() == (on if native else 0xF4F5F6)
         root_click(win, 1030, bluetooth, left)
         wait_for(lambda: switches() == (off, on))
+        if height == 1020:
+            check_sim_share(win, pixmap, left, tmp, native)
         if timed:
             def publish(values, details=None, *, va_block=None):
                 path = Path(tmp, "next")
@@ -955,7 +1081,7 @@ def check_restore_settings():
                     for cx, margin in (switch, minus, plus):
                         start = height - margin
                         drag(cx, start, start + 30, back=True)
-                    drag(switch[0], height - switch[1], height - 4)
+                    drag(switch[0], height - 234, height - 4)
                     bottom()  # Also proves the Bluetooth switch stayed off.
                     assert preferences() is None
                 yield tap, color

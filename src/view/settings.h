@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <cairo.h>
 #include "hotspot.h"
+#include "hotspot_info.h"
 #include "layout_protocol.h"
 #include "rootd_devices.h"
 #include "rootd_state.h"
@@ -18,6 +19,7 @@ typedef enum {
     SETTINGS_HOTSPOT, SETTINGS_PREVIOUS, SETTINGS_NEXT,
     SETTINGS_EXPAND, SETTINGS_SHRINK, SETTINGS_DISABLED,
     SETTINGS_KEEP, SETTINGS_CONFIRM, SETTINGS_VA_BLOCK_ON, SETTINGS_VA_BLOCK_OFF,
+    SETTINGS_SIM_SHARE_ON, SETTINGS_SIM_SHARE_OFF,
     SETTINGS_AUTO_RESTORE, SETTINGS_DELAY_DECREASE, SETTINGS_DELAY_INCREASE, SETTINGS_SCROLL,
     // Each row has its own press/release target.
     SETTINGS_CONNECT, SETTINGS_FORGET = SETTINGS_CONNECT + SETTINGS_ROWS,
@@ -30,18 +32,25 @@ typedef struct {
 } SettingsSwitch;
 
 typedef struct {
+    int state; // Last rootd report. Negative unavailable, zero off, positive on.
+    long long wait_until;
+    const char *error;
+} ConfirmedSwitch;
+
+typedef struct {
     bool open, native, show_stats, status_page;
     bool auto_restore;
     unsigned restore_seconds;
     int scroll_y;
     SettingsSwitch bluetooth, hotspot;
-    struct {
-        bool available, on;
-        long long wait_until;
-        const char *error;
-    } va_block;
+    ConfirmedSwitch va_block, sim_share;
     RootdRadios radios;
     Hotspot network;
+    struct {
+        HotspotInfo value;
+        int fd;
+        long long deadline, next_request;
+    } hotspot_info;
     long long next_refresh;
     unsigned layout_flags;
     SettingsBar bar;
@@ -65,4 +74,5 @@ bool settings_scroll(AllPlaySettings *s, int w, int h, int delta_pixels);
 SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long y);
 void settings_activate(AllPlaySettings *s, SettingsAction action);
 bool settings_refresh(AllPlaySettings *s);
+void settings_clear_hotspot_info(AllPlaySettings *s);
 void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h);
