@@ -11,7 +11,7 @@ project=$(cd .. && pwd -P)
 [ "$(id -u)" -ne 0 ] || { echo 'Run as a regular user' >&2; exit 1; }
 archive=${ROOTFS_TAR:-../rootfs_dump/rootfs.extracted.tar}
 [ -r "$archive" ] || { echo "Cannot read $archive" >&2; exit 1; }
-out="$project/build-integration"
+out="$project/build/integration"
 mkdir -p "$out"
 # Keep the ordinary loopback build independent of Qt headers and Mesa.
 set --

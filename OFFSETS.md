@@ -76,10 +76,10 @@ export QT4_INCLUDE=/path/to/qt4
 完整构建产物：
 
 ```text
-build/apps/AllPlayView/libAllPlayView.so
-build/inject/ptrace_call
-build/inject/allplay_sched4.so
-build/bin/allplay-rootd
+build/release/apps/AllPlayView/libAllPlayView.so
+build/release/inject/ptrace_call
+build/release/inject/allplay_sched4.so
+build/release/bin/allplay-rootd
 ```
 
 查看当前布局，或显式传入布局值（十进制、十六进制均可）：

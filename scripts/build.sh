@@ -15,6 +15,8 @@ Use -DALLPLAY_USE_SYSTEM_MEDIA=ON only for a host test build.
 Linux x86_64 uses the native toolchain by default. Other hosts use Docker.
 --no-plugin builds the four executables only, without Qt.
 --test also builds test helpers and runs CTest.
+Output defaults to build/release, build/tests, build/no-plugin or
+build/tests-no-plugin. --build-dir NAME selects build/NAME.
 --list-layout prints the QtCar UI type layout without compiling.
 USAGE
 }
@@ -48,9 +50,26 @@ while (( $# )); do
     shift
 done
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || die '--jobs requires a positive integer'
-if [[ -z $out ]]; then
-    out=$root/build
-    if [[ $plugin == OFF ]]; then out=$root/build-no-plugin; fi
+# Keep each configuration in its own cache. Docker passes the absolute
+# mount point /build to the inner invocation.
+out=${out#"$root/"}
+if [[ $out != /* ]]; then
+    out=${out#./}
+    case "$out" in
+        build) out= ;;
+        build/*) out=${out#build/} ;;
+        build-*) out=${out#build-} ;; # Legacy --build-dir build-<name>
+    esac
+    if [[ -z $out ]]; then
+        case "$plugin:$testing" in
+            ON:OFF)  out=release ;;
+            ON:ON)   out=tests ;;
+            OFF:OFF) out=no-plugin ;;
+            OFF:ON)  out=tests-no-plugin ;;
+        esac
+    fi
+    [[ /$out/ != */../* ]] || die 'Use a subdirectory of build/ or an absolute path'
+    out=$root/build/$out
 fi
 if [[ $plugin == ON && -n $headers ]]; then
     [[ -f $headers/QtCore/QObject ]] || die 'QT4_INCLUDE must contain QtCore/QObject'
@@ -58,7 +77,7 @@ if [[ $plugin == ON && -n $headers ]]; then
 fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
-[[ $root/ != "$out/"* ]] || die 'Choose an out-of-source build directory'
+[[ $root/ != "$out/"* && $out != "$root/build" ]] || die 'Choose a separate build subdirectory'
 
 if [[ $mode == docker ]]; then
     image=${ALLPLAY_BUILD_IMAGE:-local/allplay-tesla:native}

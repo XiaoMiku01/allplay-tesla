@@ -11,7 +11,7 @@
 - **macOS** 默认使用 Docker。首次运行时会按 [Dockerfile](Dockerfile) 构建 Ubuntu 24.04 工具链镜像 `local/allplay-tesla:native`，需要联网。之后以只读方式挂载源码和 Qt 头文件，在断网容器内编译。
 - **Linux x86-64** 默认使用本机工具链，依赖包见 [Dockerfile](Dockerfile)。
 
-可用 `--docker` 或 `--native` 指定环境，切换时请用 `--build-dir` 指定不同的构建目录。
+所有构建目录都在项目的 `build/` 下。切换 `--docker` 和 `--native` 时请分开使用缓存，例如 `--build-dir host` 对应 `build/host/`。
 
 ### Qt 头文件
 
@@ -40,23 +40,23 @@ DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`�
 ## 常用命令
 
 ```sh
-# 完整构建，输出到 build/
+# 完整构建，输出到 build/release/
 ./scripts/build.sh
 
-# 只编译四个进程，无需 Qt，输出到 build-no-plugin/bin/
+# 只编译四个进程，无需 Qt，输出到 build/no-plugin/
 ./scripts/build.sh --no-plugin
 
-# 在独立目录构建测试程序并运行 CTest
-./scripts/build.sh --test --build-dir build-tests --jobs 4
+# 在 build/tests/ 编译并运行 CTest
+./scripts/build.sh --test --jobs 4
 
-# 缺少 Qt 头文件时也可以运行非插件测试
-./scripts/build.sh --no-plugin --test --build-dir build-tests-no-plugin
+# 在 build/tests-no-plugin/ 运行非插件测试
+./scripts/build.sh --no-plugin --test
 
 # 改用本机的 libavformat 和 curl，仅供本机测试
-./scripts/build.sh --no-plugin --test --build-dir build-host -DALLPLAY_USE_SYSTEM_MEDIA=ON
+./scripts/build.sh --no-plugin --test --build-dir host -DALLPLAY_USE_SYSTEM_MEDIA=ON
 ```
 
-测试程序在所选目录的 `tests/bin/` 下，模拟手机使用其中的 `allplay-loopback`。[固件集成测试](tests/test_allplay_native.sh)独立于 CTest，需要另行提供匹配版本的运行库和测试资源。
+测试程序在所选目录的 `tests/bin/` 下。[固件集成测试](tests/test_allplay_native.sh)单独使用 `build/integration/`，需要匹配版本的运行库和测试资源。
 
 原生 QtCar 模式使用 `--qtcar-native`。`carplay-supervisor` 选择 `QTCAR_NATIVE` 模式并将该参数传给 `carplay-view`。插件使用编译宏 `ALLPLAY_QTCAR_NATIVE`。
 
@@ -64,13 +64,13 @@ DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`�
 
 | 产物 | 源码 | 用途 |
 | --- | --- | --- |
-| `build/bin/allplay-rootd` | [src/rootd](src/rootd/) | 蓝牙、热点和设备管理 |
-| `build/bin/carplay-allplay` | [src/receiver](src/receiver/) | 接收投屏、解码和音频处理 |
-| `build/bin/carplay-supervisor` | [src/supervisor](src/supervisor/) | 管理接收进程和显示进程 |
-| `build/bin/carplay-view` | [src/view](src/view/) | X11 显示、触摸和设置界面 |
-| `build/apps/AllPlayView/libAllPlayView.so` | [src/plugin](src/plugin/) | 通过宿主的 `LoadPlugin` 接口创建界面 |
-| `build/inject/ptrace_call` | [special/appbox-inject](special/appbox-inject/) | 远程调用 QtCar 的 `dlopen` |
-| `build/inject/allplay_sched4.so` | [special/appbox-inject](special/appbox-inject/) | 向应用栏注册 AllPlay |
+| `build/release/bin/allplay-rootd` | [src/rootd](src/rootd/) | 蓝牙、热点和设备管理 |
+| `build/release/bin/carplay-allplay` | [src/receiver](src/receiver/) | 接收投屏、解码和音频处理 |
+| `build/release/bin/carplay-supervisor` | [src/supervisor](src/supervisor/) | 管理接收进程和显示进程 |
+| `build/release/bin/carplay-view` | [src/view](src/view/) | X11 显示、触摸和设置界面 |
+| `build/release/apps/AllPlayView/libAllPlayView.so` | [src/plugin](src/plugin/) | 通过宿主的 `LoadPlugin` 接口创建界面 |
+| `build/release/inject/ptrace_call` | [special/appbox-inject](special/appbox-inject/) | 远程调用 QtCar 的 `dlopen` |
+| `build/release/inject/allplay_sched4.so` | [special/appbox-inject](special/appbox-inject/) | 向应用栏注册 AllPlay |
 
 `allplay-rootd` 在每次 QtCar 启动后调用 `inject/` 中的两个文件，把 AllPlay 注册到应用栏。
 
@@ -148,8 +148,8 @@ SSDP 组播仅开放目的地址 `239.255.255.250` 的 UDP 1900，出站源端�
 运行完整测试后，可在 Linux 构建环境单独执行以下回归检查。最后一行可选，用自备的明文 H.264 MPEG-TS 文件验证多级 HLS 解析和软件解码。正式接收器的视频显示仍使用 VA-API。
 
 ```sh
-ctest --test-dir build-tests -R '^(dlna_|park_|iap_event|vehicle-inputs|rootd-firewall)' --output-on-failure
-build-tests/tests/bin/test-park_http sample.ts
+ctest --test-dir build/tests -R '^(dlna_|park_|iap_event|vehicle-inputs|rootd-firewall)' --output-on-failure
+build/tests/tests/bin/test-park_http sample.ts
 ```
 
 复测时保持 P 挡和零车速。检查 `profile=info` 的顶层和扩展位，再按顺序看 `route=player` 或 `route=classic`、`queue_source`、`source=opened`、`prepared`、`display` 和帧数。只有新建的 `stream_type=102` 表示观察到音频，不能据此认定播放器已经收到视频。

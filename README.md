@@ -32,7 +32,7 @@ allplay-tesla 直接运行在车机上，不需要额外的盒子或转接设备
 - **方向盘按键**：切歌、播放和暂停、接听和挂断电话。长按语音键唤起 Siri，短按仍是原车语音。
 - **车内麦克风**：用于 Siri 和通话。
 - **车辆信息**：向 iPhone 提供车辆定位、车速、电量和昼夜模式，供地图等应用使用。
-- **驻车视频**支持 AirPlay 和 DLNA。在 P 挡且车辆静止时，可以通过兼容 App 的投屏菜单选择 AllPlay。
+- **驻车视频**：支持 AirPlay 和 DLNA。在 P 挡且车辆静止时，可以通过兼容 App 的投屏菜单选择 AllPlay。
 
 ## 使用前准备
 
@@ -56,7 +56,7 @@ Qt 头文件**必须与车机固件中的 Qt 版本一致**，2026.26.200.11 使
 ```sh
 ./scripts/build-ffmpeg.sh          # 只需运行一次，会下载约 15 MB 源码
 export QT4_INCLUDE=/path/to/qt4    # 与固件版本一致的 Qt 头文件目录，包含 QtCore/QObject
-./scripts/build.sh
+./scripts/build.sh                # 默认输出到 build/release/
 ```
 
 macOS 会自动使用 Docker，首次运行需要联网下载工具链。更多选项见[开发文档](DEVELOPMENT.md)。
@@ -68,7 +68,7 @@ macOS：
 ```sh
 mkdir -p dist
 docker run --rm --platform linux/amd64 --network none \
-    -v "$PWD:/src:ro" -v "$PWD/build:/build" -v "$PWD/dist:/dist" \
+    -v "$PWD:/src:ro" -v "$PWD/build/release:/build" -v "$PWD/dist:/dist" \
     --user "$(id -u):$(id -g)" local/allplay-tesla:native \
     cmake --install /build --prefix /dist/allplay-tesla
 ```
@@ -76,7 +76,7 @@ docker run --rm --platform linux/amd64 --network none \
 Linux：
 
 ```sh
-cmake --install build --prefix dist/allplay-tesla
+cmake --install build/release --prefix dist/allplay-tesla
 ```
 
 > [!WARNING]
@@ -124,7 +124,9 @@ cmake --install build --prefix dist/allplay-tesla
 
 ### 调整画面
 
-拖动画面边上的手柄，可以在全屏和右侧窗口之间切换。打开设置页右上角的「调试信息」后，画面右上角的半透明框会显示帧率、延迟和当前解码方式（硬件解码或软件解码）。
+半屏时点「全屏」，全屏时点「收窄」。按钮和「设置」在一起，位于画面左下方或底部中央。
+
+打开设置页右上角的「调试信息」，可查看帧率、延迟和解码方式。
 
 上车连接 CarPlay 后，默认恢复上次的全屏或半屏。在「AllPlay 设置 → 高级功能」中可关闭自动恢复，或调整倒车、警示结束后恢复全屏的延时（1–10 秒，默认 5 秒）。
 

@@ -28,9 +28,8 @@
 //     -c:a aac -b:a 128k -f adts tone.aac
 // (Note: don't end comment lines with a backslash: in C++ that swallows the next line into the comment.)
 //
-// Usage:
-//   build/allplay_host &
-//   build/fake_phone --h264 out.h264 --fps 60
+// With a running local receiver, use the port from its "Receiver ready" log:
+//   build/tests/tests/bin/fake_phone --port "$port" --h264 out.h264 --fps 60
 #include "airplay/control_cipher.h"
 #include "bplist/bplist.h"
 #include "crypto/hkdf.h"

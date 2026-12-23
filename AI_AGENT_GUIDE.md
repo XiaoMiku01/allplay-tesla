@@ -197,7 +197,7 @@ readelf -Ws --wide "$libc" | awk '$8 ~ /^(dlopen|dlerror)@/ {print $2, $8}'
 导出符号地址。必须在构建机上先编译，再取：
 
 ```sh
-nm -D --defined-only build/inject/allplay_sched4.so | grep ' allplay_schedule$'
+nm -D --defined-only build/release/inject/allplay_sched4.so | grep ' allplay_schedule$'
 ```
 
 第一列就是 `ALLPLAY_SCHEDULE_OFFSET`。200.11 当前是 `0x2770`；旧预编译包的
@@ -240,24 +240,23 @@ export QT4_INCLUDE=/absolute/path/to/qt4   # 含 QtCore/QObject
 ./scripts/build.sh --docker --jobs 4
 ```
 
-Linux x86-64 默认使用本机工具链，可省略 `--docker`；macOS 默认使用 Docker。
-需要跑单元测试时使用独立构建目录：
+Linux x86-64 默认使用本机工具链，macOS 默认使用 Docker。发布版使用 `build/release/`，测试使用 `build/tests/`。自定义构建用 `--build-dir 名称`，输出到 `build/名称/`。
 
 ```sh
-./scripts/build.sh --docker --test --build-dir build-tests --jobs 4
+./scripts/build.sh --docker --test --jobs 4
 ```
 
 不要用 `--no-plugin` 做发布包：它不会构建 `AllPlayView`、`inject/` helper 或安装项。
 编译成功后确认：
 
 ```text
-build/bin/allplay-rootd
-build/bin/carplay-allplay
-build/bin/carplay-supervisor
-build/bin/carplay-view
-build/apps/AllPlayView/libAllPlayView.so
-build/inject/ptrace_call
-build/inject/allplay_sched4.so
+build/release/bin/allplay-rootd
+build/release/bin/carplay-allplay
+build/release/bin/carplay-supervisor
+build/release/bin/carplay-view
+build/release/apps/AllPlayView/libAllPlayView.so
+build/release/inject/ptrace_call
+build/release/inject/allplay_sched4.so
 ```
 
 `scripts/build.sh` 会校验 layout、AppBox 偏移和 Build ID；`allplay_sched4.so` 链接后
@@ -270,16 +269,16 @@ build/inject/allplay_sched4.so
 
 ```sh
 rm -rf dist/allplay-tesla
-cmake --install build --prefix dist/allplay-tesla
+cmake --install build/release --prefix dist/allplay-tesla
 ```
 
-macOS（或任何使用 Docker 构建的环境），要与 `build/` 实际目录一致：
+Docker 构建时，将宿主机上的发布目录挂载到容器的 `/build`。
 
 ```sh
 mkdir -p dist
 rm -rf dist/allplay-tesla
 docker run --rm --platform linux/amd64 --network none \
-    -v "$PWD:/src:ro" -v "$PWD/build:/build" -v "$PWD/dist:/dist" \
+    -v "$PWD:/src:ro" -v "$PWD/build/release:/build" -v "$PWD/dist:/dist" \
     --user "$(id -u):$(id -g)" local/allplay-tesla:native \
     cmake --install /build --prefix /dist/allplay-tesla
 ```
