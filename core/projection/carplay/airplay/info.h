@@ -49,7 +49,8 @@ struct VideoPlaybackOffer {
 };
 
 /// Build the /info binary plist
-std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackOffer& offer = {});
+std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackOffer& offer = {},
+                                    bool screenHevc = false);
 
 /// Main screen UUID (fixed protocol value; secondary screen ...0002 not implemented yet)
 extern const char* const kMainDisplayUuid;

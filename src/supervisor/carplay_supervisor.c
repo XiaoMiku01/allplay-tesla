@@ -178,7 +178,7 @@ static int relay(Source *s, int output) {
                 unsigned width = s->frame[0] | (s->frame[1] << 8);
                 const unsigned flags = s->frame[2] | ((unsigned)s->frame[3] << 8);
                 if (s->mode == QTCAR_NATIVE && !s->loopback)
-                    width &= ~carplay_raw_decoder(width);
+                    width &= ~(carplay_raw_decoder(width) | carplay_frame_codec(width));
                 const bool native = s->mode == QTCAR_NATIVE && width == CARPLAY_WIDE;
                 const bool timed = native && !s->loopback &&
                                    (flags & (CARPLAY_TIMED_FRAME >> 16));
@@ -262,13 +262,15 @@ int main(int argc, char **argv) {
         if (setenv("CARPLAY_PREVIEW", "1", 1)) { perror("setenv"); return 1; }
     } else unsetenv("CARPLAY_PREVIEW");
     if (native && !source.loopback) {
-        if (setenv("ALLPLAY_RAW_TIMING", "1", 1) || setenv("ALLPLAY_RAW_DECODER", "1", 1)) {
+        if (setenv("ALLPLAY_RAW_TIMING", "1", 1) || setenv("ALLPLAY_RAW_DECODER", "1", 1) ||
+            setenv("ALLPLAY_RAW_CODEC", "1", 1)) {
             perror("setenv");
             return 1;
         }
     } else {
         unsetenv("ALLPLAY_RAW_TIMING");
         unsetenv("ALLPLAY_RAW_DECODER");
+        unsetenv("ALLPLAY_RAW_CODEC");
     }
     if (geteuid() == 0) {
         fputs("Run the CarPlay supervisor as tesla\n", stderr);

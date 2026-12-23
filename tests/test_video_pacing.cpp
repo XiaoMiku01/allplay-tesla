@@ -100,11 +100,20 @@ int main() {
     CHECK(carplay_raw_received_us(tag, 8210222) == 8191000);
     CHECK(carplay_raw_decoder(tag) == CARPLAY_DECODE_UNKNOWN);
     CHECK(carplay_raw_decoder(CARPLAY_STATUS_FRAME | CARPLAY_WIDE) == CARPLAY_DECODE_UNKNOWN);
+    CHECK(carplay_frame_codec(tag) == CARPLAY_CODEC_UNKNOWN);
+    CHECK(carplay_frame_codec(CARPLAY_STATUS_FRAME | CARPLAY_WIDE) == CARPLAY_CODEC_UNKNOWN);
+    const auto invalid = CARPLAY_CODEC_H264 | CARPLAY_CODEC_HEVC | CARPLAY_WIDE;
+    CHECK(carplay_frame_codec(invalid) == CARPLAY_CODEC_UNKNOWN);
+    CHECK((invalid & ~carplay_frame_codec(invalid)) != CARPLAY_WIDE);
     for (auto decoder : {CARPLAY_DECODE_HARDWARE, CARPLAY_DECODE_SOFTWARE}) {
-        const auto marked = tag | decoder;
-        CHECK(carplay_raw_decoder(marked) == decoder);
-        CHECK((marked & ~carplay_raw_decoder(marked)) == tag);
-        CHECK(carplay_raw_received_us(marked, 8210222) == 8191000);
+        for (auto codec : {CARPLAY_CODEC_UNKNOWN, CARPLAY_CODEC_H264, CARPLAY_CODEC_HEVC}) {
+            const auto marked = tag | decoder | codec;
+            CHECK(carplay_raw_decoder(marked) == decoder);
+            CHECK(carplay_frame_codec(marked) == codec);
+            CHECK(carplay_frame_codec(CARPLAY_DIRECT_CLOCK | codec) == codec);
+            CHECK((marked & ~(carplay_raw_decoder(marked) | carplay_frame_codec(marked))) == tag);
+            CHECK(carplay_raw_received_us(marked, 8210222) == 8191000);
+        }
     }
     CHECK(!carplay_raw_received_us(tag, 10222000));
     CHECK(!carplay_raw_received_us(carplay_raw_timing(false, 8191000), 8210000));

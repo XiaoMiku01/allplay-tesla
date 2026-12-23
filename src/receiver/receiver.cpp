@@ -1,5 +1,7 @@
 // Native receiver for the CarPlayView dynamic frame protocol.
 // AllPlay owns the network/decoder threads. Only the pump writes stdout.
+#define CARPLAY_CONTROLS_CAIRO
+#include "carplay_controls.h"
 #include "airplay/server.h"
 #include "receiver_touch.h"
 #include "adapter_address.h"
@@ -20,14 +22,11 @@
 #include "video_metrics.h"
 #include "media/ffmpeg_decoder.h"
 #include "posix/posix.h"
-#define CARPLAY_CONTROLS_CAIRO
-#include "carplay_controls.h"
 extern "C" {
 #include <libswscale/swscale.h>
 }
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -81,6 +80,7 @@ struct Picture {
     bool error = false;
     uint64_t source = 0;
     bool split = false;
+    CarplayCodec codec = CARPLAY_CODEC_UNKNOWN;
 };
 
 class Video final : public core::IVideoOutput {
@@ -90,7 +90,7 @@ class Video final : public core::IVideoOutput {
     Picture latest;
     bool splitArea = false; // decoderMutex, applied to the next decoded picture
     unsigned headersLogged = 0;
-    std::atomic<bool> softwareRequested{false};
+    bool needKeyFrame = false;
 
     void notify() {
         // A slow viewer can skip frames but must never block the decoder.
@@ -106,12 +106,19 @@ class Video final : public core::IVideoOutput {
     }
 public:
     const int ready = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    explicit Video(AVBufferRef* device) { decoder.setHardwareDevice(device); }
+    explicit Video(const NativeVideo& output) {
+        decoder.setHardwareDevice(output.device(), output.supportsHevc());
+        std::fprintf(stderr, "AllPlay screen HEVC available=%d\n", int(decoder.canDecodeHevc()));
+    }
     ~Video() override { if (ready >= 0) close(ready); }
+    HevcStatus hevcStatus() const override { return decoder.hevcStatus(); }
 
-    void requestSoftware() {
-        softwareRequested = true;
-        std::lock_guard<std::mutex> lock(pictureMutex);
+    void requestSoftware(uint64_t source) {
+        std::lock_guard<std::mutex> lock(decoderMutex);
+        std::lock_guard<std::mutex> publish(pictureMutex);
+        if (source != latest.source) return; // A new configuration superseded the failed picture.
+        decoder.fallbackToSoftware();
+        needKeyFrame = true;
         invalidate();
     }
     void viewArea(float codedWidth, float codedHeight, float x, float y,
@@ -135,18 +142,19 @@ public:
     }
     void configure(core::VideoCodec codec, int, int, const std::vector<uint8_t>& data) override {
         std::lock_guard<std::mutex> lock(decoderMutex);
+        needKeyFrame = false;
         auto action = decoder.configure(codec, data);
         std::lock_guard<std::mutex> publish(pictureMutex);
         if (action == Decoder::Action::Unchanged && !latest.error) return;
-        invalidate(action == Decoder::Action::Failed);
+        invalidate(action == Decoder::Action::Failed && hevcStatus() != HevcStatus::RetryH264);
     }
     bool feedAnnexB(const uint8_t* bytes, size_t length) override {
         return feedAnnexBTimed(bytes, length, AV_NOPTS_VALUE, 0);
     }
     bool feedAnnexBTimed(const uint8_t* bytes, size_t length, int64_t ptsUs, int64_t arrivalUs) override {
         std::lock_guard<std::mutex> lock(decoderMutex);
-        if (softwareRequested.exchange(false)) {
-            decoder.fallbackToSoftware();
+        if (needKeyFrame) {
+            needKeyFrame = false;
             return false; // Request an IDR for the new decoder's reference chain.
         }
         bool copied = true;
@@ -160,7 +168,10 @@ public:
                 latest.frame->height != ref->height || latest.frame->format != ref->format ||
                 latest.split != split))
                 ++latest.source;
-            latest = {std::move(ref), latest.number + 1, Clock::now(), false, latest.source, split};
+            // Keep the codec with this picture, even if a new configuration
+            // arrives before the presentation thread submits it.
+            latest = {std::move(ref), latest.number + 1, Clock::now(), false, latest.source, split,
+                      decoder.codec() == core::VideoCodec::HEVC ? CARPLAY_CODEC_HEVC : CARPLAY_CODEC_H264};
             notify();
         }, ptsUs, arrivalUs);
         return ok && copied;
@@ -173,6 +184,7 @@ public:
         std::lock_guard<std::mutex> lock(decoderMutex);
         splitArea = false;
         headersLogged = 0;
+        needKeyFrame = false;
         decoder.reset();
         std::lock_guard<std::mutex> publish(pictureMutex);
         invalidate();
@@ -402,6 +414,7 @@ struct Pump {
     const bool nativeTags = pipeFlagEnabled("ALLPLAY_RAW_TIMING");
     // Older supervisors validate all 16 low bits as the frame width.
     const bool decoderTags = nativeTags && pipeFlagEnabled("ALLPLAY_RAW_DECODER");
+    const bool codecTags = decoderTags && pipeFlagEnabled("ALLPLAY_RAW_CODEC");
     bool rawTiming = false;
     int64_t arrival = 0, outputStart = 0, pipeStart = 0;
     ViewAreas areas{};
@@ -471,7 +484,7 @@ struct Pump {
 #endif
 #ifdef ALLPLAY_RECEIVER_TOUCH_TEST
         // Simulate the same failed frame as a VA readback error on loopback.
-        if (action == "test-fallback") { video.requestSoftware(); return; }
+        if (action == "test-fallback") { video.requestSoftware(video.snapshot().source); return; }
 #endif
         if (action == "timing") {
             rawTiming = nativeTags && a == 1 && b == 0;
@@ -581,7 +594,7 @@ struct Pump {
                     refresh = Clock::now() + 2s; // Heartbeat on static video and waiting pages.
                     const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
                     NativeVideo::Timings timings{};
-                    if (hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings)) {
+                    if (hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec)) {
                         touch.image = nativeContent;
                         if (fresh) reportFrame(&timings);
                         measure = false;
@@ -592,15 +605,17 @@ struct Pump {
                             pic.frame = NativeVideo::download(pic.frame.get());
                             if (!pic.frame) {
                                 std::fputs("VAAPI readback failed, requesting software decode\n", stderr);
-                                video.requestSoftware();
+                                video.requestSoftware(pic.source);
                                 measure = false;
                                 continue;
                             }
                         }
                         uint32_t flags = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
                                          rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
-                        if (decoderTags && page == Page::Video)
+                        if (decoderTags && page == Page::Video) {
                             flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
+                            if (codecTags) flags |= pic.codec;
+                        }
                         if (!canvas.render(page, pic.frame.get(), split, flags)) {
                             std::fputs("Cannot render AllPlay frame\n", stderr);
                             return 1;
@@ -659,7 +674,7 @@ struct Pump {
 
 int receive([[maybe_unused]] const char* state) {
     NativeVideo output(nativeContent.w, nativeContent.h);
-    Video video(output.device());
+    Video video(output);
     if (!output.device()) std::fputs("AllPlay video: using software decoder\n", stderr);
     allplay::VehicleInputs inputs;
     auto audio = makeAudioOutput("mediaserver", "app_out_announcement", true, &inputs.prompt);

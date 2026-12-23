@@ -1,11 +1,11 @@
 /**
  * @file   ffmpeg_decoder.h
- * @brief  H.264/HEVC software decode (libavcodec), AnnexB in, AVFrame out
+ * @brief  CarPlay VA-API decode with H.264 software fallback, AnnexB in, AVFrame out
  * @author blt
  */
 
 // ============================================================================
-// host/media/ffmpeg_decoder.h -- H.264/HEVC software decode (libavcodec)
+// host/media/ffmpeg_decoder.h -- H.264/HEVC decode (libavcodec)
 // ============================================================================
 // Decoding only, no SDL -- keeps ffmpeg's API surface in one file so SDK changes are easy to locate.
 //
@@ -23,6 +23,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 }
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -32,6 +33,7 @@ namespace allplay {
 
 class FfmpegVideoDecoder {
 public:
+    using HevcStatus = core::IVideoOutput::HevcStatus;
     enum class Action {
         Rebuilt,     ///< Decoder created/rebuilt
         Unchanged,   ///< Config identical to current, rebuild skipped (avoids periodic black frames)
@@ -43,12 +45,14 @@ public:
     FfmpegVideoDecoder(const FfmpegVideoDecoder&) = delete;
     FfmpegVideoDecoder& operator=(const FfmpegVideoDecoder&) = delete;
 
-    /// Before configure(), optionally provide a VAAPI device. The caller keeps
-    /// its own reference. The output callback may now receive hardware frames.
-    void setHardwareDevice(AVBufferRef* device);
+    /// The caller keeps its device reference. Advertise HEVC only after
+    /// confirming the driver's Main profile decode entry point.
+    void setHardwareDevice(AVBufferRef* device, bool hevcMain = false);
+    HevcStatus hevcStatus() const { return hevc_.load(); }
+    bool canDecodeHevc() const { return hevcStatus() == HevcStatus::Available; }
 
     /// Call between decode() calls, e.g. if the display cannot import a surface.
-    /// On success feed a keyframe next. Repeated calls leave software decoding alone.
+    /// H.264 can resume on a keyframe. HEVC must wait for a new avcC from the phone.
     bool fallbackToSoftware();
 
     /// Configure (rebuild) the decoder from avcC/hvcC.
@@ -56,6 +60,7 @@ public:
     Action configure(core::VideoCodec codec, const std::vector<uint8_t>& codecData);
 
     bool usable() const { return ctx_ != nullptr; }
+    core::VideoCodec codec() const { return codec_; }
 
     /// Feed one AnnexB frame; decoded frames (0..n) go through the onFrame callback, and a frame is invalid once the callback returns.
     /// Returns false = decoder unusable (the caller should gate until a keyframe instead of continuing to feed).
@@ -75,9 +80,12 @@ public:
 
 private:
     void close();
+    bool open(const AVCodec* dec, const std::vector<uint8_t>& extradata);
+    void disableHardware(core::VideoCodec failedCodec);
     bool receiveAll(const std::function<void(const AVFrame*)>& onFrame);
 
     AVBufferRef*         device_ = nullptr;
+    std::atomic<HevcStatus> hevc_{HevcStatus::Unavailable};
     bool                 hardwareActive_ = false;
     AVCodecContext*      ctx_   = nullptr;
     AVPacket*            pkt_   = nullptr;

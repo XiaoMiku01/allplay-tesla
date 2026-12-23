@@ -29,6 +29,11 @@ class IVideoOutput {
 public:
     virtual ~IVideoOutput() = default;
 
+    // Queried by the control thread while frames arrive on the video thread.
+    // RetryH264 means the sender must supply a new AVC configuration.
+    enum class HevcStatus { Unavailable, Available, RetryH264 };
+    virtual HevcStatus hevcStatus() const { return HevcStatus::Unavailable; }
+
     /// Called after receiving the config frame (avcC/hvcC); codecData = ISO BMFF avcC/hvcC record (without the fourcc).
     virtual void configure(VideoCodec codec, int width, int height,
                            const std::vector<uint8_t>& codecData) = 0;

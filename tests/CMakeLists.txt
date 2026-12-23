@@ -32,6 +32,16 @@ allplay_test(hotspot-receiver test_hotspot_receiver.cpp "${platform}/posix/net_n
 target_compile_definitions(test-hotspot-receiver PRIVATE ALLPLAY_HOTSPOT)
 target_link_libraries(test-hotspot-receiver PRIVATE allplay_core)
 add_test(NAME receiver-check COMMAND carplay-allplay --check)
+allplay_test(vaapi-device test_vaapi_device.cpp)
+target_link_libraries(test-vaapi-device PRIVATE native_video)
+target_link_options(test-vaapi-device PRIVATE -Wl,--wrap=readlink -Wl,--wrap=__readlink_chk)
+allplay_test(screen-negotiation test_screen_negotiation.cpp)
+target_link_libraries(test-screen-negotiation PRIVATE allplay_core)
+allplay_test(screen-decoder test_screen_decoder.cpp)
+target_link_libraries(test-screen-decoder PRIVATE native_video)
+target_link_options(test-screen-decoder PRIVATE -Wl,--wrap=avcodec_find_decoder
+    -Wl,--wrap=avcodec_get_hw_config -Wl,--wrap=avcodec_open2
+    -Wl,--wrap=avcodec_send_packet -Wl,--wrap=avcodec_receive_frame)
 if(TARGET AllPlayView AND CMAKE_NM)
     add_test(NAME plugin-entry COMMAND "${CMAKE_NM}" -D --defined-only "$<TARGET_FILE:AllPlayView>")
     set_tests_properties(plugin-entry PROPERTIES PASS_REGULAR_EXPRESSION " T LoadPlugin[\r\n]")

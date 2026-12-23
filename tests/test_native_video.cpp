@@ -1,5 +1,6 @@
-// Offscreen test for 180 H.264 testsrc2 frames at 60 Hz, encoded without B frames.
-// Each record is a big-endian u32 length and either avcC (first) or one AnnexB AU.
+// Offscreen test for 180 H.264 or HEVC testsrc2 frames at 60 Hz, without B frames.
+// Each record is a big-endian u32 length and either avcC/hvcC (first) or one AnnexB AU.
+// ALLPLAY_RENDER=download tests VA readback without requiring X11 pixmap presentation.
 #include "native_video.h"
 #include "media/ffmpeg_decoder.h"
 
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -110,14 +112,37 @@ struct Target {
         return video.attach(window, pixmap);
     }
 
-    bool notified(bool split) {
+    bool notified(bool split, CarplayCodec codec) {
         XSync(x, False);
         XEvent event{};
         const auto& msg = event.xclient;
         return XCheckTypedWindowEvent(x, window, ClientMessage, &event) &&
                msg.send_event && msg.message_type == notify && msg.format == 32 &&
                msg.data.l[0] == long(pixmap) && msg.data.l[1] == 1 && msg.data.l[2] == split &&
+               msg.data.l[3] == (CARPLAY_DIRECT_CLOCK | codec) &&
                !XCheckTypedWindowEvent(x, window, ClientMessage, &event);
+    }
+
+    bool recordSample(std::vector<unsigned long>& pixels) {
+        if (std::all_of(pixels.begin(), pixels.end(), [&](auto p){ return p == pixels.front(); }))
+            return false;
+        if (!previous.empty() && previous != pixels) ++changed;
+        previous.swap(pixels);
+        ++samples;
+        return true;
+    }
+
+    bool sampleDownload(const AVFrame& frame) {
+        // The synthetic clips are 8-bit 4:2:0. Compare the central luma strip
+        // independently of the driver's choice of planar or interleaved chroma.
+        if ((frame.format != AV_PIX_FMT_NV12 && frame.format != AV_PIX_FMT_YUV420P) ||
+            frame.linesize[0] < width) return false;
+        std::vector<unsigned long> pixels;
+        for (int y = height / 2 - 2; y < height / 2 + 2; ++y) {
+            const auto* row = frame.data[0] + y * frame.linesize[0];
+            pixels.insert(pixels.end(), row, row + width);
+        }
+        return recordSample(pixels);
     }
 
     bool sample() {
@@ -136,9 +161,7 @@ struct Target {
             }
         }
         XDestroyImage(image);
-        if (bright < width * rows / 4 ||
-            std::all_of(pixels.begin(), pixels.end(), [&](auto p){ return p == pixels.front(); }))
-            return false;
+        if (bright < width * rows / 4) return false;
         // A hard-coded 1180x1020 blit could pass the center-strip test but
         // leave the wide test pattern's bottom-right color bar untouched.
         if (previous.empty()) {
@@ -148,10 +171,7 @@ struct Target {
             XDestroyImage(corner);
             if (!painted) return false;
         }
-        if (!previous.empty() && previous != pixels) ++changed;
-        previous.swap(pixels);
-        ++samples;
-        return true;
+        return recordSample(pixels);
     }
 };
 
@@ -169,24 +189,44 @@ int fail(const char* message) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool wide = argc == 3 && !std::strcmp(argv[1], "--wide");
-    if (!wide && argc != 2) return fail("usage: test-native-video [--wide] video-test.bin");
+    const auto* usage = "usage: test-native-video [--wide] [--hevc] video-test.bin";
+    bool wide = false, hevc = false;
+    for (int i = 1; i < argc - 1; ++i) {
+        if (!wide && !std::strcmp(argv[i], "--wide")) wide = true;
+        else if (!hevc && !std::strcmp(argv[i], "--hevc")) hevc = true;
+        else return fail(usage);
+    }
+    if (argc < 2 || argv[argc - 1][0] == '-') return fail(usage);
+    const char* mode = std::getenv("ALLPLAY_RENDER");
+    const bool downloadOnly = mode && !std::strcmp(mode, "download");
+    const auto codec = hevc ? core::VideoCodec::HEVC : core::VideoCodec::H264;
+    const auto tag = hevc ? CARPLAY_CODEC_HEVC : CARPLAY_CODEC_H264;
     const int width = wide ? 1920 : 1180, height = wide ? 1080 : 1020;
     std::ifstream in(argv[argc - 1], std::ios::binary);
     std::vector<uint8_t> bytes;
-    if (!readRecord(in, bytes)) return fail("missing or invalid avcC record");
+    if (!readRecord(in, bytes)) return fail("missing or invalid codec configuration record");
 
     NativeVideo video(width, height); // XInitThreads precedes the test display.
     if (!video.device()) return fail("no native VAAPI device");
     Target target(video, width, height);
-    if (!target.open()) return fail("cannot attach unmapped 24-bit X11 target");
+    if (!downloadOnly && !target.open()) return fail("cannot attach unmapped 24-bit X11 target");
     allplay::FfmpegVideoDecoder decoder;
-    decoder.setHardwareDevice(video.device()); // The decoder takes its own AVBufferRef.
-    if (decoder.configure(core::VideoCodec::H264, bytes) !=
-        allplay::FfmpegVideoDecoder::Action::Rebuilt) return fail("decoder configuration");
+    decoder.setHardwareDevice(video.device(), video.supportsHevc());
+    if (hevc && !decoder.canDecodeHevc()) return fail("no FFmpeg VAAPI HEVC decoder");
+    if (decoder.configure(codec, bytes) != allplay::FfmpegVideoDecoder::Action::Rebuilt ||
+        decoder.codec() != codec) return fail("decoder configuration");
 
     std::shared_ptr<AVFrame> last(av_frame_alloc(), [](AVFrame* f){ av_frame_free(&f); });
     if (!last) return fail("frame allocation");
+    std::shared_ptr<AVFrame> copy;
+    int downloads = 0;
+    auto download = [&] {
+        copy = NativeVideo::download(last.get());
+        if (!copy || !copy->data[0] || copy->format == AV_PIX_FMT_VAAPI ||
+            copy->width != width || copy->height != height) return false;
+        ++downloads;
+        return true;
+    };
     int decoded = 0, presented = 0, notified = 0, previousChanges = 0;
     std::vector<double> decodeMs, presentMs, totalMs;
     auto start = Clock::now();
@@ -205,40 +245,48 @@ int main(int argc, char** argv) {
         auto ready = Clock::now();
         if (!ok || outputs != 1 || decoded != i+1) break;
         const bool split = wide && i >= viewerFrames && i < 2 * viewerFrames;
-        if (!video.present(last.get(), true, split)) break;
+        if (downloadOnly) {
+            if (!download()) break;
+        } else {
+            if (!video.present(last.get(), true, split, 0, nullptr, tag)) break;
+            ++presented;
+        }
         auto shown = Clock::now();
-        ++presented;
-        if (!target.notified(split)) break;
-        ++notified;
+        if (!downloadOnly) {
+            if (!target.notified(split, tag)) break;
+            ++notified;
+        }
         using Ms = std::chrono::duration<double, std::milli>;
         decodeMs.push_back(Ms(ready-before).count());
         presentMs.push_back(Ms(shown-ready).count());
         totalMs.push_back(Ms(Clock::now()-before).count());
-        if ((i+1) % sampleInterval == 0 && !target.sample()) break;
+        if ((i+1) % sampleInterval == 0 &&
+            !(downloadOnly ? target.sampleDownload(*copy) : target.sample())) break;
         if ((i+1) % viewerFrames == 0) {
             const int changes = target.changed - previousChanges;
             std::printf("viewer frames=%d-%d changes=%d\n", i+2-viewerFrames, i+1, changes);
-            if (!changes) return fail("viewer pixmap stayed static despite frame notifications");
+            if (!changes) return fail("rendered test pattern stayed static");
             previousChanges = target.changed;
-            if (i+1 < frames && !target.restart(i+1 == 2 * viewerFrames))
+            if (!downloadOnly && i+1 < frames && !target.restart(i+1 == 2 * viewerFrames))
                 return fail("cannot reattach restarted viewer");
         }
     }
 
     video.detach();
-    auto copy = last->hw_frames_ctx ? NativeVideo::download(last.get()) : nullptr;
-    bool downloaded = copy && copy->data[0] && copy->format != AV_PIX_FMT_VAAPI &&
-                      copy->width == last->width && copy->height == last->height;
-    std::printf("va_frames=%d direct=%d notified=%d samples=%d changed=%d download=%s %dx%d\n",
+    if (!downloadOnly && last->hw_frames_ctx) download();
+    const bool downloaded = downloads == (downloadOnly ? frames : 1);
+    std::printf("va_frames=%d direct=%d notified=%d samples=%d changed=%d download=%s %dx%d "
+                "codec=%s downloads=%d\n",
                 decoded, presented, notified, target.samples, target.changed,
-                downloaded ? "ok" : "failed", copy ? copy->width : 0, copy ? copy->height : 0);
+                downloaded ? "ok" : "failed", copy ? copy->width : 0, copy ? copy->height : 0,
+                hevc ? "hevc" : "h264", downloads);
     report("decode", decodeMs);
-    report("present", presentMs);
-    report("decode_to_notification", totalMs);
-    if (decoded != frames || presented != frames || notified != frames ||
+    report(downloadOnly ? "download" : "present", presentMs);
+    report(downloadOnly ? "decode_to_download" : "decode_to_notification", totalMs);
+    if (decoded != frames || (!downloadOnly && (presented != frames || notified != frames)) ||
         target.samples != frames / sampleInterval || !target.changed || !downloaded)
         return fail("incomplete VAAPI, pixmap, notification or download result");
     if (in.peek() != std::char_traits<char>::eof() || in.bad()) return fail("unexpected trailing data");
-    std::puts("PASS native VAAPI and offscreen X11 video");
+    std::puts(downloadOnly ? "PASS native VAAPI readback" : "PASS native VAAPI and offscreen X11 video");
     return 0;
 }

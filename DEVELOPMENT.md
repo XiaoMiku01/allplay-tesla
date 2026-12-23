@@ -131,9 +131,34 @@ allplay-tesla/
 
 SSDP 组播仅开放目的地址 `239.255.255.250` 的 UDP 1900，出站源端口也限定为 1900。单播响应、HTTP 控制和事件通知复用原有热点单播规则。首次升级 DLNA 时需要一起更新 `allplay-rootd` 和 `carplay-allplay`。
 
+### CarPlay 画面解码
+
+[NativeVideo](src/receiver/native_video.cpp) 核对 `renderD128` 的内核驱动和 X11 返回的 VA-API 驱动。支持 AMD 的 `amdgpu` 搭配 `radeonsi`，以及 Intel Atom 的 `i915` 搭配 `iHD` 或 `i965`。这项兼容只涉及视频处理，仓库中的 QtCar 配置仍仅适用于 AMD 车型的 2026.26.200.11 CN 固件。
+
+当驱动提供 HEVC Main 的解码入口，且系统 FFmpeg 支持 HEVC VA-API 时，接收器在 `/info` 顶层提供 `hevcInfo`。手机在 SETUP 中也提出 `hevc` 时，接收器将它加入 `enabledFeatures`。后续 `/info` 与本次协商一致。这两个字段的用法参考了 [Redline 的实测记录](https://dashboard-docs.redline-labs.com/design/carplay-port.html#hevc-2026-08-02)和 [xcertplay 的能力声明](https://github.com/shilapi/xcertplay/blob/master/shared/src/main/java/com/shilapi/xcertplay/airplay/AirPlayInfoPlist.kt)。
+
+排查时先看 `supervisor.log` 中的 `Screen HEVC offered`，再确认手机实际发来的配置。收到 `hvcC` 表示 H.265，收到 `avcC` 表示 H.264。首帧日志出现 `VAAPI HEVC active` 或 `VAAPI H.264 active` 即可确认硬解已经出帧。
+
+直显失败时先回读硬解帧。H.264 硬解失败后可用原有参数和关键帧恢复软解。HEVC 硬解失败后，接收器在下一次 `/feedback` 回应后关闭一次控制连接，让手机重新协商 H.264。重连会中断当前音视频，是否自动重连取决于手机。收到新的 `avcC` 前不会把 HEVC 数据送入 H.264 解码器。普通投屏的软解状态持续到接收器进程重启。驻车播放器保留独立的 VA-API 引用，仍要求硬解。
+
+在 Linux 测试构建中可单独运行以下三项 CTest 检查，无需 GPU。生成样片需要带 libx265 的 FFmpeg 命令行工具。
+
+```sh
+ctest --test-dir build/tests -R '^(vaapi-device|screen-negotiation|screen-decoder)$' --output-on-failure
+cmake --build build/tests --target test-native-video
+python3 tests/test_allplay_gpu.py --wide --hevc build/tests/hevc.bin
+```
+
+在具备匹配驱动和 X11 显示的目标系统上，使用生成的测试程序和样片验证 180 帧直显或回读。测试 H.264 时，在生成和播放命令中都去掉 `--hevc`。
+
+```sh
+./test-native-video --wide --hevc hevc.bin
+ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
+```
+
 ### 版本配套
 
-升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头标记软件解码和硬件解码，旧版 supervisor 不支持转发这些标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
+升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头或 X11 消息传递视频编码和解码方式。旧版 supervisor 不支持转发新的帧头标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
 
 ## 代码结构
 

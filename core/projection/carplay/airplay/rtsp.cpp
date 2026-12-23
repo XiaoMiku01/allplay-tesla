@@ -306,7 +306,7 @@ void RtspServer::handleConnection(std::shared_ptr<core::ITcpStream> stream)
         if (req.encrypted && resp.status == 101 && resp.header("Upgrade") == "PTTH/1.0") upgraded = true;
         if (afterResponse_) afterResponse_();
 
-        keep = isKeepAlive(req);
+        keep = isKeepAlive(req) && toLower(resp.header("Connection")) != "close";
         ++reqCount;
     }
     LOG_INFO("Control connection finished: %zu requests total, last read %s", reqCount,

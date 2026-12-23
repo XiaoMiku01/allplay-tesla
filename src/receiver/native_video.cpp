@@ -1,5 +1,4 @@
 #include "native_video.h"
-#include "carplay_controls.h"
 
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -12,7 +11,9 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 // This receiver owns its X connection. A view restart can invalidate the old
@@ -25,16 +26,27 @@ int onXError(Display*, XErrorEvent* err) {
     return 0;
 }
 
-bool nativeAmd() {
+enum class Gpu { Unsupported, Amd, Intel };
+
+Gpu nativeGpu() {
     // Never ask virtual/virgl render nodes to allocate VA surfaces.
     char buf[256]{};
     auto len = readlink("/sys/class/drm/renderD128/device/driver", buf, sizeof(buf)-1);
-    if (len <= 0 || len >= ssize_t(sizeof(buf)-1)) return false;
+    if (len <= 0 || len >= ssize_t(sizeof(buf)-1)) return Gpu::Unsupported;
     auto slash = std::strrchr(buf, '/');
-    return slash && !std::strcmp(slash+1, "amdgpu");
+    if (slash && !std::strcmp(slash+1, "amdgpu")) return Gpu::Amd;
+    if (slash && !std::strcmp(slash+1, "i915")) return Gpu::Intel;
+    return Gpu::Unsupported;
 }
 
-AVBufferRef* openVa(Display* x) {
+bool matchesVendor(Gpu gpu, std::string_view vendor) {
+    // X11 may select a different VA driver than the one behind renderD128.
+    if (gpu == Gpu::Amd) return vendor.find("radeonsi") != vendor.npos;
+    return gpu == Gpu::Intel && (vendor.rfind("Intel iHD driver", 0) == 0 ||
+                                 vendor.rfind("Intel i965 driver", 0) == 0);
+}
+
+AVBufferRef* openVa(Display* x, Gpu gpu) {
     auto* ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
     if (!ref) return nullptr;
     auto* ctx = reinterpret_cast<AVHWDeviceContext*>(ref->data);
@@ -49,7 +61,7 @@ AVBufferRef* openVa(Display* x) {
         vaTerminate(static_cast<AVVAAPIDeviceContext*>(context->hwctx)->display);
     };
     const char* vendor = vaQueryVendorString(hw->display);
-    if (!vendor || !std::strstr(vendor, "radeonsi") || av_hwdevice_ctx_init(ref) < 0) {
+    if (!vendor || !matchesVendor(gpu, vendor) || av_hwdevice_ctx_init(ref) < 0) {
         av_buffer_unref(&ref);
         return nullptr;
     }
@@ -93,11 +105,13 @@ NativeVideo::NativeVideo(int width, int height) : state(new State(width, height)
         height != carplay_content_height(width)) return;
     auto& s = *state;
     auto* mode = std::getenv("ALLPLAY_RENDER");
-    if ((mode && !std::strcmp(mode, "software")) || !nativeAmd() || !XInitThreads()) return;
+    if (mode && !std::strcmp(mode, "software")) return;
+    const auto gpu = nativeGpu();
+    if (gpu == Gpu::Unsupported || !XInitThreads()) return;
     s.x = XOpenDisplay(nullptr);
     if (!s.x) return;
     s.previous = XSetErrorHandler(onXError);
-    s.ref = openVa(s.x);
+    s.ref = openVa(s.x, gpu);
     if (!s.ref) return;
     auto* ctx = reinterpret_cast<AVHWDeviceContext*>(s.ref->data);
     s.va = static_cast<AVVAAPIDeviceContext*>(ctx->hwctx)->display;
@@ -108,6 +122,19 @@ NativeVideo::NativeVideo(int width, int height) : state(new State(width, height)
 NativeVideo::~NativeVideo() = default;
 AVBufferRef* NativeVideo::device() const { return state->ref; }
 unsigned NativeVideo::xErrorCount() { return xErrors.load(); }
+
+bool NativeVideo::supportsHevc() const {
+    if (!state->va) return false;
+    const int capacity = vaMaxNumEntrypoints(state->va);
+    if (capacity <= 0) return false;
+    std::vector<VAEntrypoint> entries(capacity);
+    int count = 0;
+    if (vaQueryConfigEntrypoints(state->va, VAProfileHEVCMain, entries.data(), &count) !=
+        VA_STATUS_SUCCESS || count < 0 || count > capacity) return false;
+    for (int i = 0; i < count; ++i)
+        if (entries[i] == VAEntrypointVLD) return true;
+    return false;
+}
 
 Display* NativeVideo::parkConnection() {
     // Both presenters are driven on the same thread. Keep the independent
@@ -164,7 +191,7 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
 }
 
 bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
-                          int64_t arrivalUs, Timings* timings) {
+                          int64_t arrivalUs, Timings* timings, CarplayCodec codec) {
     auto& s = *state;
     if (!s.pixmap || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||
         frame->width <= 0 || frame->height <= 0 || frame->width > 8192 || frame->height > 8192)
@@ -212,7 +239,7 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
     msg.data.l[0] = long(s.pixmap);
     msg.data.l[1] = fresh;
     msg.data.l[2] = split;
-    msg.data.l[3] = 1; // Accept optional vblank reports on the viewer event pipe.
+    msg.data.l[3] = CARPLAY_DIRECT_CLOCK | codec;
     msg.data.l[4] = fresh ? uint32_t(arrivalUs) : 0;
     bool sent = status == VA_STATUS_SUCCESS && errors == xErrors.load() &&
                 XSendEvent(s.x, s.window, False, NoEventMask, &event);

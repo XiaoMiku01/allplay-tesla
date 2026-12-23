@@ -125,7 +125,8 @@ Ptr viewArea(int width, int height, bool splitEnabled)
 
 }  // namespace
 
-std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackOffer& offer)
+std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackOffer& offer,
+                                    bool screenHevc)
 {
     const int width = info.width, height = info.height;
 
@@ -236,6 +237,8 @@ std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackO
         {"displays",      array(displays)},
         {"hidDevices",    array(hidDevices)},
     };
+    // Screen codec capability is independent of parked video playback.
+    if (screenHevc) root.emplace_back("hevcInfo", dict({}));
     const auto btMac = info.readBtMac ? info.readBtMac() : info.btMac;
     if (!btMac.empty()) root.emplace_back("bluetoothIDs", array({str(btMac)}));
     if (offer.videoPlaybackInfo) {

@@ -165,7 +165,9 @@ RtspResponse Session::handleInfo()
     RtspResponse r = RtspResponse::ok();
     r.setHeader("Content-Type", "application/x-apple-binary-plist");
     const auto offer = park_.info(*info_);
-    r.body = buildInfoPlist(*info_, offer);
+    const bool hevc = screenHevc_.value_or(video_ &&
+        video_->hevcStatus() == core::IVideoOutput::HevcStatus::Available);
+    r.body = buildInfoPlist(*info_, offer, hevc);
     park_.logProfile(r.body);
     const std::string s(r.body.begin(), r.body.end());
     LOG_INFO("/info %zu bytes features=0x%llx audioFormats=%s audioLatencies=%s bluetoothIDs=%s",
@@ -475,18 +477,23 @@ RtspResponse Session::handleSetup(const RtspRequest& req)
     closeLocation();
     openEventChannel();   // if the channel exists, only swap in this session's keys (see the comment in the function)
     const auto features = bplist::dictGet(root, "features");
+    const auto offered = [&](const char* name) {
+        return features && features->type == bplist::NodeType::Array &&
+            std::any_of(features->array.begin(), features->array.end(),
+                        [name](const auto& f) { return bplist::strOf(f) == name; });
+    };
     std::vector<bplist::Ptr> enabled{bplist::str("iAPChannel"), bplist::str("viewAreas")};
+    const bool phoneHevc = offered("hevc");
+    screenHevc_ = phoneHevc && video_ &&
+                  video_->hevcStatus() == core::IVideoOutput::HevcStatus::Available;
+    if (*screenHevc_) enabled.push_back(bplist::str("hevc"));
+    LOG_INFO("Screen HEVC offered=%d enabled=%d", int(phoneHevc), int(*screenHevc_));
     if (!shared_.empty() && park_.begin(features, eventChannel_.get(), req.verifiedPeer))
         enabled.push_back(bplist::str("videoPlayback"));
-    phoneSupportsViewAreas_ = features && features->type == bplist::NodeType::Array &&
-        std::any_of(features->array.begin(), features->array.end(),
-                    [](const auto& f) { return bplist::strOf(f) == "viewAreas"; });
+    phoneSupportsViewAreas_ = offered("viewAreas");
     if ((locationFix_ || vehicleStatus_) && req.verifiedPeer.valid && mfi_ && eventChannel_) {
         // Older phones can initiate iAP over /command without a features
         // array. Only actively probe when the controller offered the channel.
-        const bool offered = features && features->type == bplist::NodeType::Array &&
-            std::any_of(features->array.begin(), features->array.end(),
-                        [](const auto& f) { return bplist::strOf(f) == "iAPChannel"; });
         core::iap2::WirelessTriggerConfig config;
         config.name = info_->name;
         config.timeoutMs = 10000;
@@ -499,7 +506,7 @@ RtspResponse Session::handleSetup(const RtspRequest& req)
             [this](const auto& bytes, uint64_t generation) {
                 return sessionActive() && eventChannel_ &&
                        eventChannel_->sendIapMessage(bytes, generation);
-            }, offered);
+            }, offered("iAPChannel"));
         eventChannel_->setIapReceiver([this](const auto& bytes) { locationLink_->feed(bytes); });
     }
     if (!ntpSock_) openNtp();
@@ -599,6 +606,15 @@ RtspResponse Session::handleFeedback(const RtspRequest& req)
     if (++n <= 3 || n % 30 == 0)
         LOG_INFO("/feedback #%d body=%zu", n, req.body.size());
     RtspResponse r = RtspResponse::ok();
+    // A keyframe request cannot change codecs. Finish this round trip, then
+    // let the phone repeat /info and SETUP without HEVC. This is one-shot:
+    // the output keeps HEVC disabled through the reconnect.
+    if (screenHevc_.value_or(false) &&
+        video_->hevcStatus() == core::IVideoOutput::HevcStatus::RetryH264) {
+        LOG_WARN("Screen HEVC failed, closing session to renegotiate H.264 software");
+        screenHevc_ = false;
+        r.setHeader("Connection", "close");
+    }
     if (!audioStreams_.empty()) {
         std::vector<bplist::Ptr> out;
         for (const auto& s : audioStreams_) {
@@ -747,6 +763,7 @@ void Session::closeLocation()
 void Session::markDisconnected()
 {
     sessionActive_ = false;
+    screenHevc_.reset();
     {
         std::lock_guard<std::mutex> guard(peerMutex_);
         pairedPhone_ = {};

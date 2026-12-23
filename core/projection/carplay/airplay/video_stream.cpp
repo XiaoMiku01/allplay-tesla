@@ -103,6 +103,8 @@ void ScreenStream::handleConnection(core::ITcpStream& stream)
     };
     auto recover = [&](bool failed) {
         if (!configured_ || !needsKeyFrame_ || !onNeedKeyFrame_ || stop_.load()) return;
+        if (codec_ == core::VideoCodec::HEVC && video_ &&
+            video_->hevcStatus() == core::IVideoOutput::HevcStatus::RetryH264) return;
         const auto now = Clock::now();
         if (!failed && now < nextRequest) return;
         nextRequest = now + retry;

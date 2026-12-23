@@ -20,10 +20,12 @@ def wait_for(path, pattern, count=1):
     raise AssertionError((pattern, text))
 
 
-def receiver(binaries, err, output=sp.DEVNULL):
+def receiver(binaries, err, output=sp.DEVNULL, *, native_tags=False):
+    tags = "1" if native_tags else "0"
     return sp.Popen(
         [binaries / "test-receiver-touch"], stdin=sp.PIPE, stdout=output, stderr=err,
-        env=dict(os.environ, ALLPLAY_RENDER="software", ALLPLAY_MIC="off"),
+        env=dict(os.environ, ALLPLAY_RENDER="software", ALLPLAY_MIC="off",
+                 ALLPLAY_RAW_TIMING=tags, ALLPLAY_RAW_DECODER=tags, ALLPLAY_RAW_CODEC=tags),
     )
 
 
@@ -97,14 +99,18 @@ def exercise_view_areas(binaries, sample, logs, *, ack_only):
     mode = "areas-ack" if ack_only else "areas"
     server = logs / f"{mode}-receiver.log"
     phone = logs / f"{mode}-phone.log"
-    wide, narrow = 1920, 1920 | 0x10000
+    # Exercise both the legacy header and the current native supervisor flags.
+    # A real software-decoded H.264 picture carries both tags across resizes.
+    software_h264 = (1 << 14) | (1 << 12)
+    wide = 1920 | (software_h264 if ack_only else 0)
+    narrow = wide | 0x10000
     pixels = bytearray(1920 * 1080 * 4)
 
     def read_plist(name, count=1):
         data = wait_for(phone, rf"{name} plist=([0-9a-f]+)\n", count)
         return plistlib.loads(bytes.fromhex(data))
 
-    with server.open("wb") as err, receiver(binaries, err, sp.PIPE) as rx:
+    with server.open("wb") as err, receiver(binaries, err, sp.PIPE, native_tags=ack_only) as rx:
         port = wait_for(server, r"Receiver ready: ifname=lo .*port=(\d+)")
 
         def frame():
@@ -117,6 +123,12 @@ def exercise_view_areas(binaries, sample, logs, *, ack_only):
         def send(stream, command):
             stream.write(command.encode())
             stream.flush()
+
+        # Observe the waiting page before starting the phone. It has neither
+        # decoder nor codec bits, even when native tags are enabled.
+        status = 1920 | (1 << 31) | (1 << 17)
+        if ack_only:
+            assert frame() == status
 
         with phone.open("wb") as out, sp.Popen(
             [binaries / "fake_phone", "--port", port, "--h264", sample, f"--test-view-{mode}",
@@ -134,6 +146,12 @@ def exercise_view_areas(binaries, sample, logs, *, ack_only):
                 assert tuple(rect[k] for k in fields) == (0, 0, 1188, 1028), rect
             assert ("viewAreas" in read_plist("setup").get("features", [])) == ack_only
             wait_for(server, "Event channel: phone connected")
+            if ack_only:
+                # Skip any intermediate connecting page.
+                deadline = time.monotonic() + 3
+                while (tag := frame()) == status:
+                    assert time.monotonic() < deadline, server.read_text()
+                assert tag == wide, (tag, server.read_text())
             assert [frame() for _ in range(3)] == [wide] * 3
 
             expected = []

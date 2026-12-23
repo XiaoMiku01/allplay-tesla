@@ -81,6 +81,7 @@ bool hvcCToAnnexB(const std::vector<uint8_t>& c, std::vector<uint8_t>* out)
 
 bool supportsVaapi(const AVCodec* decoder)
 {
+    if (!decoder) return false;
     for (int i = 0; const auto* config = avcodec_get_hw_config(decoder, i); ++i) {
         if (config->device_type == AV_HWDEVICE_TYPE_VAAPI &&
             config->pix_fmt == AV_PIX_FMT_VAAPI &&
@@ -113,23 +114,34 @@ FfmpegVideoDecoder::~FfmpegVideoDecoder()
     av_buffer_unref(&device_);
 }
 
-void FfmpegVideoDecoder::setHardwareDevice(AVBufferRef* device)
+void FfmpegVideoDecoder::setHardwareDevice(AVBufferRef* device, bool hevcMain)
 {
-    if ((!device && !device_) || (device && device_ && device->data == device_->data)) return;
     AVBufferRef* next = device ? av_buffer_ref(device) : nullptr;
     if (device && !next) LOG_WARN("%s: VAAPI reference failed, using software", kTag);
-    if (ctx_ && codec_ == core::VideoCodec::H264) close();
+    close();
     av_buffer_unref(&device_);
     device_ = next;
+    hevc_ = device_ && hevcMain && supportsVaapi(avcodec_find_decoder(AV_CODEC_ID_HEVC))
+        ? HevcStatus::Available : HevcStatus::Unavailable;
+}
+
+void FfmpegVideoDecoder::disableHardware(core::VideoCodec failedCodec)
+{
+    // Drop only this decoder's reference. The parked player owns its own.
+    close();
+    av_buffer_unref(&device_);
+    hevc_ = failedCodec == core::VideoCodec::HEVC ? HevcStatus::RetryH264 : HevcStatus::Unavailable;
+    LOG_WARN("%s: VAAPI disabled, %s", kTag, failedCodec == core::VideoCodec::HEVC ?
+             "waiting for H.264 configuration" : "switching to H.264 software");
 }
 
 bool FfmpegVideoDecoder::fallbackToSoftware()
 {
     if (!device_) return usable();
-    LOG_WARN("%s: VAAPI disabled, switching to software", kTag);
-    setHardwareDevice(nullptr); // closes H.264 first so config dedup cannot retain the old context
-    if (usable()) return true;
-    return !codecData_.empty() && configure(codec_, codecData_) == Action::Rebuilt;
+    disableHardware(codec_);
+    // Neither HEVC parameter sets nor an HEVC keyframe can start AVC decoding.
+    return codec_ == core::VideoCodec::H264 && !codecData_.empty() &&
+           configure(codec_, codecData_) == Action::Rebuilt;
 }
 
 void FfmpegVideoDecoder::close()
@@ -149,36 +161,58 @@ FfmpegVideoDecoder::configure(core::VideoCodec codec, const std::vector<uint8_t>
     // The phone resends the same avcC in response to forceKeyFrame -- do not rebuild when the config is unchanged (otherwise periodic black frames)
     if (ctx_ && codec == codec_ && codecData == codecData_) return Action::Unchanged;
 
-    // Prepare extradata first: on failure do not tear down the existing decoder (make do if possible)
-    std::vector<uint8_t> extradata;
-    const bool parsed = (codec == core::VideoCodec::HEVC) ? hvcCToAnnexB(codecData, &extradata)
-                                                          : avcCToAnnexB(codecData, &extradata);
-    if (!parsed) {
-        LOG_ERROR("%s: codecData parse failed (%s, %zu bytes), cannot get parameter sets",
-                  kTag, codec == core::VideoCodec::HEVC ? "hvcC" : "avcC", codecData.size());
-        return Action::Failed;
-    }
-
-    const AVCodec* dec = avcodec_find_decoder(codec == core::VideoCodec::HEVC ? AV_CODEC_ID_HEVC
-                                                                             : AV_CODEC_ID_H264);
-    if (!dec) {
-        LOG_ERROR("%s: this ffmpeg build has no %s decoder",
-                  kTag, codec == core::VideoCodec::HEVC ? "HEVC" : "H.264");
-        return Action::Failed;
-    }
-
+    // A configuration change can switch codecs. Never deliver its access
+    // units to the old context, even if parsing the new configuration fails.
     close();
+    const bool hevc = codec == core::VideoCodec::HEVC;
+    if (hevc && !canDecodeHevc()) return Action::Failed;
+    std::vector<uint8_t> extradata;
+    const bool parsed = hevc ? hvcCToAnnexB(codecData, &extradata)
+                             : avcCToAnnexB(codecData, &extradata);
+    const AVCodec* dec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+    if (!parsed || !dec) {
+        if (!parsed)
+            LOG_ERROR("%s: invalid %s configuration (%zu bytes)", kTag,
+                      hevc ? "hvcC" : "avcC", codecData.size());
+        else
+            LOG_ERROR("%s: no %s decoder available", kTag, hevc ? "HEVC" : "H.264");
+        if (hevc) disableHardware(codec);
+        return Action::Failed;
+    }
+
+    if (!open(dec, extradata)) {
+        if (!device_) {
+            close();
+            return Action::Failed;
+        }
+        disableHardware(codec);
+        if (hevc) return Action::Failed; // Wait for avcC before opening a software decoder.
+        if (!open(dec, extradata)) {
+            close();
+            return Action::Failed;
+        }
+    }
+
+    codec_ = codec;
+    codecData_ = codecData;
+    // A sender may switch to AVC itself before the next control round trip.
+    if (!hevc && !device_) hevc_ = HevcStatus::Unavailable;
+    width_ = height_ = 0; // Updated by the first picture.
+    LOG_INFO("%s: decoder configured %s, extradata %zu bytes (parameter sets converted to AnnexB)",
+             kTag, hevc ? "HEVC" : "H.264", extradata.size());
+    return Action::Rebuilt;
+}
+
+bool FfmpegVideoDecoder::open(const AVCodec* dec, const std::vector<uint8_t>& extradata)
+{
     ctx_ = avcodec_alloc_context3(dec);
-    if (!ctx_) return Action::Failed;
+    if (!ctx_) return false;
 
     // extradata uses AnnexB (with start codes) -- if the first byte is 0x01, the decoder thinks the data is
     // length-prefixed and then decodes all fed AnnexB wrong. Must give a zero-padded buffer with +padding size.
     ctx_->extradata = static_cast<uint8_t*>(
         av_mallocz(extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
-    if (!ctx_->extradata) {
-        close();
-        return Action::Failed;
-    }
+    if (!ctx_->extradata) return false;
     std::memcpy(ctx_->extradata, extradata.data(), extradata.size());
     ctx_->extradata_size = int(extradata.size());
 
@@ -189,47 +223,25 @@ FfmpegVideoDecoder::configure(core::VideoCodec codec, const std::vector<uint8_t>
     ctx_->pkt_timebase = {1, 1000000};
     ctx_->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 
-    if (device_ && codec == core::VideoCodec::H264) {
-        if (supportsVaapi(dec) && (ctx_->hw_device_ctx = av_buffer_ref(device_))) {
-            ctx_->get_format = selectVaapi;
-            ctx_->thread_count = 1;
-            // Keep the latest picture and a viewer snapshot alive beyond the callback.
-            ctx_->extra_hw_frames = 3;
-        } else {
-            LOG_WARN("%s: VAAPI setup unavailable, using software", kTag);
-            av_buffer_unref(&device_);
+    if (device_) {
+        if (!supportsVaapi(dec) || !(ctx_->hw_device_ctx = av_buffer_ref(device_))) {
+            LOG_WARN("%s: VAAPI setup unavailable for %s", kTag, dec->name);
+            return false;
         }
+        ctx_->get_format = selectVaapi;
+        ctx_->thread_count = 1;
+        // Keep the latest picture and a viewer snapshot alive beyond the callback.
+        ctx_->extra_hw_frames = 3;
     }
-    const bool hardware = ctx_->hw_device_ctx != nullptr;
     const int ret = avcodec_open2(ctx_, dec, nullptr);
-    if (ret < 0 && hardware) {
-        LOG_WARN("%s: VAAPI open failed (%d), retrying in software", kTag, ret);
-        close();
-        av_buffer_unref(&device_);
-        return configure(codec, codecData);
-    }
     if (ret < 0) {
-        LOG_ERROR("%s: avcodec_open2 failed (%d)", kTag, ret);
-        close();
-        return Action::Failed;
+        LOG_ERROR("%s: %s open failed for %s (%d)", kTag, device_ ? "VAAPI" : "software", dec->name, ret);
+        return false;
     }
 
     pkt_   = av_packet_alloc();
     frame_ = av_frame_alloc();
-    if (!pkt_ || !frame_) {
-        close();
-        return Action::Failed;
-    }
-
-    codec_     = codec;
-    codecData_ = codecData;
-    // The negotiated values are only a hint; the real size is updated once the first frame is decoded
-    width_ = 0;
-    height_ = 0;
-
-    LOG_INFO("%s: decoder configured %s, extradata %zu bytes (parameter sets converted to AnnexB)",
-             kTag, codec == core::VideoCodec::HEVC ? "HEVC" : "H.264", extradata.size());
-    return Action::Rebuilt;
+    return pkt_ && frame_;
 }
 
 bool FfmpegVideoDecoder::receiveAll(const std::function<void(const AVFrame*)>& onFrame)
@@ -250,8 +262,9 @@ bool FfmpegVideoDecoder::receiveAll(const std::function<void(const AVFrame*)>& o
                 return false;
             }
             if (!hardwareActive_) {
-                LOG_INFO("%s: VAAPI H.264 active, first surface %dx%d",
-                         kTag, frame_->width, frame_->height);
+                LOG_INFO("%s: VAAPI %s active, first surface %dx%d", kTag,
+                         codec_ == core::VideoCodec::HEVC ? "HEVC" : "H.264",
+                         frame_->width, frame_->height);
                 hardwareActive_ = true;
             }
         }
@@ -278,8 +291,8 @@ bool FfmpegVideoDecoder::decode(const uint8_t* data, size_t len,
 {
     if (!ctx_ || !pkt_) return false;
 
-    // A failed VAAPI context has lost its reference chain. Retry the current
-    // IDR once, otherwise let ScreenStream request and gate on the next IDR.
+    // Only AVC can retry the current IDR in software. HEVC recovery requires
+    // a fresh configuration from the sender.
     const auto recover = [&] {
         return ctx_->hw_device_ctx && fallbackToSoftware() &&
                containsH264Idr(data, len) && decode(data, len, onFrame, ptsUs, arrivalUs);

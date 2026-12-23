@@ -18,9 +18,27 @@ enum {
 };
 typedef enum { CARPLAY_NO_CONTROL, CARPLAY_HANDLE, CARPLAY_LOCK } CarplayControl;
 
-// Native pipe frames carry the decoder in two unused width bits. A VAAPI
+// Native pipe frames carry the codec and decoder in spare width bits. A VAAPI
 // frame read back to the CPU is still hardware decoded. Legacy frames and
-// status pages leave both bits clear. Keep split and timing bits intact.
+// status pages leave unsupported fields clear. Keep split and timing intact.
+typedef enum {
+    CARPLAY_CODEC_UNKNOWN = 0,
+    CARPLAY_CODEC_H264 = 1 << 12,
+    CARPLAY_CODEC_HEVC = 1 << 13
+} CarplayCodec;
+
+// Direct pixmaps carry the same codec bits alongside the existing clock
+// support flag in _ALLPLAY_FRAME_V1 field 3.
+enum { CARPLAY_DIRECT_CLOCK = 1 };
+
+static inline CarplayCodec carplay_frame_codec(uint32_t tag) {
+    switch (tag & (CARPLAY_CODEC_H264 | CARPLAY_CODEC_HEVC)) {
+    case CARPLAY_CODEC_H264: return CARPLAY_CODEC_H264;
+    case CARPLAY_CODEC_HEVC: return CARPLAY_CODEC_HEVC;
+    default: return CARPLAY_CODEC_UNKNOWN; // Conflicting bits fail width validation.
+    }
+}
+
 typedef enum {
     CARPLAY_DECODE_UNKNOWN = 0,
     CARPLAY_DECODE_SOFTWARE = 1 << 14,

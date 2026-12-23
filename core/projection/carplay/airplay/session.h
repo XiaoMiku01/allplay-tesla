@@ -33,6 +33,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -131,6 +132,8 @@ private:
     core::IAudioOutput*         audio_ = nullptr;
     core::MakeAudioInput        makeInput_ = nullptr;
     bool                        recording_ = false; // RTSP control thread only
+    // Before SETUP advertise local capability. Afterwards mirror the agreed feature set.
+    std::optional<bool>         screenHevc_;
     int                         width_ = 1280, height_ = 720;
     template<class T> struct Stream {
         uint64_t type, scid;

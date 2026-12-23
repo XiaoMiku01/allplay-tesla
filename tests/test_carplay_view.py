@@ -577,9 +577,10 @@ def check_settings(mode, name, height):
         x11.XSync(display, False)
 
         software, hardware = 1 << 14, 1 << 15
+        h264, hevc = 1 << 12, 1 << 13
 
-        def send_frame(rgb, fresh=None, decoder=0):
-            tag = 1180 | decoder
+        def send_frame(rgb, fresh=None, decoder=0, codec=0):
+            tag = 1180 | decoder | codec
             if fresh is not None:
                 tag |= 1 << 31
             if fresh:
@@ -595,10 +596,10 @@ def check_settings(mode, name, height):
         def stats_track():
             return pixel(pixmap, 1030, header + 18)
 
-        hud_height = 134
+        hud_height = 164
 
         def hud_pixels(drawable=pixmap):
-            # Snapshot the whole panel, including the optional decoder row.
+            # Snapshot the whole panel, including both optional rows.
             image = c.c_void_p(x11.XGetImage(display, drawable, 894, 14, 272, hud_height, c.c_ulong(-1), 2))
             assert image
             try:
@@ -611,6 +612,9 @@ def check_settings(mode, name, height):
 
         def decoder_row(pixels):
             return tuple(col[105:127] for col in pixels[16:256])
+
+        def codec_row(pixels):
+            return tuple(col[135:157] for col in pixels[16:256])
 
         def wait_hud(check):
             def snapshot():
@@ -642,7 +646,8 @@ def check_settings(mode, name, height):
         if native:
             expect(p, f"viewport 1180 {height}")
         # A replacement viewer can get the supervisor's cached timed frame first.
-        send_frame(0x112233, fresh=False if timed else None)
+        send_frame(0x112233, fresh=False if timed else None,
+                   decoder=hardware if timed else 0, codec=hevc if timed else 0)
         wait_for(lambda: pixel(pixmap, 590, height // 2) == 0x112233)
         assert hud_pixels() == ((0x112233,) * hud_height,) * 272  # New viewers start without the HUD.
         if native:
@@ -714,13 +719,14 @@ def check_settings(mode, name, height):
             assert hud_pixels(int(source)) == plain
             unknown = hud_pixels()
             assert decoder_row(unknown) == decoder_row(plain)
+            assert codec_row(unknown) == codec_row(plain)
 
             def last_point(pixels, start):
                 # Compare against the empty plot, excluding axis labels.
                 return max((x for x in range(start, start + 96)
                             if pixels[x][44:79] != unknown[x][44:79]), default=None)
 
-            send_frame(0x665544, fresh=False, decoder=software)
+            send_frame(0x665544, fresh=False, decoder=software, codec=h264)
             idle = wait_hud(lambda pixels: labels(pixels)[:64] != labels(unknown)[:64])
             assert labels(idle)[64:] == labels(unknown)[64:]
             assert last_point(idle, 31) == 126  # Known idle rate is zero.
@@ -730,21 +736,24 @@ def check_settings(mode, name, height):
             bg = idle[134][34]
             assert idle[12][115] == idle[-13][115] == bg
             software_row = decoder_row(idle)
-            for group in (software_row[:120], software_row[120:]):
+            h264_row = codec_row(idle)
+            for group in (software_row[:120], software_row[120:], h264_row[:120], h264_row[120:]):
                 assert any(p > 0xAAAAAA for col in group for p in col)
             root_click(win, 1100, 129, left)  # The decoder row also passes touches to the phone.
             expect(p, "down 1100 129", "up 1100 129")
+            root_click(win, 1100, 159, left)
+            expect(p, "down 1100 159", "up 1100 159")
 
             def both_updated(pixels):
                 current = labels(pixels)
                 return (current[:64] != idle_text[:64] and current[155:214] != idle_text[155:214]
                         and any(col[49:74] != (bg,) * 25 for col in pixels[115:127]))
 
-            hardware_row = None
+            hardware_row = hevc_row = None
             for direct in (False, True):
                 if direct:
                     # A real frame without a receive timestamp contributes only to FPS.
-                    host_message(win, b"_ALLPLAY_FRAME_V1", (int(source), 1, 0, 1, 0))
+                    host_message(win, b"_ALLPLAY_FRAME_V1", (int(source), 1, 0, 1 | hevc, 0))
                     missing = wait_hud(lambda pixels: labels(pixels)[:64] != idle_text[:64])
                     assert labels(missing)[155:] == idle_text[155:]
                     assert last_point(missing, 169) is None
@@ -752,14 +761,17 @@ def check_settings(mode, name, height):
                     if direct:
                         arrival = time.monotonic_ns() // 1000 - 8000
                         host_message(win, b"_ALLPLAY_FRAME_V1",
-                                     (int(source), 1, 0, 1, arrival & 0xffffffff))
+                                     (int(source), 1, 0, 1 | hevc, arrival & 0xffffffff))
                     else:
-                        send_frame(0x665544, fresh=True, decoder=hardware)
+                        send_frame(0x665544, fresh=True, decoder=hardware, codec=hevc)
                 live = wait_hud(both_updated)
                 check_hud(live)
                 if direct:
                     assert decoder_row(live) == hardware_row  # VA-API readback and direct display agree.
+                    assert codec_row(live) == hevc_row
                 else:
+                    hevc_row = codec_row(live)
+                    assert hevc_row[:120] == h264_row[:120] and hevc_row[120:] != h264_row[120:]
                     hardware_row = decoder_row(live)
                     assert hardware_row[:120] == software_row[:120]
                     # With no CJK font, the differing characters render as identical missing glyphs.
@@ -769,23 +781,30 @@ def check_settings(mode, name, height):
                 latest = last_point(live, 169)
                 assert latest is not None and latest >= 259
                 if direct:
-                    host_message(win, b"_ALLPLAY_FRAME_V1", (int(source), 0, 0, 1, 0))
+                    host_message(win, b"_ALLPLAY_FRAME_V1", (int(source), 0, 0, 1 | hevc, 0))
                 else:
-                    send_frame(0x665544, fresh=False, decoder=hardware)
+                    send_frame(0x665544, fresh=False, decoder=hardware, codec=hevc)
                 # The 1 s values expire while history advances to the left.
                 history = wait_hud(lambda pixels: labels(pixels) == idle_text)
                 older = last_point(history, 169)
                 assert older is not None and older < latest
                 assert last_point(history, 31) == 126
                 assert decoder_row(history) == hardware_row
+                assert codec_row(history) == hevc_row
                 assert hud_pixels(int(source)) == plain
+            # Change codec without changing the decoder or the FPS graph.
+            host_message(win, b"_ALLPLAY_FRAME_V1", (int(source), 0, 0, 1 | h264, 0))
+            wait_hud(lambda pixels: codec_row(pixels) == h264_row and decoder_row(pixels) == hardware_row)
+            # The previous protocol sent a decoder flag without a codec tag.
             send_frame(0x665544, fresh=False, decoder=software)
-            wait_hud(lambda pixels: decoder_row(pixels) == software_row)
+            wait_hud(lambda pixels: decoder_row(pixels) == software_row and codec_row(pixels) == codec_row(plain))
             send_frame(0x665544, fresh=False)
             wait_hud(lambda pixels: decoder_row(pixels) == decoder_row(plain))
-            send_frame(0x665544, fresh=False, decoder=hardware)
-            wait_hud(lambda pixels: decoder_row(pixels) == hardware_row)
-            print("OK: translucent debug panel, decoder changes, scrolling histories and touch passthrough")
+            send_frame(0x665544, fresh=False, decoder=hardware, codec=hevc)
+            wait_hud(lambda pixels: decoder_row(pixels) == hardware_row and codec_row(pixels) == hevc_row)
+            send_frame(0x665544, fresh=False, decoder=software, codec=h264)
+            wait_hud(lambda pixels: decoder_row(pixels) == software_row and codec_row(pixels) == h264_row)
+            print("OK: debug panel, decoder and codec changes, scrolling histories and touch passthrough")
         root_click(win, 590, height // 2, left)
         expect(p, "down 590 510", "up 590 510")  # No settings taps reached the phone.
         root_click(win, *gear, left)
