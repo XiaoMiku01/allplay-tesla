@@ -41,6 +41,7 @@ patch_runmode_helper() (
         esac
         filter="$filter && \$2 != \"$name\""
     done
+    extended="$filter"' && $2 != "'
     filter="$filter"' {print $1; found=1} END {exit !found}'
 
     helper=${ALLPLAY_RUNMODE_HELPER:-/sbin/runmode_helper}
@@ -48,7 +49,9 @@ patch_runmode_helper() (
         echo "WARNING: $helper missing; PPID-1 whitelist not applied" >&2
         return 0
     }
-    if grep -Fq "$filter" "$helper"; then
+    # An existing installation can have additional local exceptions. An
+    # update that already has every requested entry must leave them intact.
+    if grep -Fq -e "$filter" -e "$extended" "$helper"; then
         echo "runmode_helper: AllPlay whitelist already present"
         return 0
     fi
