@@ -86,7 +86,7 @@ cd "$src/ffmpeg-$2"
     --enable-static --enable-pic --disable-debug --disable-doc \
     --disable-programs --disable-avdevice --disable-avfilter \
     --disable-swscale --disable-swresample --disable-x86asm \
-    --enable-network --enable-openssl --enable-demuxer=mov,hls,mpegts,aac \
+    --enable-network --enable-openssl --enable-demuxer=mov,hls,mpegts,aac,flv \
     --enable-protocol=http,https --enable-zlib
 extra="libavformat/ac3_channel_layout_tab.o libavformat/mpegaudiotabs.o libavformat/to_upper4.o"
 make -j"$3" libavformat/libavformat.a $extra

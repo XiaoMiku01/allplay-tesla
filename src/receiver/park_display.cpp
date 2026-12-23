@@ -275,7 +275,7 @@ bool ParkDisplay::action(std::string_view key, int a, int b) {
         if (!player->allowed()) return true;
         const auto p = player->state();
         if (!p.active) return true;
-        if (a == PARK_TOGGLE) player->play(!p.playing);
+        if (a == PARK_TOGGLE) player->play(!p.playWhenReady);
         if (a == PARK_SEEK && p.duration > 0 && b >= 0 && b <= 10000)
             player->seek(p.duration * (b / 10000.));
         if (a == PARK_BACK || a == PARK_FORWARD) {
@@ -308,7 +308,7 @@ bool ParkDisplay::update() {
     }
     const auto frame = player->frame();
     int mode = frame ? (p.playing ? PARK_PLAYING : PARK_PAUSED) :
-                       (p.prepared && !p.playing ? PARK_READY : PARK_LOADING);
+                       (p.prepared && !p.playWhenReady ? PARK_READY : PARK_LOADING);
     const auto deadline = inputs.parkDeadline();
     if (frame != surface->last || surface->lastMode != mode || deadline != surface->lastDeadline) {
         if (frame && frame != surface->last && !surface->upload(*frame, output)) {

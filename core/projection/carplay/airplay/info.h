@@ -45,6 +45,7 @@ struct DeviceInfo {
 struct VideoPlaybackOffer {
     bplist::Ptr videoPlaybackInfo;
     bplist::Ptr playbackCapabilities;
+    uint64_t additionalFeatures = 0;
 };
 
 /// Build the /info binary plist

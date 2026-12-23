@@ -216,7 +216,7 @@ std::vector<uint8_t> buildInfoPlist(const DeviceInfo& info, const VideoPlaybackO
 
     std::vector<std::pair<std::string, Ptr>> root = {
         {"sourceVersion", str(kSourceVersion)},
-        {"features",      u(info.features)},
+        {"features",      u(info.features | offer.additionalFeatures)},
         {"statusFlags",   u(4)},
         {"model",         str("AllPlay1,1")},
         {"manufacturer",  str("AllPlay")},

@@ -1,4 +1,6 @@
 #include "park_http.h"
+#include "park_video.h"
+#include "park_proxy.h"
 
 extern "C" {
 #include <libavutil/dict.h>
@@ -10,6 +12,7 @@ extern "C" {
 #include <curl/curl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -31,60 +34,61 @@ constexpr size_t maxPlaylist = 1024 * 1024;
 constexpr int64_t timeoutUs = 8000000;
 constexpr size_t probeBytes = 7;
 
-bool publicIp(const in_addr& address) {
-    const uint32_t a = ntohl(address.s_addr);
-    auto block = [a](uint32_t base, unsigned bits) {
-        return (a >> (32 - bits)) == (base >> (32 - bits));
-    };
-    // Exclude special-use, carrier NAT, documentation, benchmarking,
-    // link-local/cloud control, multicast and reserved address space.
-    return !block(0,8) && !block(0x0a000000,8) && !block(0x64400000,10) &&
-           !block(0x7f000000,8) && a != 0xa83f8110 && !block(0xa9fe0000,16) &&
-           !block(0xac100000,12) && !block(0xc0000000,24) && !block(0xc0000200,24) &&
-           !block(0xc01fc400,24) && !block(0xc034c100,24) && !block(0xc0586300,24) &&
-           !block(0xc0a80000,16) && !block(0xc0af3000,24) && !block(0xc6120000,15) &&
-           !block(0xc6336400,24) && !block(0xcb007100,24) && a < 0xe0000000;
-}
+struct Destination {
+    const ParkPhoneMedia* phone = nullptr;
+    uint16_t cdn = 0;
+    bool publicPort(int port) const { return port == 80 || port == 443 || (cdn && port == cdn); }
+};
 
-bool publicIp(const in6_addr& address) {
-    const auto* p = address.s6_addr;
-    // Only global unicast. Also exclude protocol assignments, transition
-    // technologies, documentation, and special-purpose anycast ranges.
-    return (p[0] & 0xe0) == 0x20 &&
-           !(p[0] == 0x20 && p[1] == 0x01 && (p[2] < 2 || (p[2] == 0x0d && p[3] == 0xb8))) &&
-           !(p[0] == 0x20 && p[1] == 0x02) &&
-           !(p[0] == 0x3f && p[1] == 0xff && (p[2] & 0xf0) == 0) &&
-           std::memcmp(p, "\x26\x20\x00\x4f\x80\x00", 6);
-}
-
-curl_socket_t openSocket(void*, curlsocktype purpose, curl_sockaddr* a) {
+curl_socket_t openSocket(void* context, curlsocktype purpose, curl_sockaddr* a) {
     // libcurl 8.20 adds SOCK_CLOEXEC before invoking the callback. Accept
     // that flag on stream sockets and keep it set when creating the fd below.
     if (purpose != CURLSOCKTYPE_IPCXN || (a->socktype & ~SOCK_CLOEXEC) != SOCK_STREAM)
         return CURL_SOCKET_BAD;
+    const auto& dest = *static_cast<const Destination*>(context);
+    if (const auto* media = dest.phone) {
+        if (a->family != AF_INET || a->addrlen != sizeof(sockaddr_in)) return CURL_SOCKET_BAD;
+        const auto& addr = *reinterpret_cast<const sockaddr_in*>(&a->addr);
+        in_addr phone{};
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        if (inet_pton(AF_INET, media->phone.c_str(), &phone) != 1 ||
+            inet_pton(AF_INET, media->local.c_str(), &local.sin_addr) != 1 ||
+            phone.s_addr != addr.sin_addr.s_addr || media->port != ntohs(addr.sin_port))
+            return CURL_SOCKET_BAD;
+        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+        if (fd < 0) return CURL_SOCKET_BAD;
+        if (!bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof local)) return fd;
+        close(fd);
+        return CURL_SOCKET_BAD;
+    }
     unsigned port;
     // Check the actual address supplied for *each* connection, including
     // retries and DNS answers for redirected or nested resources.
     if (a->family == AF_INET && a->addrlen == sizeof(sockaddr_in)) {
         const auto& addr = *reinterpret_cast<const sockaddr_in*>(&a->addr);
-        if (!publicIp(addr.sin_addr)) return CURL_SOCKET_BAD;
+        if (!parkPublicIp(addr.sin_addr)) return CURL_SOCKET_BAD;
         port = ntohs(addr.sin_port);
     } else if (a->family == AF_INET6 && a->addrlen == sizeof(sockaddr_in6)) {
         const auto& addr = *reinterpret_cast<const sockaddr_in6*>(&a->addr);
-        if (addr.sin6_scope_id || !publicIp(addr.sin6_addr)) return CURL_SOCKET_BAD;
+        if (addr.sin6_scope_id || !parkPublicIp(addr.sin6_addr)) return CURL_SOCKET_BAD;
         port = ntohs(addr.sin6_port);
     } else return CURL_SOCKET_BAD;
-    if (port != 80 && port != 443) return CURL_SOCKET_BAD;
+    if (!dest.publicPort(port)) return CURL_SOCKET_BAD;
     return socket(a->family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
 }
 
-int checkPeer(void*, char* ip, char* local, int port, int) {
-    if (!ip || (local && !std::strcmp(ip, local)) || (port != 80 && port != 443))
+int checkPeer(void* context, char* ip, char* local, int port, int) {
+    const auto& dest = *static_cast<const Destination*>(context);
+    if (const auto* media = dest.phone)
+        return ip && local && media->phone == ip && media->local == local && media->port == port
+            ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
+    if (!ip || (local && !std::strcmp(ip, local)) || !dest.publicPort(port))
         return CURL_PREREQFUNC_ABORT;
     in_addr v4{};
     in6_addr v6{};
-    const bool allowed = (inet_pton(AF_INET, ip, &v4) == 1 && publicIp(v4)) ||
-                         (inet_pton(AF_INET6, ip, &v6) == 1 && publicIp(v6));
+    const bool allowed = (inet_pton(AF_INET, ip, &v4) == 1 && parkPublicIp(v4)) ||
+                         (inet_pton(AF_INET6, ip, &v6) == 1 && parkPublicIp(v6));
     return allowed ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
 }
 
@@ -99,7 +103,7 @@ bool validUrl(const char* url, bool secure) {
     char *p = nullptr;
     if (curl_url_get(parsed.get(), CURLUPART_PORT, &p, CURLU_DEFAULT_PORT)) return false;
     CurlString port(p, curl_free);
-    if (std::strcmp(port.get(), tls ? "443" : "80")) return false;
+    if (std::strcmp(port.get(), tls ? "443" : "80")) return parkCdnPort(url) != 0;
     if (curl_url_get(parsed.get(), CURLUPART_HOST, &p, 0)) return false;
     CurlString host(p, curl_free);
     Text name(host.get());
@@ -126,12 +130,93 @@ bool parseInteger(Text s, int64_t& n) {
     return r.ec == std::errc{} && r.ptr == s.data() + s.size() && n >= 0;
 }
 
+} // namespace
+
+// HLS itself only resolves HTTP(S) playlist children. Give each app origin
+// a private alias for this one demuxer. No alias ever goes to DNS or curl.
+// Keeping the path intact lets libavformat resolve relative and root links.
+class AppOrigins {
+public:
+    std::string alias(const std::string& url) {
+        if (!parkAppUrl(url)) return url;
+        size_t scheme = url.find(':') + 1;
+        const bool hierarchical = !url.compare(scheme, 2, "//");
+        size_t split = hierarchical ? url.find_first_of("/?#", scheme + 2) : scheme;
+        if (split == url.npos) split = url.size();
+        const auto origin = url.substr(0, split);
+        if (origin.size() > 1024) return {};
+        auto it = std::find(origins.begin(), origins.end(), origin);
+        size_t index = size_t(it - origins.begin());
+        if (it == origins.end()) {
+            if (origins.size() >= 64) return {};
+            origins.push_back(origin);
+        }
+        auto path = url.substr(split);
+        if (!hierarchical || path.empty() || path[0] != '/') path.insert(0, "/");
+        return "https://r" + std::to_string(index) + ".park.invalid" + path;
+    }
+
+    bool restore(std::string& url) const {
+        if (url.compare(0, 9, "https://r")) return true;
+        const size_t end = url.find('/', 9);
+        if (end == url.npos || end < 9 + suffix.size() ||
+            url.compare(end - suffix.size(), suffix.size(), suffix)) return true;
+        int64_t id;
+        if (!parseInteger(Text(url).substr(9, end - 9 - suffix.size()), id) || size_t(id) >= origins.size())
+            return false;
+        const auto& origin = origins[size_t(id)];
+        url = origin + url.substr(end + (origin.back() == ':' ? 1 : 0));
+        return parkAppUrl(url);
+    }
+
+    bool playlist(Bytes& bytes) {
+        std::string result;
+        Text rest(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        while (!rest.empty()) {
+            size_t n = rest.find('\n');
+            if (n == rest.npos) n = rest.size();
+            std::string line(rest.substr(0, n));
+            bool cr = !line.empty() && line.back() == '\r';
+            if (cr) line.pop_back();
+            auto start = line.empty() || line[0] == '#' ? line.find("URI=\"") : 0;
+            if (start != line.npos) {
+                size_t end = line.size();
+                if (line[0] == '#') {
+                    start += 5;
+                    end = line.find('"', start);
+                    if (end == line.npos) return false;
+                }
+                auto original = line.substr(start, end - start);
+                if (parkAppUrl(original)) {
+                    auto mapped = alias(original);
+                    if (mapped.empty()) return false;
+                    line.replace(start, end - start, mapped);
+                }
+            }
+            if (line.size() > 4000) return false;
+            result += line;
+            if (cr) result += '\r';
+            if (n < rest.size()) result += '\n';
+            if (result.size() > maxPlaylist) return false;
+            rest.remove_prefix(n + (n < rest.size()));
+        }
+        bytes.assign(result.begin(), result.end());
+        return true;
+    }
+
+private:
+    static constexpr Text suffix = ".park.invalid";
+    std::vector<std::string> origins;
+};
+
+namespace {
 // One curl multi handle per AVIO. Pull on the decoder thread only, without
 // a background downloader, unbounded response buffer or global credentials.
 class Stream {
 public:
-    Stream(AVIOInterruptCB cb, int64_t base, int64_t end) :
-        cancel(cb), origin(base), length(end > base ? end - base : -1), bounded(end > base) {}
+    Stream(AVIOInterruptCB cb, int64_t base, int64_t end,
+           const std::shared_ptr<ParkResources>& context, AppOrigins& aliases) :
+        resources(context), origins(aliases), cancel(cb), origin(base), length(end > base ? end - base : -1), bounded(end > base) {}
     ~Stream() {
         stop();
         if (easy) curl_easy_cleanup(easy);
@@ -146,6 +231,10 @@ public:
     void attach(AVIOContext*);
 
 private:
+    const ParkPhoneMedia* phoneMedia(const std::string& url) const {
+        if (!resources || !resources->phoneMedia || !resources->phoneMedia->matches(url)) return nullptr;
+        return resources->phoneMedia.get();
+    }
     bool cancelled() const { return cancel.callback && cancel.callback(cancel.opaque); }
     static int progress(void* self, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
         return static_cast<Stream*>(self)->cancelled() ? 1 : 0;
@@ -157,6 +246,11 @@ private:
     int pump(size_t wanted, int64_t deadline);
     int prepare(int64_t deadline);
     int readManifest(int64_t deadline);
+    std::shared_ptr<ParkResources> resources;
+    Destination destination;
+    AppOrigins& origins;
+    ParkProxyTunnel tunnel;
+    Bytes local;
     AVIOInterruptCB cancel;
     int64_t origin, length, pos = 0;
     bool bounded;
@@ -174,6 +268,7 @@ private:
 
 void Stream::stop() {
     if (attached) curl_multi_remove_handle(multi, easy);
+    tunnel.stop();
     attached = paused = finished = redirect = false;
     first = last = 0;
     failure = 0;
@@ -227,6 +322,9 @@ size_t Stream::write(char* data, size_t size, size_t count, void* opaque) {
 int Stream::request() {
     stop();
     curl_easy_reset(easy);
+    // Decide afresh after every redirect or seek. Public CDN requests never
+    // receive the exception for the controller's literal IP and media port.
+    destination = {phoneMedia(address), parkCdnPort(address)};
     if (curl_easy_setopt(easy, CURLOPT_URL, address.c_str()) ||
         curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https") ||
         curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L) ||
@@ -237,7 +335,9 @@ int Stream::request() {
         curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L) ||
         curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, long(CURL_HTTP_VERSION_1_1)) ||
         curl_easy_setopt(easy, CURLOPT_OPENSOCKETFUNCTION, openSocket) ||
+        curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, &destination) ||
         curl_easy_setopt(easy, CURLOPT_PREREQFUNCTION, checkPeer) ||
+        curl_easy_setopt(easy, CURLOPT_PREREQDATA, &destination) ||
         curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L) ||
         curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, 4500L) ||
         curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header) ||
@@ -255,6 +355,9 @@ int Stream::request() {
         if (bounded) range += std::to_string(origin + length - 1);
         if (curl_easy_setopt(easy, CURLOPT_RANGE, range.c_str())) return AVERROR(EIO);
     }
+    if (resources && resources->proxy &&
+        !tunnel.configure(easy, resources->proxy, address, [this] { return cancelled(); }))
+        return AVERROR(EACCES);
     if (curl_multi_add_handle(multi, easy) != CURLM_OK) return AVERROR(EIO);
     attached = true;
     return 0;
@@ -302,7 +405,11 @@ int Stream::prepare(int64_t deadline) {
         if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
             char* next = nullptr;
             if (curl_easy_getinfo(easy, CURLINFO_REDIRECT_URL, &next) ||
-                !validUrl(next, !strncasecmp(address.c_str(), "https://", 8)))
+                !next || (!validUrl(next, !strncasecmp(address.c_str(), "https://", 8)) &&
+                    !(phoneMedia(address) && phoneMedia(next)) &&
+                    !(resources && resources->proxy && ParkProxy::isPhoneLocal(address) &&
+                      ParkProxy::isPhoneLocal(next) && !strncasecmp(next, address.c_str(),
+                          !strncasecmp(address.c_str(), "https://", 8) ? 8 : 7))))
                 return AVERROR(EACCES);
             address.assign(next);
             continue;
@@ -326,7 +433,7 @@ int Stream::prepare(int64_t deadline) {
 // This player accepts clear media only and never loads key resources.
 int Stream::readManifest(int64_t deadline) {
     if (length > int64_t(maxPlaylist)) return AVERROR(EFBIG);
-    for (;;) {
+    while (local.empty()) {
         if (last - first > maxPlaylist - manifest.size()) return AVERROR(EFBIG);
         manifest.insert(manifest.end(), queue.begin() + first, queue.begin() + last);
         first = last;
@@ -334,6 +441,7 @@ int Stream::readManifest(int64_t deadline) {
         if (ret == AVERROR_EOF) break;
         if (ret < 0) return ret;
     }
+    if (!local.empty()) manifest.swap(local);
     Text data(reinterpret_cast<const char*>(manifest.data()), manifest.size());
     if (data.find('\0') != Text::npos || data.find("#EXT-X-KEY:") != Text::npos ||
         data.find("#EXT-X-SESSION-KEY:") != Text::npos) return AVERROR_INVALIDDATA;
@@ -347,14 +455,42 @@ int Stream::readManifest(int64_t deadline) {
         if (end == Text::npos) break;
         data.remove_prefix(end+1);
     }
+    if (resources && resources->fetch && !origins.playlist(manifest)) return AVERROR_INVALIDDATA;
     stop();
     length = int64_t(manifest.size());
     return 0;
 }
 
 int Stream::start(const char* url) {
-    if (!validUrl(url, false)) return AVERROR(EACCES);
+    if (!url || strnlen(url, maxUrl + 1) > maxUrl) return AVERROR(EACCES);
     address = url;
+    if (!origins.restore(address)) return AVERROR(EACCES);
+    for (int hops = 0; parkAppUrl(address); ++hops) {
+        if (hops > 5) return AVERROR(ELOOP);
+        if (!resources || !resources->fetch) return AVERROR(EACCES);
+        ParkResource response;
+        if (!resources->fetch(address, response, [this] { return cancelled(); }))
+            return cancelled() ? AVERROR_EXIT : AVERROR(EIO);
+        if (cancelled()) return AVERROR_EXIT;
+        if (!response.redirect.empty()) {
+            address = std::move(response.redirect);
+            if (address.find('\0') != std::string::npos) return AVERROR(EACCES);
+            continue;
+        }
+        local = std::move(response.bytes);
+        if (local.size() > 7 * 1024 * 1024 || origin >= int64_t(local.size()) ||
+            (bounded && length > int64_t(local.size()) - origin)) return AVERROR_INVALIDDATA;
+        if (!bounded) length = int64_t(local.size()) - origin;
+        address = origins.alias(address);
+        if (address.empty()) return AVERROR_INVALIDDATA;
+        if (local.size() >= probeBytes && !std::memcmp(local.data(), "#EXTM3U", probeBytes)) {
+            if (origin || bounded) return AVERROR_INVALIDDATA;
+            return readManifest(0);
+        }
+        return 0;
+    }
+    if (!validUrl(address.c_str(), false) && !phoneMedia(address) &&
+        !(resources && resources->proxy && ParkProxy::isPhoneLocal(address))) return AVERROR(EACCES);
     multi = curl_multi_init();
     easy = curl_easy_init();
     if (!multi || !easy) return AVERROR(ENOMEM);
@@ -374,7 +510,9 @@ int Stream::read(void* opaque, uint8_t* out, int count) {
         if (s.pos >= s.length) return AVERROR_EOF;
         count = int(std::min<int64_t>(count, s.length - s.pos));
     }
-    if (s.playlist()) {
+    if (!s.local.empty()) {
+        std::memcpy(out, s.local.data() + s.origin + s.pos, count);
+    } else if (s.playlist()) {
         std::memcpy(out, s.manifest.data() + s.pos, count);
     } else {
         const auto deadline = av_gettime_relative() + timeoutUs;
@@ -490,7 +628,7 @@ int ParkHttp::openChild(AVFormatContext* ctx, AVIOContext** out, const char* url
             if (!parseInteger(entry->value, end) || end <= base) return AVERROR(EINVAL);
     }
     try {
-        auto stream = std::make_unique<Stream>(AVIOInterruptCB{interrupted, &self}, base, end);
+        auto stream = std::make_unique<Stream>(AVIOInterruptCB{interrupted, &self}, base, end, self.resources_, *self.origins_);
         int ret = stream->start(url);
         if (ret < 0) {
             if (ret != AVERROR_EXIT)
@@ -531,6 +669,7 @@ int ParkHttp::open(AVFormatContext** out, const std::string& url) {
     static const auto init = curl_global_init(CURL_GLOBAL_DEFAULT);
     if (init != CURLE_OK || !(curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_ASYNCHDNS))
         return AVERROR(ENOSYS);
+    origins_ = std::make_shared<AppOrigins>();
     auto* ctx = avformat_alloc_context();
     if (!ctx) return AVERROR(ENOMEM);
     openDeadline_ = av_gettime_relative() + 20000000;
@@ -562,7 +701,8 @@ int ParkHttp::open(AVFormatContext** out, const std::string& url) {
             av_dict_set(&options, "m3u8_hold_counters", "4", 0) < 0)
             ret = AVERROR(ENOMEM);
         else
-            ret = avformat_open_input(&ctx, stream->effective(), nullptr, &options);
+            ret = avformat_open_input(&ctx, stream->effective(),
+                                      stream->playlist() ? av_find_input_format("hls") : nullptr, &options);
         av_dict_free(&options);
     }
     openDeadline_ = 0;

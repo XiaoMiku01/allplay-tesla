@@ -568,11 +568,12 @@ bool EventChannel::sendCommand(const std::shared_ptr<core::bplist::Value>& cmd, 
     return sendCommandImpl(cmd, false, generation, trackViewArea);
 }
 
-bool EventChannel::sendVideoAllowed(bool allowed, uint64_t generation)
+bool EventChannel::sendVideoAllowed(bool allowed, uint64_t generation, bool videoActive)
 {
     if (!generation) return false;
     auto cmd = bplist::dict({{"type", bplist::str("setVideoPlaybackAllowed")},
-        {"params", bplist::dict({{"videoPlaybackAllowed", bplist::boolean(allowed)}})}});
+        {"params", bplist::dict({{"videoPlaybackAllowed", bplist::boolean(allowed)},
+                                {"playbackStatus", bplist::str(allowed && videoActive ? "video" : "idle")}})}});
     return sendCommandImpl(cmd, false, generation, false, nullptr, 0, int(allowed));
 }
 

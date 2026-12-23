@@ -97,22 +97,30 @@ static bool discover(Policy *p, unsigned direction) {
     return declared && p->before[direction] != 0;
 }
 
+enum { TCP_IN, UDP_IN, LOCAL_OUT, SSDP_IN, SSDP_OUT, RULE_COUNT };
+
 static int rule(const Policy *p, unsigned part, const char *op) {
-    bool out = part == 2;
+    bool out = part == LOCAL_OUT || part == SSDP_OUT;
+    bool ssdp = part == SSDP_IN || part == SSDP_OUT;
     char uid[24], net[19], pos[16];
     if (!hotspot_network(&p->link, net)) return -1;
     snprintf(pos, sizeof pos, "%u", p->before[out]);
     snprintf(uid, sizeof uid, "%u", (unsigned)p->uid);
-    const char *args[20] = {op, p->chain[out]};
+    const char *args[26] = {op, p->chain[out]};
     unsigned n = 2;
     if (!strcmp(op, "-I")) args[n++] = pos;
     args[n++] = out ? "-o" : "-i"; args[n++] = p->link.ifname;
     args[n++] = "-s"; args[n++] = out ? p->link.ip : net;
-    args[n++] = "-d"; args[n++] = out ? net : p->link.ip;
+    args[n++] = "-d"; args[n++] = ssdp ? "239.255.255.250" : (out ? net : p->link.ip);
     if (out) {
         args[n++] = "-m"; args[n++] = "owner";
         args[n++] = "--uid-owner"; args[n++] = uid;
-    } else {
+    }
+    if (ssdp) {
+        args[n++] = "-p"; args[n++] = "udp";
+        if (out) { args[n++] = "--sport"; args[n++] = "1900"; }
+        args[n++] = "--dport"; args[n++] = "1900";
+    } else if (!out) {
         // AirPlay negotiates additional media ports per session.
         args[n++] = "-p"; args[n++] = part ? "udp" : "tcp";
     }
@@ -121,7 +129,7 @@ static int rule(const Policy *p, unsigned part, const char *op) {
 }
 
 static bool withdraw(void) {
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < RULE_COUNT; ++i) {
         if (!(active.owned & (1u << i))) continue;
         if (!rule(&active, i, "-D") || rule(&active, i, "-C") == 1)
             active.owned &= ~(1u << i);
@@ -150,10 +158,15 @@ bool rootd_firewall_sync(const Hotspot *link, uid_t uid, long long now_ms) {
         next.owned = active.owned;
     else if (same && !withdraw()) return false;
     active = next;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < RULE_COUNT; ++i) {
         int exists = rule(&active, i, "-C");
         if (!exists) continue;
         if (exists != 1 || rule(&active, i, "-I")) {
+            // Optional discovery must not tear down a working CarPlay link.
+            if (i >= SSDP_IN) {
+                recheck = now_ms + 5000;
+                return true;
+            }
             withdraw(); // Roll back only our own partial installation.
             return false;
         }

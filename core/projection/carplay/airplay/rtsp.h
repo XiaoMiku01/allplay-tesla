@@ -10,7 +10,7 @@
 // The AirPlay control channel is just "RTSP over TCP": request line + headers + Content-Length body,
 // with semantics almost identical to HTTP (CSeq header, keep-alive). No HTTP library is used; parsing is hand-written.
 //
-// Threading: one accept thread + one thread per connection (very few connections: 1-2 from the phone).
+// One control thread serializes requests, replies and encrypted reverse events.
 // The underlying TCP comes from an injected core::ITcpListener (implemented per platform: POSIX / Android).
 #pragma once
 
@@ -29,6 +29,19 @@
 
 namespace core::airplay {
 
+// A single pending event on the existing control connection. The media
+// worker owns the plaintext only for the lifetime of its pending request.
+// It cannot write the socket or use the connection cipher itself.
+class ReverseEvents {
+public:
+    using Event = std::shared_ptr<const std::string>;
+    bool post(const Event& event);
+    Event take();
+private:
+    std::mutex mutex_;
+    std::weak_ptr<const std::string> pending_;
+};
+
 struct RtspRequest {
     std::string method;    ///< OPTIONS / GET / POST / SETUP / RECORD / ...
     std::string uri;       ///< "/info" etc.
@@ -37,6 +50,8 @@ struct RtspRequest {
     std::vector<uint8_t> body;
 
     core::UdpPeer verifiedPeer;
+    bool encrypted = false;
+    std::shared_ptr<ReverseEvents> reverse;
 
     /// Header lookup (case-insensitive); returns an empty string if absent
     std::string header(const std::string& name) const;

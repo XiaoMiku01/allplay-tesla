@@ -192,7 +192,7 @@ void VehicleInputs::poll(core::airplay::Receiver &rx) {
                 const auto p = player->state();
                 if (p.active) {
                     parkKeyDown = true;
-                    if (message.action == WheelAction::PlayPause) player->play(!p.playing);
+                    if (message.action == WheelAction::PlayPause) player->play(!p.playWhenReady);
                     else player->seek(std::max(0.0, p.position +
                                       (message.action == WheelAction::Previous ? -15 : 15)));
                     continue;

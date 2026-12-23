@@ -70,7 +70,7 @@ public:
     /// Send an arbitrary command (bplist dict).
     bool sendCommand(const std::shared_ptr<core::bplist::Value>& cmd, uint64_t generation = 0,
                      bool trackViewArea = false);
-    bool sendVideoAllowed(bool allowed, uint64_t generation);
+    bool sendVideoAllowed(bool allowed, uint64_t generation, bool videoActive = false);
     // Delivery status only: 1 confirmed, -1 failed, 0 pending or not current.
     int videoAllowedReply(uint64_t generation, bool allowed) const;
     bool sendVideoReply(const std::shared_ptr<core::bplist::Value>& envelope,

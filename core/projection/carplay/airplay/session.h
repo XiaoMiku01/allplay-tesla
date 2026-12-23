@@ -76,6 +76,10 @@ public:
     ControlKeys takeControlKeys() { controlKeysReady_ = false; return controlKeys_; }
 
     bool sessionActive() const { return sessionActive_; }
+    core::UdpPeer pairedPhone() const {
+        std::lock_guard<std::mutex> guard(peerMutex_);
+        return sessionActive() ? pairedPhone_ : core::UdpPeer{};
+    }
 
     /// Connecting: an RTSP request from the iPhone has been received (pairing/verification/negotiation), but RECORD has not been reached yet (session not fully established).
     bool connecting() const { return connecting_ && !sessionActive_; }
@@ -150,6 +154,8 @@ private:
     // Written by the RTSP connection thread and read by the main thread; with dual channels it is also read by the
     // accept thread of **the other channel** (mutual exclusion gate), so it must be atomic, not a bare bool.
     std::atomic<bool> sessionActive_{false};
+    mutable std::mutex peerMutex_;
+    core::UdpPeer pairedPhone_{};
     std::atomic<bool> phoneSupportsViewAreas_{false};
     std::atomic<bool> connecting_{false};   ///< an RTSP request has been received (the iPhone is connecting)
 

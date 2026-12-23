@@ -12,6 +12,7 @@ option(BUILD_TESTING "Build unit tests and lab programs" OFF)
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
+find_package(EXPAT REQUIRED)
 find_package(OpenSSL 3 REQUIRED COMPONENTS Crypto SSL)
 pkg_check_modules(MEDIA REQUIRED IMPORTED_TARGET
     libavcodec>=60 libavcodec<61 libavutil>=58 libavutil<59 libswscale>=7 libswscale<8)

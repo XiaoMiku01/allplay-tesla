@@ -75,6 +75,7 @@ public:
     const DeviceInfo&   info() const { return info_; }
     const std::string&  avahiError() const { return avahiErr_; }
     bool                sessionActive() const { return session_ && session_->sessionActive(); }
+    core::UdpPeer pairedPhone() const { return session_ ? session_->pairedPhone() : core::UdpPeer{}; }
 
     /// Connecting (the iPhone is pairing/negotiating, RECORD not reached yet).
     bool connecting() const { return session_ && session_->connecting(); }

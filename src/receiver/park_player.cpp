@@ -16,6 +16,7 @@ extern "C" {
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <sys/eventfd.h>
@@ -134,15 +135,33 @@ struct Sample {
 };
 } // namespace
 
+int detail::seekParkVideo(AVFormatContext& format, const AVStream& video, double origin,
+                          double position, bool initial) {
+    if (initial && position == 0) return 0;
+    const int64_t point = std::llround((origin + position) * AV_TIME_BASE);
+    if (std::strcmp(format.iformat->name, "hls") != 0)
+        return av_seek_frame(&format, -1, point, AVSEEK_FLAG_BACKWARD);
+
+    // HLS may start with audio. A position before the first video timestamp
+    // can be outside the demuxer's seek window. At startup, keep the packets
+    // already probed and let decode() trim the preroll at the requested time.
+    // A later rewind must seek, using the selected rendition's own time base.
+    const int64_t pts = av_rescale_q(point, AV_TIME_BASE_Q, video.time_base);
+    if (pts == AV_NOPTS_VALUE) return AVERROR(EINVAL);
+    if (initial && pts <= video.start_time) return 0;
+    return av_seek_frame(&format, video.index, std::max(pts, video.start_time), AVSEEK_FLAG_BACKWARD);
+}
+
 struct ParkPlayer::Impl {
     struct Item;
     mutable std::mutex mutex;
     std::condition_variable changed;
-    bool closing = false, requested = false;
+    bool closing = false;
     uint64_t expiry = 0, generation = 0, seekRevision = 0, clockRevision = 0;
-    uint64_t errorUntil = 0;
+    uint64_t errorUntil = 0, permissionGeneration = 1;
     double target = 0;
     std::string nextUrl;
+    std::shared_ptr<ParkResources> nextResources;
     ParkState state;
     Frame current;
     ParkAudio audio;
@@ -167,14 +186,15 @@ struct ParkPlayer::Impl {
     void reset() {
         ++generation;
         nextUrl.clear();
+        nextResources.reset();
         state = {};
         current.reset();
-        requested = false;
         target = 0;
         audio.clear();
         changed.notify_one();
     }
     void revoke() {
+        ++permissionGeneration;
         expiry = 0;
         errorUntil = 0;
         audio.permitUntil(0);
@@ -208,10 +228,10 @@ struct ParkPlayer::Impl::Item {
     double anchor = 0, tail = 0;
     Clock::time_point started{};
     bool eof = false, decodedVideo = false;
-    unsigned shown = 0, dropped = 0;
+    unsigned shown = 0, dropped = 0, decoded = 0;
 
-    Item(Impl &p, uint64_t serial)
-        : player(p), id(serial), http(AVIOInterruptCB{interrupt, this}) {}
+    Item(Impl &p, uint64_t serial, std::shared_ptr<ParkResources> resources)
+        : player(p), id(serial), http(AVIOInterruptCB{interrupt, this}, std::move(resources)) {}
     ~Item() {
         av_packet_free(&packet);
         swr_free(&swr);
@@ -274,12 +294,14 @@ struct ParkPlayer::Impl::Item {
 
     int reposition(double target, bool initial) {
         floor = duration > 0 ? std::min(target, duration) : target;
-        if (floor > 0 || !initial) {
-            const int64_t point = std::llround((origin + floor) * AV_TIME_BASE);
-            deadline = nowMs() + 12000;
-            const int rc = av_seek_frame(format, -1, point, AVSEEK_FLAG_BACKWARD);
-            deadline = 0;
-            if (rc < 0) return incompatible;
+        deadline = nowMs() + 12000;
+        const int rc = detail::seekParkVideo(*format, *video.stream, origin, floor, initial);
+        deadline = 0;
+        if (rc < 0) {
+            std::fprintf(stderr, "[ParkVideo] seek=failed initial=%d target=%.6f position=%.6f "
+                         "origin=%.6f duration=%.6f rc=%d\n",
+                         int(initial), target, floor, origin, duration, rc);
+            return incompatible;
         }
         avcodec_flush_buffers(video.decoder);
         if (audio.decoder) avcodec_flush_buffers(audio.decoder);
@@ -343,6 +365,7 @@ struct ParkPlayer::Impl::Item {
                 return decoderError;
             }
             const bool image = &track == &video;
+            if (image) ++decoded;
             const auto stamp = f->best_effort_timestamp;
             const double pts = stamp == AV_NOPTS_VALUE ? track.next :
                 double(stamp) * av_q2d(track.stream->time_base) - origin;
@@ -414,22 +437,18 @@ struct ParkPlayer::Impl::Item {
                 seek = player.seekRevision;
                 const auto target = player.target;
                 lock.unlock();
-                if (const int rc = reposition(target, initial)) {
-                    if (initial) return rc;
-                    lock.lock();
-                    if (player.live(id) && seek != player.seekRevision) continue;
-                    return rc;
-                }
+                const int rc = reposition(target, initial);
+                // Even a failed demuxer seek can consume the startup buffer.
                 initial = false;
                 lock.lock();
                 if (!player.live(id)) return 0;
                 if (seek != player.seekRevision) continue;
+                if (rc) return rc;
                 state.prepared = true;
                 state.duration = duration;
                 state.position = state.buffered = floor;
             }
-            state.playing = player.requested;
-            if (!state.playing) {
+            if (!state.playWhenReady) {
                 player.changed.wait_for(lock, std::chrono::milliseconds(50));
                 continue;
             }
@@ -439,7 +458,12 @@ struct ParkPlayer::Impl::Item {
             if (!eof && (pictures.empty() || (audio.decoder && sounds.empty())) &&
                 pictures.size() < pictureQueue && sounds.size() < 24) {
                 lock.unlock();
-                if (const int rc = readPacket()) return rc;
+                if (const int rc = readPacket()) {
+                    lock.lock();
+                    if (!player.live(id)) return 0;
+                    if (seek != player.seekRevision) continue;
+                    return rc;
+                }
                 continue;
             }
             state.buffered = duration > 0 ? std::min(buffered, duration) : buffered;
@@ -480,12 +504,19 @@ struct ParkPlayer::Impl::Item {
                 if (lateness > 0.080 && player.current) ++dropped;
                 else {
                     player.current = std::move(sample.video);
+                    state.playing = true;
                     ++shown;
                     // Wake the presenter at the movie PTS instead of waiting
                     // for its next 8 ms poll or an unrelated projection frame.
                     eventfd_write(player.frameReady, 1);
                 }
-            } else if (lateness < 0.150) {
+                state.shown = shown;
+                state.dropped = dropped;
+                state.decoded = decoded;
+            } else if (!state.muted && state.volume && lateness < 0.150) {
+                if (state.volume < 100)
+                    for (auto& value : sample.pcm)
+                        value = static_cast<int16_t>(value * static_cast<int>(state.volume) / 100);
                 player.audio.write(sample.pcm.data(), sample.pcm.size() / 2);
             }
             tail = std::max(tail, sample.pts + sample.duration);
@@ -504,11 +535,16 @@ void ParkPlayer::Impl::run() {
         if (!permitted()) continue;
         const auto id = generation;
         const auto url = std::exchange(nextUrl, {});
+        auto resources = std::move(nextResources);
+        std::fprintf(stderr, "[ParkVideo] load_source=%s\n",
+                     resources && resources->phoneMedia ? "phone_http" :
+                     resources && resources->proxy ? "proxy" :
+                     resources && resources->fetch ? "app" : "direct");
         lock.unlock();
         movieWorker = true;
         int result = decoderError;
         try {
-            Item item(*this, id);
+            Item item(*this, id, std::move(resources));
             result = item.play(url);
         } catch (...) {
             result = decoderError;
@@ -516,7 +552,7 @@ void ParkPlayer::Impl::run() {
         lock.lock();
         if (!live(id)) continue; // superseded, stopped or no longer parked
         if (!result && state.duration > 0) state.position = state.duration;
-        state.active = state.playing = state.prepared = requested = false;
+        state.active = state.playing = state.prepared = state.playWhenReady = false;
         state.error = result;
         if (result && state.visible) errorUntil = nowMs() + 3000;
         current.reset();
@@ -546,7 +582,17 @@ bool ParkPlayer::allowed() const {
     return impl->permitted();
 }
 
+uint64_t ParkPlayer::permissionGeneration() const {
+    std::lock_guard<std::mutex> guard(impl->mutex);
+    return impl->permitted() ? impl->permissionGeneration : 0;
+}
+
 bool ParkPlayer::load(const std::string &url, double seconds) {
+    return loadWithResources(url, seconds, {});
+}
+
+bool ParkPlayer::loadWithResources(const std::string &url, double seconds,
+                                   std::shared_ptr<ParkResources> resources) {
     if (!std::isfinite(seconds) || seconds < 0 || seconds > maxSeconds ||
         url.empty() || url.size() > 8192 || url.find('\0') != std::string::npos) return false;
     std::lock_guard<std::mutex> guard(impl->mutex);
@@ -555,6 +601,7 @@ bool ParkPlayer::load(const std::string &url, double seconds) {
     impl->errorUntil = 0;
     impl->state.active = true;
     impl->nextUrl = url;
+    impl->nextResources = std::move(resources);
     impl->target = seconds;
     impl->changed.notify_one();
     return true;
@@ -572,13 +619,27 @@ bool ParkPlayer::failureNotice() const {
 
 void ParkPlayer::play(bool playing) {
     std::lock_guard<std::mutex> guard(impl->mutex);
-    if (!impl->permitted() || !impl->state.active || playing == impl->requested) return;
-    impl->requested = playing;
+    if (!impl->permitted() || !impl->state.active || playing == impl->state.playWhenReady) return;
+    impl->state.playWhenReady = playing;
     if (playing) impl->state.visible = true;
-    impl->state.playing = playing && impl->state.prepared;
+    impl->state.playing = playing && bool(impl->current);
     ++impl->clockRevision;
     if (!playing) impl->audio.clear();
     impl->changed.notify_one();
+}
+
+void ParkPlayer::mute(bool muted) {
+    std::lock_guard<std::mutex> guard(impl->mutex);
+    if (!impl->permitted() || !impl->state.active || muted == impl->state.muted) return;
+    impl->state.muted = muted;
+    if (muted) impl->audio.clear();
+}
+
+void ParkPlayer::volume(unsigned percent) {
+    std::lock_guard<std::mutex> guard(impl->mutex);
+    if (!impl->permitted() || !impl->state.active || percent > 100 || percent == impl->state.volume) return;
+    impl->state.volume = percent;
+    impl->audio.clear();
 }
 
 void ParkPlayer::seek(double seconds) {
@@ -587,7 +648,7 @@ void ParkPlayer::seek(double seconds) {
     if (!impl->permitted() || !impl->state.active) return;
     ++impl->seekRevision;
     impl->target = seconds;
-    impl->state.playing = false;
+    impl->state.playing = impl->state.prepared = false;
     impl->current.reset();
     impl->audio.clear();
     impl->changed.notify_one();

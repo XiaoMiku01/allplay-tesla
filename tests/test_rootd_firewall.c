@@ -104,17 +104,31 @@ static bool option(const Rule *rule, const char *flag, const char *value) {
 }
 
 static void check_rules(const Hotspot *ap, const char *subnet, const char *uid) {
-    CHECK(input.count == 2 && output.count == 1);
-    for (unsigned i = 0; i < 2; ++i) {
+    CHECK(input.count == 3 && output.count == 2);
+    unsigned tcp = 0, udp = 0, in_ssdp = 0, out_ssdp = 0;
+    for (unsigned i = 0; i < input.count; ++i) {
         Rule *r = input.rules + i;
-        CHECK(option(r, "-i", ap->ifname) && option(r, "-d", ap->ip));
-        CHECK(option(r, "-s", subnet) && option(r, "-j", "ACCEPT"));
+        CHECK(option(r, "-i", ap->ifname) && option(r, "-s", subnet));
+        CHECK(option(r, "-j", "ACCEPT") && !strstr(r->text, "--sport"));
+        if (option(r, "-d", ap->ip)) {
+            tcp += option(r, "-p", "tcp");
+            udp += option(r, "-p", "udp");
+        } else {
+            CHECK(option(r, "-d", "239.255.255.250") && option(r, "-p", "udp"));
+            CHECK(option(r, "--dport", "1900"));
+            ++in_ssdp;
+        }
     }
-    CHECK((option(input.rules, "-p", "tcp") && option(input.rules + 1, "-p", "udp")) ||
-          (option(input.rules, "-p", "udp") && option(input.rules + 1, "-p", "tcp")));
-    Rule *r = output.rules;
-    CHECK(option(r, "-o", ap->ifname) && option(r, "-s", ap->ip) && option(r, "-d", subnet));
-    CHECK(option(r, "-m", "owner") && option(r, "--uid-owner", uid) && option(r, "-j", "ACCEPT"));
+    for (unsigned i = 0; i < output.count; ++i) {
+        Rule *r = output.rules + i;
+        CHECK(option(r, "-o", ap->ifname) && option(r, "-s", ap->ip));
+        CHECK(option(r, "-m", "owner") && option(r, "--uid-owner", uid) && option(r, "-j", "ACCEPT"));
+        if (option(r, "-d", subnet)) continue;
+        CHECK(option(r, "-d", "239.255.255.250") && option(r, "-p", "udp"));
+        CHECK(option(r, "--sport", "1900") && option(r, "--dport", "1900"));
+        ++out_ssdp;
+    }
+    CHECK(tcp == 1 && udp == 1 && in_ssdp == 1 && out_ssdp == 1);
 }
 
 int main(void) {
@@ -132,7 +146,7 @@ int main(void) {
     Rule prior = input.rules[0];
     unsigned reads = listings;
     rootd_firewall_sync(&first, 1317, now + 1000);
-    CHECK(listings == reads && inserted == 3 && !removed);
+    CHECK(listings == reads && inserted == 5 && !removed);
     // Simulate the network manager rebuilding the chain between polls.
     --input.count;
     now += 31000;
@@ -158,7 +172,7 @@ int main(void) {
     CHECK(rootd_firewall_sync(&first, 1317, now += 31000));
     check_rules(&first, "192.168.33.0/27", "1317");
     rootd_firewall_sync(NULL, 1317, ++now);
-    CHECK(removed == before + 2 && input.count == 1 && !output.count);
+    CHECK(removed == before + 4 && input.count == 1 && !output.count);
     CHECK(!strcmp(input.rules[0].text, prior.text));
 
     before = removed;
@@ -166,5 +180,14 @@ int main(void) {
     rootd_firewall_sync(&first, 1317, now + 31000);
     CHECK(!fail_at && removed == before + 1 && input.count == 1 && !output.count);
     CHECK(!strcmp(input.rules[0].text, prior.text));
+    // Losing multicast support must not cancel a working CarPlay link.
+    input.count = 0;
+    fail_at = 5;
+    CHECK(rootd_firewall_sync(&first, 1317, now += 62000));
+    CHECK(!fail_at && input.count == 3 && output.count == 1);
+    CHECK(rootd_firewall_sync(&first, 1317, now += 5100));
+    check_rules(&first, "192.168.33.0/27", "1317");
+    CHECK(rootd_firewall_sync(NULL, 1317, ++now));
+    CHECK(!input.count && !output.count);
     puts("PASS simulated hotspot firewall scope, replacement, existing rules and rollback");
 }

@@ -154,6 +154,8 @@ RtspResponse Session::handle(const RtspRequest& req)
     }
     if (req.method == "POST" && pathIs(path, "/command")) return handleCommand(req);
 
+    RtspResponse media;
+    if (park_.classic(req, sessionActive_ && recording_, media)) return media;
     park_.logRequest(req, true);
     return RtspResponse::ok();   // unrecognized routes such as ANNOUNCE
 }
@@ -162,11 +164,12 @@ RtspResponse Session::handleInfo()
 {
     RtspResponse r = RtspResponse::ok();
     r.setHeader("Content-Type", "application/x-apple-binary-plist");
-    r.body = buildInfoPlist(*info_, park_.info(*info_));
+    const auto offer = park_.info(*info_);
+    r.body = buildInfoPlist(*info_, offer);
     park_.logProfile(r.body);
     const std::string s(r.body.begin(), r.body.end());
     LOG_INFO("/info %zu bytes features=0x%llx audioFormats=%s audioLatencies=%s bluetoothIDs=%s",
-             r.body.size(), (unsigned long long)info_->features,
+             r.body.size(), (unsigned long long)(info_->features | offer.additionalFeatures),
              s.find("audioFormats") != std::string::npos ? "yes" : "no",
              s.find("audioLatencies") != std::string::npos ? "yes" : "no",
              s.find("bluetoothIDs") != std::string::npos ? "yes" : "no");
@@ -464,6 +467,11 @@ RtspResponse Session::handleSetup(const RtspRequest& req)
 
     // Batch 1: parameter negotiation. eventPort/timingPort/keepAlivePort must be real ports
     park_.close();
+    {
+        std::lock_guard<std::mutex> guard(peerMutex_);
+        pairedPhone_ = req.encrypted && req.verifiedPeer.valid && !shared_.empty()
+            ? req.verifiedPeer : core::UdpPeer{};
+    }
     closeLocation();
     openEventChannel();   // if the channel exists, only swap in this session's keys (see the comment in the function)
     const auto features = bplist::dictGet(root, "features");
@@ -739,6 +747,10 @@ void Session::closeLocation()
 void Session::markDisconnected()
 {
     sessionActive_ = false;
+    {
+        std::lock_guard<std::mutex> guard(peerMutex_);
+        pairedPhone_ = {};
+    }
     phoneSupportsViewAreas_ = false;
     park_.close();
     closeLocation();

@@ -1,4 +1,7 @@
 #include "park_protocol.h"
+#include "park_classic.h"
+#include "park_resources.h"
+#include "airplay/rtsp.h"
 
 #include "airplay/control_cipher.h"
 #include "airplay/event_channel.h"
@@ -237,16 +240,23 @@ Ptr itemInfo(const Ptr& uuid)
     return uuid ? dict({{"uuid", uuid}}) : dict({});
 }
 
-Ptr playbackInfo(const ParkState& s, const Ptr& uuid)
+const char* playbackName(const ParkState& s) {
+    if (s.playing) return "playing";
+    return s.active && (!s.prepared || s.playWhenReady) ? "loading" : "paused";
+}
+
+Ptr playbackInfo(const ParkState& s, const Ptr& uuid, bool includeItem = true)
 {
-    Fields info{{"item", itemInfo(uuid)}, {"rate", real(s.playing ? 1. : 0.)},
+    Fields info{{"rate", real(s.playWhenReady || s.playing ? 1. : 0.)},
         {"readyToPlay", boolean(s.prepared)}, {"playbackLikelyToKeepUp", boolean(s.prepared)},
-        {"droppedVideoFrames", u(0)}, {"totalVideoFrames", u(0)}, {"decodedFrameCount", u(0)},
-        {"playbackState", str(!s.prepared ? "loading" : s.playing ? "playing" : "paused")},
+        {"droppedVideoFrames", u(s.dropped)}, {"totalVideoFrames", u(s.shown + s.dropped)}, {"decodedFrameCount", u(s.decoded)},
+        {"playbackState", str(playbackName(s))},
         {"interstitialInfo", dict({})}};
+    if (includeItem) info.emplace_back("item", itemInfo(uuid));
     if (s.prepared) {
         info.emplace_back("position", cmTime(s.position));
-        info.emplace_back("duration", cmTime(s.duration));
+        info.emplace_back("duration", s.duration > 0 ? cmTime(s.duration) :
+            dict({{"value", u(0)}, {"timescale", u(0)}, {"flags", u(17)}, {"epoch", u(0)}}));
         info.emplace_back("seekableTimeRanges", ranges(s.duration));
         info.emplace_back("loadedTimeRanges", ranges(s.buffered));
     }
@@ -258,12 +268,20 @@ using namespace core::bplist;
 
 ParkProtocol::ParkProtocol(std::shared_ptr<ParkVideo> video) : video_(std::move(video)) {}
 
+uint64_t ParkProtocol::additionalFeatures(const ParkVideo* video)
+{
+    // Video, HLS and AirPlay Video V2. Advertise phone-proxied media only on
+    // receivers that have a tunnel transport. Permission remains independent.
+    if (!video) return 0;
+    return 1ULL | (1ULL << 4) | (1ULL << 49) | (video->createProxy ? 1ULL << 35 : 0);
+}
+
 core::airplay::VideoPlaybackOffer ParkProtocol::info(const core::airplay::DeviceInfo& device) const
 {
     if (!video_) return {};
-    // videoPlaybackInfo extends, but does not change, the legacy feature mask.
+    const auto extra = additionalFeatures(video_.get());
     uint8_t bits[9]{};
-    const uint64_t features = device.features | 1;
+    const uint64_t features = device.features | extra;
     for (unsigned n = 0; n < 8; ++n) bits[n] = uint8_t(features >> (n * 8));
     bits[8] = 1;
     unsigned char encoded[13]{};
@@ -289,13 +307,13 @@ core::airplay::VideoPlaybackOffer ParkProtocol::info(const core::airplay::Device
                  "root_caps=mirrored initialViewArea=0 width=%d height=%d\n",
                  int(allowed), device.width, device.height, device.fps,
                  split ? device.splitWidth : 0, split ? device.splitHeight : 0,
-                 static_cast<unsigned long long>(device.features), encoded, flags.c_str(), device.width, device.height);
+                 static_cast<unsigned long long>(features), encoded, flags.c_str(), device.width, device.height);
     // Some senders read /info.playbackCapabilities independently of the
     // CarPlay dictionary. Share the same flags, never a second permission.
     const auto caps = dict(std::move(capabilities));
     return {dict({{"videoPlaybackAllowed", boolean(allowed)},
         {"featuresEx", str(reinterpret_cast<const char*>(encoded))},
-        {"playbackCapabilities", caps}}), caps};
+        {"playbackCapabilities", caps}}), caps, extra};
 }
 
 struct ParkProtocol::Session {
@@ -314,7 +332,13 @@ struct ParkProtocol::Session {
     bool closing = false;
     uint64_t generation = 0, owner = 0;
     Ptr item;
-    int queuedAllowed = -1, sentPlaying = -1;
+    ParkClassic classic{video};
+    std::shared_ptr<const ParkProxy> proxy;
+    std::shared_ptr<ParkResourceChannel> loader;
+    std::string reported;
+    uint64_t deferred = 0;
+    int queuedAllowed = -1;
+    bool queuedVideo = false, borrowed = false;
     bool retryAvailable = false;
     bool requestedPlay = false;
     std::thread observer;
@@ -339,16 +363,23 @@ struct ParkProtocol::Session {
     }
 
     void stop() {
+        classic.reset();
+        if (loader) loader->close();
+        loader.reset();
         if (owner) video.stop();
         item.reset();
         owner = 0;
-        sentPlaying = -1;
+        reported.clear();
+        deferred = 0;
         requestedPlay = false;
     }
 
+    static Ptr envelope(Fields fields) {
+        return dict({{"params", dict({{"data", core::bplist::data(serialize(dict(std::move(fields))))}})}});
+    }
+
     bool reply(uint64_t id, Fields fields) {
-        auto envelope = dict({{"params", dict({{"data", core::bplist::data(serialize(dict(std::move(fields))))}})}});
-        return events.sendVideoReply(envelope, generation, id);
+        return events.sendVideoReply(envelope(std::move(fields)), generation, id);
     }
 
     void error(uint64_t id, const Ptr& uuid, int code) {
@@ -358,123 +389,253 @@ struct ParkProtocol::Session {
         std::fprintf(stderr, "[ParkVideo] error=%d queued=%d\n", code, int(queued));
     }
 
+    void notifySelection(uint64_t id, const Ptr& current, const Ptr& before, bool removed) {
+        if (removed && before)
+            reply(id, {{"type", str("notification")}, {"name", str("itemRemoved")},
+                       {"item", itemInfo(before)}});
+        if (!current && !before) return;
+        Fields fields{{"type", str("notification")}, {"name", str("currentItemChanged")},
+            {"reason", str(removed ? "ReasonRemoveFromPlayqueue" : "ReasonAddToPlayQueue")}};
+        if (current) fields.emplace_back("itemCurrent", itemInfo(current));
+        if (before) fields.emplace_back("itemBefore", itemInfo(before));
+        reply(id, std::move(fields));
+    }
+
+    void report(const ParkState& state) {
+        const auto name = playbackName(state);
+        if (reported == name) return;
+        Fields event{{"type", str("playbackState")}, {"name", str(name)}};
+        if (state.playing) {
+            event.emplace_back("item", itemInfo(item));
+            event.emplace_back("params", playbackInfo(state, {}, false));
+        }
+        if (reply(owner, std::move(event))) reported = name;
+    }
+
+    // Permission always comes from the vehicle. The status field describes
+    // the surface in use; receiving a command never grants permission.
+    void publish(bool allowed, bool active) {
+        active = active && allowed;
+        if (queuedAllowed != int(allowed) || queuedVideo != active) {
+            retryAvailable = false;
+            if (events.sendVideoAllowed(allowed, generation, active)) {
+                queuedAllowed = int(allowed);
+                queuedVideo = active;
+                retryAvailable = true;
+            }
+        } else if (owner || classic.active()) {
+            retryAvailable = false;
+        } else if (retryAvailable && events.videoAllowedReply(generation, allowed) < 0) {
+            retryAvailable = false;
+            if (video.allowed() == allowed) {
+                const bool queued = events.sendVideoAllowed(allowed, generation, active);
+                std::fprintf(stderr, "[ParkVideo] permission_sync=retry allowed=%d generation=%llu queued=%d\n",
+                             int(allowed), static_cast<unsigned long long>(generation), int(queued));
+            }
+        }
+        if (active != borrowed && queuedVideo == active && generation) {
+            Fields resource{{"resourceID", u(1)}, {"borrowID", str("VideoPlayback")},
+                            {"transferType", u(active ? 3 : 4)}};
+            if (active) {
+                resource.emplace_back("transferPriority", u(500));
+                resource.emplace_back("unborrowConstraint", u(500));
+            }
+            auto resources = array({dict(std::move(resource))});
+            if (events.sendCommand(dict({{"type", str("changeModes")},
+                    {"params", dict({{"resources", resources}})}}), generation))
+                borrowed = active;
+        }
+    }
+
     // Called under mutex by the observer and before each control command.
-    // Neither stale telemetry nor an event reconnect may resume an old item.
     bool update() {
         auto current = events.controlsGeneration();
         if (generation != current) {
             stop();
+            if (generation) proxy.reset();
             generation = current;
+            borrowed = queuedVideo = false;
             queuedAllowed = -1;
             retryAvailable = false;
         }
         if (!generation) return false;
         const bool allowed = video.allowed();
         if (!allowed) stop();
-        // Only live vehicle state grants permission. A response can suppress
-        // one retry, but can never grant permission or start an item.
-        if (queuedAllowed != int(allowed)) {
-            retryAvailable = false;
-            if (events.sendVideoAllowed(allowed, generation)) {
-                queuedAllowed = int(allowed);
-                retryAvailable = true;
-            }
-        } else if (owner) {
-            retryAvailable = false;
-        } else if (retryAvailable && events.videoAllowedReply(generation, allowed) < 0) {
-            retryAvailable = false;
-            // The send also checks generation under the event channel lock.
-            if (video.allowed() == allowed) {
-                const bool queued = events.sendVideoAllowed(allowed, generation);
-                std::fprintf(stderr, "[ParkVideo] permission_sync=retry allowed=%d generation=%llu queued=%d\n",
-                             int(allowed), static_cast<unsigned long long>(generation), int(queued));
-            }
-        }
+        else classic.tick();
+        bool active = classic.active();
         if (owner) {
-            const auto s = video.state();
-            if (s.prepared) requestedPlay = s.playing; // includes wheel and screen controls
-            if (s.error) {
-                error(owner, item, s.error);
+            auto state = video.state();
+            if (state.error || !state.active) {
+                if (state.error) error(owner, item, state.error);
+                else report(state);
                 stop();
-            } else if (s.prepared || !s.active) {
-                if (sentPlaying != int(s.playing)) {
-                    Fields event{{"type", str("playbackState")}, {"name", str(s.playing ? "playing" : "paused")}};
-                    if (s.playing) event.emplace_back("item", itemInfo(item));
-                    if (reply(owner, std::move(event))) sentPlaying = int(s.playing);
-                }
-                if (!s.active) stop();
+            } else {
+                requestedPlay = state.playWhenReady || state.playing;
+                report(state);
+                active = state.visible || requestedPlay;
             }
         }
+        publish(allowed, active);
         return allowed;
+    }
+
+    bool configureProxy(const NodePtr& params) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto field = [&](const char* key) { return dictGet(params, key); };
+        const auto on = field("enabled");
+        if (on && on->type == NodeType::Bool && !on->b) {
+            if (proxy) stop();
+            proxy.reset();
+            return true;
+        }
+        if (!video.createProxy) return false;
+        // A replacement, including a malformed one, retires the old offer.
+        // A currently playing item already owns its immutable transport.
+        proxy.reset();
+        const auto port = uintOf(field("proxyPort"));
+        auto psk = field("proxyPsk"), identity = field("proxyPskIdentity");
+        if (!psk) psk = field("proxyPSK");
+        if (!identity) identity = field("proxyPSKIdentity");
+        if (port == 0 || port > 65535 || !psk || !identity ||
+            psk->type != NodeType::Data || identity->type != NodeType::Data) return false;
+        auto next = video.createProxy(peer, strOf(field("proxyUrl")), uint16_t(port),
+            psk->data, identity->data, strOf(field("proxyAuthorization")));
+        if (!next) return false;
+        proxy = std::move(next);
+        return true;
     }
 
     const char* insert(uint64_t id, const NodePtr& queued, bool allowed) {
         auto uuid = identifier(dictGet(queued, "uuid"));
-        auto url = strOf(dictGet(queued, "Content-Location"));
-        auto start = number(dictGet(queued, "Start-Position-Seconds"), seconds(dictGet(queued, "Start-Position")));
-        // A first insert only prepares the item. Preserve an earlier setRate
-        // or the existing user's play/pause intent across queue replacement.
-        const bool playing = requestedPlay;
-        stop();
+        std::string url;
+        const char* location = "none";
+        for (auto field : {"Content-Location", "HLS-Content-Location", "Offline-HLS-Content-Location"}) {
+            url = strOf(dictGet(queued, field));
+            if (!url.empty()) { location = field; break; }
+        }
+        const auto startValue = dictGet(queued, "Start-Position");
+        const auto start = number(dictGet(queued, "Start-Position-Seconds"), number(startValue, seconds(startValue)));
+        const auto app = strOf(dictGet(queued, "clientBundleID"));
+        const char* source = app.empty() ? "unknown" :
+            app == "tv.danmaku.bilianime" || app == "tv.danmaku.bili" || app == "tv.danmaku.bilibilihd"
+            ? "bili" : app == "com.apple.mobilesafari" ? "safari" : "other";
+        const bool custom = parkAppUrl(url);
+        const bool audio = boolOf(dictGet(queued, "audioOnly"));
+        std::fprintf(stderr, "[ParkVideo] queue_source=%s location=%s app_url=%d audio_only=%d proxy=%d start_ms=%.0f\n",
+                     source, location, int(custom), int(audio), int(bool(proxy)), validTime(start) ? start * 1000 : 0.);
         const char* reason = nullptr;
         if (!allowed) reason = "not_allowed";
+        else if (audio) reason = "audio_only";
         else if (url.empty()) reason = "missing_location";
-        else if (url.size() > 16384 || url.find_first_of("\r\n\0", 0, 3) != std::string::npos)
+        else if (url.size() > 8192 || url.find_first_of("\r\n\0", 0, 3) != std::string::npos)
             reason = "invalid_location";
-        else if (url.compare(0, 7, "http://") && url.compare(0, 8, "https://"))
+        else if (url.compare(0, 7, "http://") && url.compare(0, 8, "https://") && !(custom && uuid))
             reason = "unsupported_scheme";
-        else if (!video.load(url, validTime(start) ? start : 0.)) reason = "load_failed";
         if (reason) {
             std::fprintf(stderr, "[ParkVideo] item=rejected allowed=%d\n", int(allowed));
             error(id, uuid, incompatible);
             return reason;
         }
+
+        const auto before = id == owner ? item : Ptr{};
+        const bool playing = (owner == id && requestedPlay) || deferred == id;
+        if (owner && owner != id)
+            reply(owner, {{"type", str("playbackState")}, {"name", str("stopped")}, {"reason", str("interrupted")}});
+        stop();
+        auto resources = std::make_shared<ParkResources>();
+        resources->proxy = proxy;
+        if (uuid) {
+            // close() synchronizes with this short, nonblocking send before
+            // the event channel can be destroyed. The worker never owns Session.
+            auto send = [channel = &events, gen = generation, id, uuid](uint64_t request, const std::string& uri) {
+                Fields fields{{"type", str("unhandledURL")}, {"kind", str("request")}, {"item", itemInfo(uuid)},
+                    {"request", dict({{"FCUP_Response_URL", str(uri)}, {"FCUP_Response_IsContentKeyRequest", boolean(false)},
+                                      {"FCUP_Response_RequestID", u(request)}})}};
+                return channel->sendVideoReply(envelope(std::move(fields)), gen, id);
+            };
+            loader = std::make_shared<ParkResourceChannel>(std::move(send));
+            resources = loader->resources(proxy);
+        }
+        if (!video.loadWithResources(url, validTime(start) ? start : 0., std::move(resources))) {
+            stop();
+            error(id, uuid, incompatible);
+            return "load_failed";
+        }
         owner = id;
         item = std::move(uuid);
         if (!video.allowed()) { stop(); return "permission_revoked"; }
+        video.mute(boolOf(dictGet(queued, "muted")));
         requestedPlay = playing;
         if (playing) video.play(true);
+        notifySelection(owner, item, before, false);
+        ParkState loading;
+        loading.active = true;
+        report(loading);
         std::fprintf(stderr, "[ParkVideo] item=accepted autoplay=%d\n", int(playing));
         return nullptr;
     }
 
-    // Return a diagnostic reason only. The RTSP response and playback logic
-    // are independent of whether an action was applicable.
-    const char* control(uint64_t id, const NodePtr& message) {
-        auto type = strOf(dictGet(message, "type"));
-        bool request = strOf(dictGet(message, "kind")) == "request";
+    const char* control(uint64_t id, bool overlay, const NodePtr& message) {
+        const auto type = strOf(dictGet(message, "type"));
+        const bool request = strOf(dictGet(message, "kind")) == "request";
         std::lock_guard<std::mutex> lock(mutex);
-        bool allowed = update();
+        const bool allowed = update();
         if (!generation) return "no_event_channel";
-        if (type == "insertPlayQueueItem") {
-            return insert(id, dictGet(message, "item"), allowed);
-        } else if (type == "setRate") {
+        if (type == "insertPlayQueueItem") return insert(id, dictGet(message, "item"), allowed);
+        if (type == "unhandledURL") {
+            return allowed && id == owner && loader && loader->answer(dictGet(message, "response"))
+                ? nullptr : "stale_resource";
+        }
+        if (owner && id != owner && !overlay) return "stale_stream";
+        auto target = dictGet(dictGet(message, "item"), "uuid");
+        if (!target) target = dictGet(message, "uuid");
+        if (target && item) {
+            auto identifierValue = identifier(target);
+            if (!identifierValue || serialize(identifierValue) != serialize(item)) return "stale_item";
+        }
+        if (type == "setRate") {
             if (!allowed) return "not_allowed";
-            bool playing = number(dictGet(message, "rate")) > 0;
-            requestedPlay = playing;
-            if (owner) video.play(playing);
+            const bool playing = number(dictGet(message, "rate")) > 0;
+            if (!owner) deferred = playing ? id : 0;
+            else {
+                requestedPlay = playing;
+                video.play(playing);
+                publish(video.allowed(), playing || video.state().visible);
+            }
             std::fprintf(stderr, "[ParkVideo] play=%d loaded=%d\n", int(playing), int(owner != 0));
         } else if (type == "stop" || type == "removePlayQueueItem") {
-            stop();
-        } else if (type == "seek" || type == "property" || type == "playbackInfo") {
-            const char* skipped = nullptr;
-            if (type == "seek") {
-                auto time = seconds(dictGet(message, "time"));
-                if (!allowed) skipped = "not_allowed";
-                else if (!owner) skipped = "no_item";
-                else if (!validTime(time)) skipped = "invalid_time";
-                else video.seek(time);
+            if (!owner) {
+                if (deferred == id) deferred = 0;
+                return "no_item";
             }
-            if (!request) return type == "seek" ? skipped : "not_request";
+            if (type == "removePlayQueueItem") notifySelection(owner, {}, item, true);
+            else reply(owner, {{"type", str("playbackState")}, {"name", str("stopped")}});
+            stop();
+            publish(video.allowed(), false);
+        } else if (type == "seek" || type == "property" || type == "setProperty" || type == "playbackInfo") {
+            if (!owner) return "no_item";
             Fields response{{"type", str(type)}, {"kind", str("response")}};
             if (auto mid = identifier(dictGet(message, "messageID"))) response.emplace_back("messageID", mid);
-            auto state = owner ? video.state() : ParkState{};
-            if (type == "playbackInfo") response.emplace_back("info", playbackInfo(state, item));
-            if (type == "property") {
+            auto state = video.state();
+            const char* skipped = nullptr;
+            if (type == "seek") {
+                auto time = dictGet(message, "time");
+                auto offset = number(time, seconds(time));
+                if (!allowed) skipped = "not_allowed";
+                else if (!validTime(offset)) skipped = "invalid_time";
+                else video.seek(offset);
+            } else if (type == "playbackInfo") response.emplace_back("info", playbackInfo(state, item));
+            else {
                 auto key = strOf(dictGet(message, "property"));
+                if (key.empty()) key = strOf(dictGet(message, "key"));
                 if (key.size() <= 256) response.emplace_back("key", str(key));
-                if (key == "hasEnabledAudio") response.emplace_back("value", boolean(true));
-                else if (key == "muted") response.emplace_back("value", boolean(false));
+                if (type == "setProperty") {
+                    const auto value = dictGet(message, "value");
+                    if (key != "muted") skipped = "unknown_property";
+                    else if (!value || value->type != NodeType::Bool) skipped = "invalid_property";
+                    else { video.mute(value->b); response.emplace_back("value", boolean(value->b)); }
+                } else if (key == "hasEnabledAudio") response.emplace_back("value", boolean(true));
+                else if (key == "muted") response.emplace_back("value", boolean(state.muted));
                 else if (key == "seekableTimeRanges" && state.prepared)
                     response.emplace_back("value", ranges(state.duration));
                 else if (key == "loadedTimeRanges" && state.prepared)
@@ -482,11 +643,9 @@ struct ParkProtocol::Session {
                 else skipped = key == "seekableTimeRanges" || key == "loadedTimeRanges"
                     ? "not_prepared" : "unknown_property";
             }
-            if (!reply(id, std::move(response))) std::fputs("[ParkVideo] reply=unavailable\n", stderr);
+            if (request && !reply(id, std::move(response))) std::fputs("[ParkVideo] reply=unavailable\n", stderr);
             return skipped;
-        } else {
-            return type.empty() ? "missing_type" : "unknown_command";
-        }
+        } else return type.empty() ? "missing_type" : "unknown_command";
         return nullptr;
     }
 };
@@ -610,6 +769,7 @@ bool ParkProtocol::teardown(const NodePtr& stream)
                 continue;
             }
             if (it->id == s.owner) s.stop();
+            if (it->id == s.deferred) s.deferred = 0;
             it = s.remotes.erase(it);
             found = true;
         }
@@ -624,6 +784,20 @@ bool ParkProtocol::teardown(const NodePtr& stream)
     // A wildcard is for every type-130 stream, including the original iAP
     // stream. A targeted video teardown must never reach that stream.
     return !all && (identified || found);
+}
+
+bool ParkProtocol::classic(const core::airplay::RtspRequest& req, bool active,
+                           core::airplay::RtspResponse& response) {
+    if (!video_ || !ParkClassic::handles(req)) return false;
+    response = {403, "Forbidden", {}, {}};
+    if (!active || !session_ || !req.encrypted || !samePeer(req.verifiedPeer, session_->peer)) return true;
+    auto& s = *session_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.update()) return true;
+    if (s.owner) response = {409, "Conflict", {}, {}};
+    else response = s.classic.handle(req, s.proxy);
+    std::fprintf(stderr, "[ParkVideo] route=classic status=%d active=%d\n", response.status, int(s.classic.active()));
+    return true;
 }
 
 bool ParkProtocol::command(const std::string& streamId, const NodePtr& root)
@@ -670,12 +844,25 @@ bool ParkProtocol::command(const std::string& streamId, const NodePtr& root)
     };
     if (!session_) return finish(false, "no_session");
     auto& s = *session_;
+    if (proxyParams && streamId.empty() && s.configureProxy(params)) return finish(true, nullptr);
+    if (type == "changeVideoPlaybackToAudioOnly") {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (streamId.empty() || (s.owner && streamId == std::to_string(s.owner))) {
+            s.stop();
+            s.update();
+            return finish(true, nullptr);
+        }
+        return finish(false, "stale_stream");
+    }
     if (type == "requestUI" && strOf(dictGet(params, "url")) == "videoplayback:") {
         // The host shows the surface for the loaded item. A UI request by
         // itself never loads, starts or resumes media.
         std::lock_guard<std::mutex> lock(s.mutex);
         bool allowed = s.update();
-        if (allowed && s.owner) s.video.show();
+        if (allowed && s.owner) {
+            s.video.show();
+            s.publish(s.video.allowed(), true);
+        }
         std::fprintf(stderr, "[ParkVideo] request_ui=video allowed=%d loaded=%d\n", int(allowed), int(s.owner != 0));
         return finish(true, !allowed ? "not_allowed" : !s.owner ? "no_item" : nullptr);
     }
@@ -691,10 +878,12 @@ bool ParkProtocol::command(const std::string& streamId, const NodePtr& root)
     if (!root || root->type != NodeType::Dict) return finish(true, "invalid_envelope");
     if (!bytes) return finish(true, "missing_data");
     if (!size) return finish(true, "invalid_data");
-    if (size > 1024 * 1024) return finish(true, "oversized_data");
+    if (size > 8 * 1024 * 1024) return finish(true, "oversized_data");
     const auto inner = parse(bytes->data.data(), size);
     if (!inner || inner->type != NodeType::Dict) return finish(true, "invalid_plist");
-    return finish(true, s.control(remote->id, inner), inner);
+    if (size > 1024 * 1024 && strOf(dictGet(inner, "type")) != "unhandledURL")
+        return finish(true, "oversized_data");
+    return finish(true, s.control(remote->id, remote->uuid == overlayUuid, inner), inner);
 }
 
 } // namespace allplay

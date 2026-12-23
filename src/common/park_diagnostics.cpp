@@ -184,14 +184,16 @@ void ParkProtocol::logProfile(const std::vector<uint8_t>& body) {
     };
     std::fprintf(stderr, "[ParkVideo] profile=info model=%s manufacturer=%s sourceVersion=%s protovers=%s "
                  "iap2_model_match=%d features=0x%llx bit0=%d bit4=%d bit7=%d bit9=%d "
-                 "ex_bit0=%d ex_bit64=%d root_caps=%d video_caps=%d width=%llu height=%llu\n",
+                 "ex_bit0=%d ex_bit64=%d root_caps=%d video_caps=%d width=%llu height=%llu bit35=%d bit49=%d ex_bit35=%d ex_bit49=%d\n",
                  label("model", wireless.model.c_str()), label("manufacturer", wireless.manufacturer.c_str()),
                  label("sourceVersion", core::airplay::kSourceVersion), label("protovers", core::airplay::kProtoVersion),
                  int(strOf(dictGet(root, "model")) == wireless.model), static_cast<unsigned long long>(mask),
                  int(mask & 1), int(mask >> 4 & 1), int(mask >> 7 & 1), int(mask >> 9 & 1),
                  valid ? bits[0] & 1 : -1, valid ? bits[8] & 1 : -1, caps(root), caps(playback),
                  static_cast<unsigned long long>(uintOf(dictGet(display, "widthPixels"))),
-                 static_cast<unsigned long long>(uintOf(dictGet(display, "heightPixels"))));
+                 static_cast<unsigned long long>(uintOf(dictGet(display, "heightPixels"))),
+                 int(mask >> 35 & 1), int(mask >> 49 & 1),
+                 valid ? (bits[4] >> 3) & 1 : -1, valid ? (bits[6] >> 1) & 1 : -1);
 }
 
 // Strip address, query and fragment for logging only. Never route using this label.

@@ -5,7 +5,7 @@
 #include "port/platform.h"
 #include <chrono>
 
-namespace core::airplay { class EventChannel; struct DeviceInfo; struct VideoPlaybackOffer; struct RtspRequest; }
+namespace core::airplay { class EventChannel; struct DeviceInfo; struct VideoPlaybackOffer; struct RtspRequest; struct RtspResponse; }
 
 namespace allplay {
 
@@ -15,6 +15,8 @@ class ParkProtocol final {
 public:
     explicit ParkProtocol(std::shared_ptr<ParkVideo> video);
     ~ParkProtocol();
+    static uint64_t additionalFeatures(const ParkVideo* video);
+    bool classic(const core::airplay::RtspRequest&, bool active, core::airplay::RtspResponse&);
     core::airplay::VideoPlaybackOffer info(const core::airplay::DeviceInfo& device) const;
     bool begin(const core::bplist::NodePtr& features, core::airplay::EventChannel* events,
                const core::UdpPeer& peer);

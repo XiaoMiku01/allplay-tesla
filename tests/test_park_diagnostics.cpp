@@ -85,7 +85,7 @@ void capabilities() {
         const auto bytes = core::airplay::buildInfoPlist(info, park.info(info));
         park.logProfile(bytes);
         const auto root = parse(bytes.data(), bytes.size());
-        CHECK(root && uintOf(dictGet(root, "features")) == 0x615653AEE2ULL);
+        CHECK(root && uintOf(dictGet(root, "features")) == 0x200615653AEF3ULL);
         CHECK(strOf(dictGet(root, "name")) == wireless.name);
         CHECK(strOf(dictGet(root, "model")) == wireless.model);
         CHECK(strOf(dictGet(root, "sourceVersion")) == wireless.sourceVersion);
@@ -110,7 +110,7 @@ void capabilities() {
         CHECK(top && top->type == NodeType::Dict && top->dict.size() == 7);
         CHECK(!dictGet(root, "videoPlaybackAllowed"));
         const auto playback = dictGet(root, "videoPlaybackInfo");
-        CHECK(strOf(dictGet(playback, "featuresEx")) == "465TVmEAAAAB");
+        CHECK(strOf(dictGet(playback, "featuresEx")) == "865TVmEAAgAB");
         const auto permission = dictGet(playback, "videoPlaybackAllowed");
         CHECK(permission && permission->type == NodeType::Bool && permission->b == allowed);
         const auto caps = dictGet(playback, "playbackCapabilities");
@@ -300,7 +300,8 @@ int main() {
     for (auto expected : {"[ParkVideo]", "stream_type=102", "stream_type=130",
                           "profile=info model=AllPlay1,1 manufacturer=AllPlay sourceVersion=950.7.1 protovers=1.1",
                           "iap2_model_match=1 features=0x615653aee2 bit0=0 bit4=0 bit7=1 bit9=1",
-                          "ex_bit0=1 ex_bit64=1 root_caps=1 video_caps=1 width=1920 height=1080",
+                          "features=0x200615653aef3 bit0=1 bit4=1 bit7=1 bit9=1",
+                          "ex_bit0=1 ex_bit64=1 root_caps=1 video_caps=1 width=1920 height=1080 bit35=0 bit49=1 ex_bit35=0 ex_bit49=1",
                           "ex_bit0=1 ex_bit64=1 root_caps=1 video_caps=1 width=1280 height=720",
                           "ex_bit0=-1 ex_bit64=-1 root_caps=0 video_caps=0",
                           "iap2_model_match=0 features=0x11 bit0=1 bit4=1 bit7=0 bit9=0 ex_bit0=0 ex_bit64=0",
@@ -310,7 +311,7 @@ int main() {
                           "fallback=other method=GET protocol=RTSP/1.0 query=1",
                           "fallback=other method=other protocol=other query=0",
                           "info=offered allowed=0 screen=1920x1080 maxFPS=60 split=1188x1028",
-                          "featuresEx=465TVmEAAAAB videoPlaybackInfo.playbackCapabilities={supportsOfflineHLS=0",
+                          "featuresEx=865TVmEAAgAB videoPlaybackInfo.playbackCapabilities={supportsOfflineHLS=0",
                           "root_caps=mirrored", "permission_sync=retry allowed=1", "permission_sync=retry allowed=0",
                           "route=audio local_allowed=1", "route=player local_allowed=1",
                           "parameters=setVideoPlaybackParameters stream_id=- params=absent maxHeight=uint(720)",

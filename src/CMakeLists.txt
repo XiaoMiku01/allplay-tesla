@@ -1,7 +1,7 @@
 # Shared projection and input types are also used by the protocol core.
 target_sources(allplay_core PRIVATE common/location.cpp common/location_link.cpp
     common/iap_projection.cpp common/iap_tunnel.cpp common/route_guidance.cpp
-    common/park_protocol.cpp common/park_diagnostics.cpp)
+    common/park_classic.cpp common/park_resources.cpp common/park_protocol.cpp common/park_diagnostics.cpp)
 target_include_directories(allplay_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/common")
 target_link_libraries(allplay_core PRIVATE PkgConfig::OPUS)
 add_library(adapter_address STATIC common/adapter_address.c common/hotspot.c common/radio_snapshot.c)

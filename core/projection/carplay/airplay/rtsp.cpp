@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -54,13 +55,25 @@ struct Channel {
     }
 };
 
-/// Read one line (up to and including \n); returns false on EOF/timeout/overflow. Trailing \r\n is stripped.
-bool readLine(Channel& ch, std::string* line, size_t maxLen = 8192)
+// Pump reverse requests only between complete messages. This keeps both
+// directions serialized on the existing control thread, even during a
+// fragmented header or body. Keep the normal five-second idle deadline.
+bool readLine(Channel& ch, std::string* line, ReverseEvents* events = nullptr)
 {
     line->clear();
     char c;
-    while (line->size() < maxLen) {
-        int n = ch.read(reinterpret_cast<uint8_t*>(&c), 1, kConnTimeoutMs);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kConnTimeoutMs);
+    while (line->size() < 8192) {
+        const bool idle = events && line->empty();
+        if (idle) {
+            if (std::chrono::steady_clock::now() >= until || !ch.cipher || !*ch.cipher) return false;
+            if (auto event = events->take()) {
+                auto framed = (*ch.cipher)->encrypt(reinterpret_cast<const uint8_t*>(event->data()), event->size());
+                if (framed.empty() || !ch.stream->writeAll(framed.data(), framed.size())) return false;
+            }
+        }
+        int n = ch.read(reinterpret_cast<uint8_t*>(&c), 1, idle ? 40 : kConnTimeoutMs);
+        if (idle && n == 0) continue;
         if (n <= 0) return false;
         if (c == '\n') {
             if (!line->empty() && line->back() == '\r') line->pop_back();
@@ -99,6 +112,23 @@ bool isKeepAlive(const RtspRequest& req)
 // ---------------------------------------------------------------------------
 // RtspRequest / RtspResponse
 // ---------------------------------------------------------------------------
+
+bool ReverseEvents::post(const Event& event)
+{
+    if (!event || event->empty() || event->size() > 64 * 1024) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!pending_.expired()) return false;
+    pending_ = event;
+    return true;
+}
+
+ReverseEvents::Event ReverseEvents::take()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto result = pending_.lock();
+    pending_.reset();
+    return result;
+}
 
 std::string RtspRequest::header(const std::string& name) const
 {
@@ -185,16 +215,21 @@ void RtspServer::handleConnection(std::shared_ptr<core::ITcpStream> stream)
 {
     Channel ch{stream.get(), &cipher_, {}};
     bool keep = true;
+    auto reverse = std::make_shared<ReverseEvents>();
+    bool upgraded = false;
     size_t reqCount = 0;
     while (keep && !stop_.load()) {
         // ---- request line ----
         std::string line;
-        if (!readLine(ch, &line) || line.empty()) break;
+        if (!readLine(ch, &line, upgraded ? reverse.get() : nullptr) || line.empty()) break;
 
         RtspRequest req;
         {
             std::istringstream iss(line);
-            if (!(iss >> req.method >> req.uri >> req.version)) break;
+            if (!(iss >> req.method >> req.uri)) break;
+            // Reverse HTTP acknowledgements have a status instead of a
+            // route. Their optional reason phrase is never dispatched.
+            if (req.method != "HTTP/1.1" && !(iss >> req.version)) break;
         }
 
         // ---- headers ----
@@ -224,7 +259,17 @@ void RtspServer::handleConnection(std::shared_ptr<core::ITcpStream> stream)
             }
         }
 
-        if (cipher_ && req.method == "SETUP") req.verifiedPeer = stream->peerAddress();
+        if (req.method == "HTTP/1.1") {
+            if (!upgraded || !cipher_ || req.uri.size() != 3 ||
+                req.uri.find_first_not_of("0123456789") != std::string::npos) break;
+            keep = isKeepAlive(req);
+            continue;
+        }
+        if (cipher_) {
+            req.encrypted = true;
+            req.verifiedPeer = stream->peerAddress();
+            req.reverse = reverse;
+        }
         // ---- dispatch ----
         RtspResponse resp;
         try {
@@ -235,11 +280,14 @@ void RtspServer::handleConnection(std::shared_ptr<core::ITcpStream> stream)
         }
 
         // ---- build response ----
-        std::string head = "RTSP/1.0 " + std::to_string(resp.status) + " " + resp.reason + "\r\n";
+        const char* protocol = req.version == "HTTP/1.1" ? "HTTP/1.1 " :
+                               req.version == "HTTP/1.0" ? "HTTP/1.0 " : "RTSP/1.0 ";
+        std::string head = protocol + std::to_string(resp.status) + " " + resp.reason + "\r\n";
         const std::string cseq = req.header("CSeq");
         if (!cseq.empty()) head += "CSeq: " + cseq + "\r\n";
         for (const auto& kv : resp.headers) head += kv.first + ": " + kv.second + "\r\n";
-        head += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
+        if (resp.status != 101)
+            head += "Content-Length: " + std::to_string(resp.body.size()) + "\r\n";
         head += "\r\n";
 
         std::vector<uint8_t> wire(head.begin(), head.end());
@@ -255,6 +303,7 @@ void RtspServer::handleConnection(std::shared_ptr<core::ITcpStream> stream)
         }
 
         // Encryption may be enabled only after this response is written (M4 is written in plaintext; encryption starts with the next byte)
+        if (req.encrypted && resp.status == 101 && resp.header("Upgrade") == "PTTH/1.0") upgraded = true;
         if (afterResponse_) afterResponse_();
 
         keep = isKeepAlive(req);

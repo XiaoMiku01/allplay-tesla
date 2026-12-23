@@ -8,7 +8,10 @@
 #include "../rootd/rootd_iap2.h"
 #include "vehicle_inputs.h"
 #ifdef ALLPLAY_PARK_VIDEO
+#include "dlna_service.h"
 #include "park_display.h"
+#include "park_proxy.h"
+#include "park_routes.h"
 #endif
 #include "audio_output.h"
 #include "microphone.h"
@@ -698,11 +701,17 @@ int receive([[maybe_unused]] const char* state) {
     cfg.fps = nativeMaxFps;
 #ifdef ALLPLAY_PARK_VIDEO
     auto player = std::make_shared<allplay::ParkPlayer>(output.device(), video.ready);
-    std::fprintf(stderr, "[ParkVideo] v26 enabled=1 park_required=1 vaapi_device=%d diagnostics=1 params_diag=1 caps_diag=1 status_diag=1\n",
+    player->createProxy = allplay::ParkProxy::create;
+    std::fprintf(stderr, "[ParkVideo] v28.2 enabled=1 park_required=1 dlna=1 vaapi_device=%d diagnostics=1 params_diag=1 caps_diag=1 status_diag=1\n",
                  int(output.device() != nullptr));
     cfg.parkVideo = player;
 #endif
     inputs.configure(cfg);
+#ifdef ALLPLAY_PARK_VIDEO
+    // Vehicle and display controls operate on the active item of either source.
+    allplay::ParkRoutes routes(player);
+    cfg.parkVideo = routes.airplay;
+#endif
     Receiver rx;
     std::string err;
     if (!rx.start(cfg, allplay::posix::makePlatformServices(), &err)) {
@@ -725,6 +734,7 @@ int receive([[maybe_unused]] const char* state) {
                  "physical_mm=%ux%u split=%dx%d\n", int(cfg.enableAvahi), unsigned(rx.port()),
                  cfg.width, cfg.height, cfg.fps, cfg.widthMm, cfg.heightMm, cfg.splitWidth, cfg.splitHeight);
     allplay::ParkDisplay park(player, inputs, output);
+    allplay::DlnaService dlna(rx, *player, *routes.dlna);
     Pump pump{rx, video, output, inputs, park};
 #else
     Pump pump{rx, video, output, inputs};

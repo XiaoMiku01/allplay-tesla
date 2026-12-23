@@ -21,10 +21,14 @@
 
 车机自带的 libavformat 缺少 HLS 和 MPEG-TS，因此接收器静态链接自己的一份。
 
-[scripts/build-ffmpeg.sh](scripts/build-ffmpeg.sh) 下载 FFmpeg 6.1.5 官方源码（约 15 MB），校验 SHA-256，只编译 MOV、HLS、MPEG-TS、AAC 解封装及 HTTP、HTTPS 支持，生成 `third_party/ffmpeg/libavformat.a`。只需运行一次，源码包和生成的库都由 Git 忽略。
+[scripts/build-ffmpeg.sh](scripts/build-ffmpeg.sh) 下载 FFmpeg 6.1.5 官方源码（约 15 MB），校验 SHA-256，编译 MOV、HLS、MPEG-TS、AAC、FLV 解封装及 HTTP、HTTPS 支持，生成 `third_party/ffmpeg/libavformat.a`。从不含 FLV 的旧版升级时请先移走旧静态库并重新运行脚本。源码包和生成的库都由 Git 忽略。
 
 - 下载中断时重新运行会续传。也可以自行下载 [ffmpeg-6.1.5.tar.gz](https://ffmpeg.org/releases/ffmpeg-6.1.5.tar.gz) 放到 `third_party/ffmpeg/`。
 - 要重新编译，先删除 `libavformat.a`。
+
+### Expat
+
+DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`，目标系统提供 `libexpat.so.1`。
 
 ### libcurl
 
@@ -107,6 +111,8 @@ allplay-tesla/
 
 规则仅添加到当前热点接口对应的专用链中，按实际子网和本机地址限定范围，出站还限定接收器 UID。接口变化、关闭开关或正常退出时，守护进程撤销本进程添加的规则。
 
+SSDP 组播仅开放目的地址 `239.255.255.250` 的 UDP 1900，出站源端口也限定为 1900。单播响应、HTTP 控制和事件通知复用原有热点单播规则。首次升级 DLNA 时需要一起更新 `allplay-rootd` 和 `carplay-allplay`。
+
 ### 版本配套
 
 升级时请一起更新 `allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头标记软件解码和硬件解码，旧版 supervisor 不支持转发这些标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
@@ -122,3 +128,28 @@ allplay-tesla/
 | [cmake](cmake/) | QtCar 配置文件 `qtcar.layout`、`qtcar.appbox` 和 `qtcar.buildids` |
 | [tests](tests/)、[tools](tools/) | 测试和实验工具 |
 | [third_party/AllPlay](third_party/AllPlay/) | 上游版本、许可和第三方声明 |
+
+## 驻车视频的协议与测试
+
+[DlnaService](src/receiver/dlna_service.cpp) 从已验证的 CarPlay 会话读取手机 IPv4，核对热点接口和驻车许可后启动 MediaRenderer。HTTP 优先使用热点地址的 TCP 8192，冲突时由系统分配，SSDP 公告包含实际端口。连接、热点或许可变化后销毁订阅和播放队列。AirPlay 与 DLNA 共享解码器，只有当前媒体的来源能通过网络控制该条目。
+
+[DlnaRenderer](src/receiver/dlna_renderer.cpp) 提供 AVTransport、RenderingControl 和 ConnectionManager。收到 `SetAVTransportURI` 后暂存媒体，收到 `Play` 后加载。支持公网 HTTP(S) 标准端口、`bilivideo.cn` 和 `bilivideo.com` 子域的 4483、8082、9305 端口，以及当前配对手机在热点上提供的临时 HTTP(S) 媒体源。手机本地请求仅允许初始地址指定的协议、手机 IP 和非特权端口，逐次核对实际连接地址。DLNA 不复用 AirPlay 代理认证信息。
+
+收到 `bilibili://projection` 时，只有 DIDL-Lite 同时提供可用的标准 HTTP 视频资源才能播放。接收器不会把私有协议发给网络加载器。失败日志包括 UPnP 错误码、固定的原因分类和是否检测到公网媒体资源，不输出请求正文。
+
+排查 TV 投屏时，按顺序查看 `supervisor.log` 中的 `[DLNA] ready=1`、`ssdp_searches`、`http=description`、`http=SetAVTransportURI` 和 `http=Play`。设备缓存可能省略前几项。控制返回 200 表示命令已接受，播放成功还要检查 `[ParkVideo]` 的媒体加载、解码和显示帧数。
+
+[ParkProtocol](src/common/park_protocol.cpp) 处理协商、队列、播放器控制和状态通知。启用驻车播放器时，在设备已有位图上增加视频、HLS 和 Video V2，编入代理传输的接收器还增加 bit 35。连接后第一次读取 `/info` 时车辆许可可能仍为假。只有实时车况与界面状态能授权播放，事件回执和媒体请求均无权改变许可。退出驻车、会话重建或更换条目会取消旧的资源请求。
+
+[ParkClassic](src/common/park_classic.cpp) 在同一条已验证且协商了视频功能的 CarPlay 控制连接上处理 `/play`、`/rate`、`/scrub`、`/playback-info`、`/stop`、`/reverse` 和 `/action`。反向请求复用这条连接，未新增独立的普通 AirPlay 监听端口。
+
+[ParkHttp](src/receiver/park_http.cpp) 处理 HTTP(S)、HLS 清单和分片。手机提供有效代理时，[ParkProxy](src/receiver/park_proxy.cpp) 将请求送往已验证的手机。手机回环媒体地址只能通过该代理访问。自定义协议通过 [ParkResourceChannel](src/common/park_resources.cpp) 向当前条目的发送端请求，单个回包内的媒体数据最多 7 MiB，清单最多 1 MiB。未实现受保护内容解密或离线缓存播放。诊断只记录地址类型、来源分类、时间与错误码，不记录原始媒体地址或代理认证值。
+
+运行完整测试后，可在 Linux 构建环境单独执行以下回归检查。最后一行可选，用自备的明文 H.264 MPEG-TS 文件验证多级 HLS 解析和软件解码。正式接收器的视频显示仍使用 VA-API。
+
+```sh
+ctest --test-dir build-tests -R '^(dlna_|park_|iap_event|vehicle-inputs|rootd-firewall)' --output-on-failure
+build-tests/tests/bin/test-park_http sample.ts
+```
+
+复测时保持 P 挡和零车速。检查 `profile=info` 的顶层和扩展位，再按顺序看 `route=player` 或 `route=classic`、`queue_source`、`source=opened`、`prepared`、`display` 和帧数。只有新建的 `stream_type=102` 表示观察到音频，不能据此认定播放器已经收到视频。
