@@ -1,0 +1,141 @@
+#define _GNU_SOURCE
+#include "rootd_state.h"
+
+#ifndef ROOTD_STATE_TEST
+#error This test must use the relative test state path
+#endif
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define PATH "allplay-rootd.state"
+#define CHECK(expr) do { if (!(expr)) { \
+    fprintf(stderr, "switch state test failed at line %d: %s\n", __LINE__, #expr); \
+    exit(1); } } while (0)
+
+static void check_contents(int fd, const char *expected) {
+    char data[64];
+    CHECK(fd >= 0);
+    CHECK(read(fd, data, sizeof data) == (ssize_t)strlen(expected));
+    CHECK(!memcmp(data, expected, strlen(expected)));
+    CHECK(close(fd) == 0);
+}
+
+static void fixture(const char *path, const char *data, mode_t mode) {
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, data, strlen(data)) == (ssize_t)strlen(data));
+    CHECK(fchmod(fd, mode) == 0 && close(fd) == 0);
+}
+
+static void check_state(int bt, int hotspot, unsigned pending, RootdRadios radios) {
+    RootdState s;
+    CHECK(rootd_state_read(NULL, &s));
+    CHECK(s.bluetooth == bt && s.hotspot == hotspot && s.pending == pending);
+    CHECK(s.radios.hci == radios.hci && s.radios.role == radios.role && s.radios.wifi == radios.wifi);
+}
+
+int main(void) {
+    char dir[] = "/tmp/allplay-state-test-XXXXXX";
+    CHECK(mkdtemp(dir) && chdir(dir) == 0);
+    umask(0077);
+    int bt, hotspot;
+    const RootdRadios unknown = {HCI_UNKNOWN, ADAPTER_UNKNOWN, WIFI_UNKNOWN};
+    const RootdRadios missing = {HCI_MISSING, ADAPTER_UNKNOWN, WIFI_MISSING};
+    RootdRadios detected = {12, ADAPTER_REAR, WIFI_STANDBY};
+    rootd_state_open();
+    CHECK(!rootd_state_previous(&bt, &hotspot) && bt == -1 && hotspot == -1);
+    rootd_state_publish(0, -1, 0, unknown);
+    struct stat first, second;
+    CHECK(lstat(PATH, &first) == 0 && S_ISREG(first.st_mode));
+    CHECK((first.st_mode & 0777) == 0444 && first.st_uid == geteuid());
+    int reader = open(PATH, O_RDONLY);
+    rootd_state_publish(0, -1, 0, unknown);
+    rootd_state_publish(2, 0, 0, unknown);
+    rootd_state_publish(1, 1, 4, unknown);
+    rootd_state_publish(1, 1, 0, (RootdRadios){HCI_MISSING, ADAPTER_FRONT, WIFI_READY});
+    rootd_state_publish(1, 1, 0, (RootdRadios){65535, ADAPTER_REAR, WIFI_READY});
+    CHECK(lstat(PATH, &second) == 0 && first.st_ino == second.st_ino);
+
+    // Discovery can change independently of both switches and the pending mask.
+    rootd_state_publish(0, -1, 0, missing);
+    check_contents(reader, "v2 0 -1 0 -1 0 0\n");
+    check_contents(open(PATH, O_RDONLY), "v2 0 -1 0 -2 0 1\n");
+    check_state(0, -1, 0, missing);
+    rootd_state_publish(0, -1, 0, detected);
+    check_state(0, -1, 0, detected);
+    detected.hci = 65534;
+    rootd_state_publish(0, -1, 0, detected);
+    check_state(0, -1, 0, detected);
+    detected.role = ADAPTER_FRONT;
+    rootd_state_publish(0, -1, 0, detected);
+    check_state(0, -1, 0, detected);
+    for (WifiDevice wifi = WIFI_READY; wifi <= WIFI_STARTING; ++wifi) {
+        detected.wifi = wifi;
+        rootd_state_publish(0, -1, 0, detected);
+        check_state(0, -1, 0, detected);
+    }
+    rootd_state_publish(1, 0, 3, detected);
+    check_contents(open(PATH, O_RDONLY), "v2 1 0 3 65534 1 5\n");
+
+    rootd_state_open(); // restart after interruption during a request
+    CHECK(rootd_state_previous(&bt, &hotspot) && bt == 1 && hotspot == 0);
+    check_state(1, 0, 0, unknown);
+    const RootdRadios unclassified = {0, ADAPTER_UNKNOWN, WIFI_READY};
+    rootd_state_publish(1, 1, 0, unclassified);
+    check_state(1, 1, 0, unclassified);
+    rootd_state_open(); // Even a settled radio can be renumbered during a restart.
+    check_state(1, 1, 0, unknown);
+    rootd_state_publish(-1, 1, 2, detected);
+    rootd_state_close();
+    check_state(-1, 1, 0, unknown);
+    rootd_state_open();
+    CHECK(rootd_state_previous(&bt, &hotspot) && bt == -1 && hotspot == 1);
+    check_state(-1, 1, 0, unknown);
+    rootd_state_close();
+    CHECK(unlink(PATH) == 0);
+
+    fixture(PATH, "v1 1 1 2\n", 0444);
+    check_state(1, 1, 2, unknown);
+    rootd_state_open();
+    CHECK(rootd_state_previous(&bt, &hotspot) && bt == 1 && hotspot == 1);
+    check_contents(open(PATH, O_RDONLY), "v2 1 1 0 -1 0 0\n");
+    rootd_state_close();
+    CHECK(unlink(PATH) == 0);
+
+    const char *invalid[] = {
+        "v1 1 2 0\n", "v1 1 0 8\n", "v1 1 0 0", "v1 1 0 0\nextra",
+        "v2 1 0 0\n", "v2 1 0 0 -3 0 0\n", "v2 1 0 0 65535 0 0\n",
+        "v2 1 0 0 -1 1 0\n", "v2 1 0 0 -2 2 0\n", "v2 1 0 0 12 3 0\n",
+        "v2 1 0 0 12 1 6\n", "v2 1 0 0 012 1 0\n", "v2 1 0 0 +1 1 0\n",
+        "v2 1  0 0 12 1 0\n", "v2 1 0 0 12 1 0", "v2 1 0 0 12 1 0\nextra"
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        fixture(PATH, invalid[i], 0444);
+        RootdState s;
+        CHECK(!rootd_state_read(PATH, &s));
+        rootd_state_open();
+        CHECK(!rootd_state_previous(&bt, &hotspot) && bt == -1 && hotspot == -1);
+        rootd_state_close();
+        CHECK(unlink(PATH) == 0);
+    }
+    fixture(PATH, "v1 1 1 0\n", 0666);
+    rootd_state_open();
+    CHECK(!rootd_state_previous(&bt, &hotspot));
+    CHECK(unlink(PATH) == 0);
+    fixture("sentinel", "v1 1 1 0\n", 0444);
+    CHECK(symlink("sentinel", PATH) == 0);
+    rootd_state_open();
+    CHECK(!rootd_state_previous(&bt, &hotspot));
+    rootd_state_publish(0, 1, 0, detected);
+    rootd_state_close();
+    check_contents(open(PATH, O_RDONLY), "v2 0 1 0 -1 0 0\n");
+    check_contents(open("sentinel", O_RDONLY), "v1 1 1 0\n");
+    CHECK(unlink(PATH) == 0 && unlink("sentinel") == 0);
+    CHECK(chdir("/") == 0 && rmdir(dir) == 0);
+    puts("PASS v1/v2 snapshots, radio probes, atomic updates, restart and invalid records");
+}

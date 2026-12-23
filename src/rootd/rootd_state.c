@@ -1,0 +1,109 @@
+#define _GNU_SOURCE
+#include "rootd_state.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef ROOTD_STATE_TEST
+#define STATE_PATH "allplay-rootd.state"  // test changes into its own private directory
+#else
+#define STATE_PATH "/run/allplay-rootd.state"
+#endif
+
+static bool valid(const RootdState *s) {
+    RootdRadios r = s->radios;
+    return s->bluetooth >= -1 && s->bluetooth <= 1 && s->hotspot >= -1 && s->hotspot <= 1 &&
+           s->pending <= 3 && r.hci >= HCI_MISSING && r.hci < UINT16_MAX &&
+           (unsigned)r.role <= ADAPTER_REAR && (r.hci >= 0 || r.role == ADAPTER_UNKNOWN) &&
+           (unsigned)r.wifi <= WIFI_STARTING;
+}
+
+static int format(char *line, size_t size, const RootdState *s) {
+    return snprintf(line, size, "v2 %d %d %u %d %u %u\n", s->bluetooth, s->hotspot, s->pending,
+                    s->radios.hci, (unsigned)s->radios.role, (unsigned)s->radios.wifi);
+}
+
+bool rootd_state_read(const char *path, RootdState *out) {
+    int fd = open(path && *path ? path : STATE_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    char line[64] = {0}, canonical[64];
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+              st.st_size > 0 && st.st_size < (off_t)sizeof line;
+#ifndef DEVICES_VIEW_ONLY
+    // Only restore a record written by this daemon.
+    ok = ok && st.st_uid == geteuid() && (st.st_mode & 07777) == 0444;
+#endif
+    if (ok) ok = read(fd, line, sizeof line) == st.st_size;
+    close(fd);
+    if (!ok) return false;
+    RootdState s = {.radios.hci = HCI_UNKNOWN};
+    unsigned role, wifi;
+    int n;
+    if (sscanf(line, "v2 %2d %2d %1u %5d %1u %1u", &s.bluetooth, &s.hotspot,
+               &s.pending, &s.radios.hci, &role, &wifi) == 6) {
+        s.radios.role = (AdapterRole)role;
+        s.radios.wifi = (WifiDevice)wifi;
+        n = format(canonical, sizeof canonical, &s);
+    } else if (sscanf(line, "v1 %2d %2d %1u", &s.bluetooth, &s.hotspot, &s.pending) == 3) {
+        n = snprintf(canonical, sizeof canonical, "v1 %d %d %u\n", s.bluetooth, s.hotspot, s.pending);
+    } else return false;
+    if (!valid(&s) || n != st.st_size || memcmp(line, canonical, n)) return false;
+    *out = s;
+    return true;
+}
+
+#ifndef DEVICES_VIEW_ONLY
+static RootdState last;
+static bool published;
+static const RootdRadios unknown = {.hci = HCI_UNKNOWN};
+
+void rootd_state_open(void) {
+    published = rootd_state_read(STATE_PATH, &last);
+    // Neither an in-flight command nor a controller index survives a restart.
+    if (published) rootd_state_publish(last.bluetooth, last.hotspot, 0, unknown);
+}
+
+bool rootd_state_previous(int *bluetooth, int *hotspot) {
+    if (bluetooth) *bluetooth = published ? last.bluetooth : -1;
+    if (hotspot) *hotspot = published ? last.hotspot : -1;
+    return published && (last.bluetooth >= 0 || last.hotspot >= 0);
+}
+
+void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios) {
+    RootdState s = {bluetooth, hotspot, pending_mask, radios};
+    if (!valid(&s)) return;
+    if (published && bluetooth == last.bluetooth && hotspot == last.hotspot &&
+        pending_mask == last.pending && radios.hci == last.radios.hci &&
+        radios.role == last.radios.role && radios.wifi == last.radios.wifi) return;
+
+    // Replace the directory entry, never truncate a file held by a reader or
+    // follow a symlink at the public path. A failed write keeps the old state.
+    char tmp[] = STATE_PATH ".XXXXXX";
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) {
+        perror("allplay-rootd: create switch state");
+        return;
+    }
+    char line[64];
+    int len = format(line, sizeof line, &s);
+    bool ok = write(fd, line, len) == len && fchmod(fd, 0444) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp, STATE_PATH) != 0) {
+        perror("allplay-rootd: publish switch state");
+        unlink(tmp);
+        return;
+    }
+    published = true;
+    last = s;
+}
+
+void rootd_state_close(void) {
+    if (published) rootd_state_publish(last.bluetooth, last.hotspot, 0, unknown);
+    published = false;
+}
+#endif
