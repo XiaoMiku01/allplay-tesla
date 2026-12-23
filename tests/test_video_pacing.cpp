@@ -98,6 +98,14 @@ int main() {
     const auto tag = carplay_raw_timing(true, 8191000) | CARPLAY_SPLIT_FRAME | CARPLAY_WIDE;
     CHECK((tag & 0x1ffffu) == (CARPLAY_WIDE | CARPLAY_SPLIT_FRAME));
     CHECK(carplay_raw_received_us(tag, 8210222) == 8191000);
+    CHECK(carplay_raw_decoder(tag) == CARPLAY_DECODE_UNKNOWN);
+    CHECK(carplay_raw_decoder(CARPLAY_STATUS_FRAME | CARPLAY_WIDE) == CARPLAY_DECODE_UNKNOWN);
+    for (auto decoder : {CARPLAY_DECODE_HARDWARE, CARPLAY_DECODE_SOFTWARE}) {
+        const auto marked = tag | decoder;
+        CHECK(carplay_raw_decoder(marked) == decoder);
+        CHECK((marked & ~carplay_raw_decoder(marked)) == tag);
+        CHECK(carplay_raw_received_us(marked, 8210222) == 8191000);
+    }
     CHECK(!carplay_raw_received_us(tag, 10222000));
     CHECK(!carplay_raw_received_us(carplay_raw_timing(false, 8191000), 8210000));
     CHECK(carplay_raw_timing(true, 0) == 0);

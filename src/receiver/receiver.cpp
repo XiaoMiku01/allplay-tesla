@@ -191,6 +191,11 @@ static bool pacingEnabled() {
     return !mode || std::strcmp(mode, "off") != 0;
 }
 
+static bool pipeFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && !std::strcmp(value, "1");
+}
+
 static int displayDpi() {
     // Reference display (DisplayPort-0): 1920x1200 in 330x206 mm. Tune the physical
     // dimensions independently of the video resolution and touch descriptor.
@@ -266,10 +271,10 @@ struct Canvas {
     int sourceFormat = AV_PIX_FMT_NONE;
     ~Canvas() { sws_freeContext(scaler); }
 
-    bool render(Page page, const AVFrame* f, bool split, uint32_t timing) {
+    bool render(Page page, const AVFrame* f, bool split, uint32_t flags) {
         constexpr int width = nativeContent.w, height = nativeContent.h;
         bytes.resize(4 + size_t(width)*height*4);
-        const unsigned tag = width | (split ? CARPLAY_SPLIT_FRAME : 0) | timing;
+        const unsigned tag = width | (split ? CARPLAY_SPLIT_FRAME : 0) | flags;
         for (int i = 0; i < 4; ++i) bytes[i] = uint8_t(tag >> (8*i));
         offset = 0;
         image = {};
@@ -391,10 +396,9 @@ struct Pump {
     const bool pacing = pacingEnabled();
     allplay::VideoPacing pacer{};
     allplay::VideoMetrics metrics{};
-    const bool nativeTags = [] {
-        const auto *mode = std::getenv("ALLPLAY_RAW_TIMING");
-        return mode && !std::strcmp(mode, "1");
-    }();
+    const bool nativeTags = pipeFlagEnabled("ALLPLAY_RAW_TIMING");
+    // Older supervisors validate all 16 low bits as the frame width.
+    const bool decoderTags = nativeTags && pipeFlagEnabled("ALLPLAY_RAW_DECODER");
     bool rawTiming = false;
     int64_t arrival = 0, outputStart = 0, pipeStart = 0;
     ViewAreas areas{};
@@ -590,9 +594,11 @@ struct Pump {
                                 continue;
                             }
                         }
-                        const uint32_t timing = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
-                                                rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
-                        if (!canvas.render(page, pic.frame.get(), split, timing)) {
+                        uint32_t flags = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
+                                         rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
+                        if (decoderTags && page == Page::Video)
+                            flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
+                        if (!canvas.render(page, pic.frame.get(), split, flags)) {
                             std::fputs("Cannot render AllPlay frame\n", stderr);
                             return 1;
                         }

@@ -18,8 +18,24 @@ enum {
 };
 typedef enum { CARPLAY_NO_CONTROL, CARPLAY_HANDLE, CARPLAY_LOCK } CarplayControl;
 
+// Native pipe frames carry the decoder in two unused width bits. A VAAPI
+// frame read back to the CPU is still hardware decoded. Legacy frames and
+// status pages leave both bits clear. Keep split and timing bits intact.
+typedef enum {
+    CARPLAY_DECODE_UNKNOWN = 0,
+    CARPLAY_DECODE_SOFTWARE = 1 << 14,
+    CARPLAY_DECODE_HARDWARE = 1 << 15
+} CarplayDecoder;
+
+static inline CarplayDecoder carplay_raw_decoder(uint32_t tag) {
+    switch (tag & (CARPLAY_DECODE_SOFTWARE | CARPLAY_DECODE_HARDWARE)) {
+    case CARPLAY_DECODE_SOFTWARE: return CARPLAY_DECODE_SOFTWARE;
+    case CARPLAY_DECODE_HARDWARE: return CARPLAY_DECODE_HARDWARE;
+    default: return CARPLAY_DECODE_UNKNOWN; // Conflicting bits fail width validation.
+    }
+}
+
 // Optional native pipe timing, negotiated by supervisor, viewer and receiver.
-// Keep the low 17 bits (source width and split) and all image bytes intact.
 #define CARPLAY_TIMED_FRAME (1u << 31)
 #define CARPLAY_FRESH_FRAME (1u << 30)
 // Static pages have no arrival timestamp. Reserve one otherwise unused

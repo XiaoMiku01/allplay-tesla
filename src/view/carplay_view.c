@@ -41,6 +41,7 @@ typedef struct {
     Picture picture, underlay;
     int64_t next;
     HudSeries series;
+    CarplayDecoder decoder;
 } StatsHud;
 
 typedef struct {
@@ -74,6 +75,7 @@ typedef struct {
     SettingsAction settings_action;
     Picture overlay;
     ViewStats stats;
+    CarplayDecoder decoder;
     StatsHud hud;
     ParkOverlay park;
     bool pacing_off;
@@ -253,7 +255,9 @@ static void present_toolbar(View *v) {
                      0, 0, 0, 0, bar.x, bar.y, bar.w, bar.h);
 }
 
-enum { HUD_WIDTH = 272, HUD_HEIGHT = 100, HUD_MARGIN = 14 };
+enum { HUD_DECODER, HUD_ROW_COUNT };
+enum { HUD_WIDTH = 272, HUD_MARGIN = 14, HUD_CHART_HEIGHT = 104, HUD_ROW_HEIGHT = 30,
+       HUD_HEIGHT = HUD_CHART_HEIGHT + HUD_ROW_COUNT * HUD_ROW_HEIGHT };
 
 static bool hud_visible(const View *v) {
     return !v->park.mode && v->settings.show_stats && v->allplay && v->mapped && v->ready &&
@@ -271,26 +275,49 @@ static void hud_label(cairo_t *c, int x, int y, const char *text, int size, bool
         x -= (int)(ext.x_advance + 0.5);
     }
     cairo_move_to(c, x, y);
-    cairo_text_path(c, text);
-    cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
-    cairo_set_line_width(c, 2.2);
-    cairo_set_source_rgba(c, 0, 0, 0, .82);
-    cairo_stroke_preserve(c);
     cairo_set_source_rgb(c, 1, 1, 1);
-    cairo_fill(c);
+    cairo_show_text(c, text);
+    cairo_new_path(c);
+}
+
+// Keep the cached surface at its maximum size. The visible panel grows by
+// one row for each available detail below the two charts.
+static void hud_panel(cairo_t *c, CarplayDecoder decoder) {
+    const struct { const char *label, *value; } rows[HUD_ROW_COUNT] = {
+        [HUD_DECODER] = {"解码方式", decoder == CARPLAY_DECODE_HARDWARE ? "硬件解码" :
+                                   decoder == CARPLAY_DECODE_SOFTWARE ? "软件解码" : NULL},
+    };
+    int height = HUD_CHART_HEIGHT;
+    for (int i = 0; i < HUD_ROW_COUNT; ++i)
+        if (rows[i].value) height += HUD_ROW_HEIGHT;
+    carplay_rounded(c, HUD_WIDTH / 2., height / 2., HUD_WIDTH - 1, height - 1, 16);
+    cairo_set_source_rgba(c, 0, 0, 0, .56);
+    cairo_fill_preserve(c);
+    cairo_set_line_width(c, 1);
+    cairo_set_source_rgba(c, 1, 1, 1, .3);
+    cairo_stroke(c);
+
+    int y = HUD_CHART_HEIGHT;
+    for (int i = 0; i < HUD_ROW_COUNT; ++i) {
+        if (!rows[i].value) continue;
+        cairo_move_to(c, 16, y - 3.5);
+        cairo_line_to(c, HUD_WIDTH - 16, y - 3.5);
+        cairo_set_source_rgba(c, 1, 1, 1, .24);
+        cairo_stroke(c);
+        hud_label(c, 16, y + 18, rows[i].label, 16, false);
+        hud_label(c, HUD_WIDTH - 16, y + 18, rows[i].value, 17, true);
+        y += HUD_ROW_HEIGHT;
+    }
 }
 
 static void hud_stroke(cairo_t *c, double width, double opacity) {
-    cairo_set_line_width(c, width + 1.8);
-    cairo_set_source_rgba(c, 0, 0, 0, .78 * opacity);
-    cairo_stroke_preserve(c);
     cairo_set_line_width(c, width);
     cairo_set_source_rgba(c, 1, 1, 1, opacity);
     cairo_stroke(c);
 }
 
 // Both plots use the same 20 half-second buckets. Leave gaps for missing
-// latency samples. Only strokes and glyphs cover the underlying video.
+// latency samples.
 static void hud_plot(cairo_t *c, int left, const int *values, bool delay) {
     const int x0 = left + 28, x1 = left + 123, top = 46, bottom = 76;
     int maximum = delay ? 200 : 60;
@@ -328,7 +355,8 @@ static bool update_hud(View *v, int64_t now) {
     h->next = now + HUD_BUCKET_US;
     HudSeries series;
     view_stats_read(&v->stats, now, &series);
-    if (h->picture && !memcmp(&h->series, &series, sizeof series)) return false;
+    if (h->picture && h->decoder == v->decoder && !memcmp(&h->series, &series, sizeof series))
+        return false;
     const int fps = series.fps, tenths = series.tenths;
     XRenderPictFormat *fmt = XRenderFindStandardFormat(v->d, PictStandardARGB32);
     if (!fmt) return false;
@@ -339,6 +367,7 @@ static bool update_hud(View *v, int64_t now) {
     cairo_set_operator(c, CAIRO_OPERATOR_CLEAR);
     cairo_paint(c);
     cairo_set_operator(c, CAIRO_OPERATOR_OVER);
+    hud_panel(c, v->decoder);
     char rate[16] = "—", delay[16] = "—";
     if (fps >= 0) snprintf(rate, sizeof rate, "%d", fps);
     if (tenths >= 1000) snprintf(delay, sizeof delay, "%d", (tenths + 5) / 10);
@@ -356,6 +385,7 @@ static bool update_hud(View *v, int64_t now) {
         if (h->picture) XRenderFreePicture(v->d, h->picture);
         h->picture = XRenderCreatePicture(v->d, pix, fmt, 0, NULL);
         h->series = series;
+        h->decoder = v->decoder;
     }
     XFreePixmap(v->d, pix);
     return status == CAIRO_STATUS_SUCCESS;
@@ -364,7 +394,7 @@ static bool update_hud(View *v, int64_t now) {
 static void present_hud(View *v, bool full) {
     if (!hud_visible(v)) return;
     int64_t now = view_time_us();
-    bool changed = now >= v->hud.next && update_hud(v, now);
+    bool changed = (v->hud.decoder != v->decoder || now >= v->hud.next) && update_hud(v, now);
     if (!v->hud.picture || (!changed && !full)) return;
     // Keep a small clean crop on the X server. Timer updates must erase the
     // previous glyphs without reading the VA pixmap while it is being reused.
@@ -926,6 +956,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
     Atom direct = v->qtcar_native ? XInternAtom(d, "_ALLPLAY_FRAME_V1", False) : None;
     unsigned char header[4];
     int incoming_width = 0;
+    CarplayDecoder incoming_decoder = CARPLAY_DECODE_UNKNOWN;
     bool incoming_compact = false, incoming_status = false;
     // On a viewer restart the supervisor may replay a tagged first frame
     // negotiated by the previous viewer before this one publishes a surface.
@@ -1032,6 +1063,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                     if (m[2] != 0 && !(m[2] == 1 && v->video.w == WIDE)) break;
                     status_page(v, false);
                     v->direct_video = true;
+                    v->decoder = CARPLAY_DECODE_HARDWARE; // Direct pixmaps require a VAAPI frame.
                     v->await_remap_frame = false;
                     bool compact = m[2] == 1;
                     bool area_changed = compact != v->compact;
@@ -1144,6 +1176,8 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
             if (!frame_size) {
                 uint32_t w = header[0] | ((uint32_t)header[1] << 8) |
                              ((uint32_t)header[2] << 16) | ((uint32_t)header[3] << 24);
+                incoming_decoder = raw_timing ? carplay_raw_decoder(w) : CARPLAY_DECODE_UNKNOWN;
+                w &= ~incoming_decoder;
                 timed = raw_timing && (w & CARPLAY_TIMED_FRAME);
                 incoming_status = raw_timing && w == (WIDE | CARPLAY_STATUS_FRAME);
                 fresh = timed && (w & CARPLAY_FRESH_FRAME);
@@ -1174,6 +1208,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
         XPutImage(d, v->frame, v->gc, v->image, 0, 0, 0, 0, v->video.w, v->video.h);
         status_page(v, incoming_status);
         v->direct_video = v->await_remap_frame = false;
+        v->decoder = incoming_status ? CARPLAY_DECODE_UNKNOWN : incoming_decoder;
 #ifdef ALLPLAY_PRESENT_CLOCK
         v->clock.pending = false;
 #endif

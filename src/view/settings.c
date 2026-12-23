@@ -93,7 +93,7 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
 
 enum {
     PAGE_W = 1180, PAGE_H = 940, MARGIN = 64, BACK_X = 86, BACK_Y = 66,
-    SWITCH_X = PAGE_W - 150, STATS_X = SWITCH_X - 256,
+    SWITCH_X = PAGE_W - 150, STATS_X = SWITCH_X - 178,
     FIRST_Y = 246, ROW_H = 114, DEVICES_Y = 468, LIST_Y = 518,
     SEARCH_X = 730, PREVIOUS_X = 900, NEXT_X = 1076,
     CONNECT_X = 800, FORGET_X = 1000, KEEP_X = 420, CONFIRM_X = 760, CONFIRM_Y = 570,
@@ -836,7 +836,7 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
     arrow(c, BACK_X - 1, BACK_Y, -12, true);
     label(c, "AllPlay 设置", 146, BACK_Y, 38, true, INK);
     if (s->stats_available) {
-        label(c, "显示帧率和延迟", STATS_X, BACK_Y, 26, true, SECTION);
+        label(c, "调试信息", STATS_X, BACK_Y, 26, true, SECTION);
         draw_switch(c, BACK_Y, s->show_stats);
     }
     label(c, "无线连接", MARGIN, 143, 26, true, SECTION);

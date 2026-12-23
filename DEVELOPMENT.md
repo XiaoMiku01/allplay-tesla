@@ -109,7 +109,7 @@ allplay-tesla/
 
 ### 版本配套
 
-升级时请一起更新 `allplay-rootd`、`carplay-allplay` 和 `carplay-view`。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
+升级时请一起更新 `allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头标记软件解码和硬件解码，旧版 supervisor 不支持转发这些标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
 
 ## 代码结构
 

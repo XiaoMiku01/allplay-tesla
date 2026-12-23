@@ -7,6 +7,7 @@ import ctypes as c
 import fcntl
 import os
 import select
+import shutil
 import socket
 import subprocess as sp
 import sys
@@ -478,8 +479,10 @@ def check_settings(mode, name, height):
         pixmap = composite.XCompositeNameWindowPixmap(display, win)
         x11.XSync(display, False)
 
-        def send_frame(rgb, fresh=None):
-            tag = 1180
+        software, hardware = 1 << 14, 1 << 15
+
+        def send_frame(rgb, fresh=None, decoder=0):
+            tag = 1180 | decoder
             if fresh is not None:
                 tag |= 1 << 31
             if fresh:
@@ -495,17 +498,22 @@ def check_settings(mode, name, height):
         def stats_track():
             return pixel(pixmap, 1030, header + 18)
 
+        hud_height = 134
+
         def hud_pixels(drawable=pixmap):
-            # Snapshot both labels and their histories in one X11 request.
-            image = c.c_void_p(x11.XGetImage(display, drawable, 894, 14, 272, 100, c.c_ulong(-1), 2))
+            # Snapshot the whole panel, including the optional decoder row.
+            image = c.c_void_p(x11.XGetImage(display, drawable, 894, 14, 272, hud_height, c.c_ulong(-1), 2))
             assert image
             try:
-                return tuple(tuple(x11.XGetPixel(image, x, y) for y in range(100)) for x in range(272))
+                return tuple(tuple(x11.XGetPixel(image, x, y) for y in range(hud_height)) for x in range(272))
             finally:
                 x11.XDestroyImage(image)
 
         def labels(pixels):
             return tuple(col[:35] for col in pixels)
+
+        def decoder_row(pixels):
+            return tuple(col[105:127] for col in pixels[16:256])
 
         def wait_hud(check):
             def snapshot():
@@ -514,25 +522,24 @@ def check_settings(mode, name, height):
             return wait_for(snapshot)
 
         def check_hud(pixels):
-            # The text and its outline float directly over the video.
-            bg = 0x665544
+            # A single translucent panel leaves the video visible at the rounded corners.
+            bg = pixels[134][34]
+            assert pixels[0][0] == pixels[-1][0] == 0x665544
+            for shift in (0, 8, 16):
+                channel = (0x665544 >> shift) & 255
+                assert channel * .3 < ((bg >> shift) & 255) < channel * .6
+            assert max(pixels[134][:2]) > bg  # Light border.
             text = labels(pixels)
-            assert all(col[:4] == (bg,) * 4 and col[-3:] == (bg,) * 3 for col in text)
-            assert all(col == (bg,) * 35 for col in text[110:152])  # No divider or prefix.
+            assert all(col[4:] == (bg,) * 31 for col in text[110:152])
             for group in (text[:110], text[152:]):
-                white = [(x, y) for x, col in enumerate(group[2:-2], 2) for y, p in enumerate(col)
-                         if (p & 0xF0F0F0) == 0xF0F0F0]
-                assert white
-                # A white glyph alone cannot make any channel darker than the input.
-                assert any(group[x + dx][y + dy] < 0x550000 for x, y in white
-                           for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)))
+                assert any((p & 0xF0F0F0) == 0xF0F0F0 for col in group for p in col[4:])
             # The old end of each plot has no samples during this short test.
             for x in (60, 198):
                 assert pixels[x][49:74] == (bg,) * 25
                 for y in (46, 76):
                     assert bg != pixels[x][y] < 0xEEEEEE  # Faint reference lines.
                 assert any(p != bg for col in pixels[x-30:x] for p in col[83:97])
-            assert pixels[134][38:] == (bg,) * 62
+            assert pixels[134][38:98] == (bg,) * 60
 
         expect(p, "layout 1180 0")
         if native:
@@ -540,7 +547,7 @@ def check_settings(mode, name, height):
         # A replacement viewer can get the supervisor's cached timed frame first.
         send_frame(0x112233, fresh=False if timed else None)
         wait_for(lambda: pixel(pixmap, 590, height // 2) == 0x112233)
-        assert hud_pixels() == ((0x112233,) * 100,) * 272  # New viewers start without the HUD.
+        assert hud_pixels() == ((0x112233,) * hud_height,) * 272  # New viewers start without the HUD.
         if native:
             tag, xid, source = next_event(p).split()
             assert tag == b"surface" and int(xid) == win
@@ -596,7 +603,7 @@ def check_settings(mode, name, height):
         assert switches() == (on, on)
         root_click(win, 86, 66 + offset, left)
         wait_for(lambda: pixel(pixmap, 590, height // 2) == 0x665544)
-        plain = ((0x665544,) * 100,) * 272
+        plain = ((0x665544,) * hud_height,) * 272
         if native:
             check_hud(wait_hud(lambda pixels: pixels != plain))
         else:
@@ -609,25 +616,34 @@ def check_settings(mode, name, height):
         if timed:
             assert hud_pixels(int(source)) == plain
             unknown = hud_pixels()
+            assert decoder_row(unknown) == decoder_row(plain)
 
             def last_point(pixels, start):
                 # Compare against the empty plot, excluding axis labels.
                 return max((x for x in range(start, start + 96)
                             if pixels[x][44:79] != unknown[x][44:79]), default=None)
 
-            send_frame(0x665544, fresh=False)
+            send_frame(0x665544, fresh=False, decoder=software)
             idle = wait_hud(lambda pixels: labels(pixels)[:64] != labels(unknown)[:64])
             assert labels(idle)[64:] == labels(unknown)[64:]
             assert last_point(idle, 31) == 126  # Known idle rate is zero.
             assert last_point(idle, 169) is None  # No zero-latency point.
             check_hud(idle)
             idle_text = labels(idle)
+            bg = idle[134][34]
+            assert idle[12][115] == idle[-13][115] == bg
+            software_row = decoder_row(idle)
+            for group in (software_row[:120], software_row[120:]):
+                assert any(p > 0xAAAAAA for col in group for p in col)
+            root_click(win, 1100, 129, left)  # The decoder row also passes touches to the phone.
+            expect(p, "down 1100 129", "up 1100 129")
 
             def both_updated(pixels):
                 current = labels(pixels)
                 return (current[:64] != idle_text[:64] and current[155:214] != idle_text[155:214]
-                        and any(col[49:74] != (0x665544,) * 25 for col in pixels[115:127]))
+                        and any(col[49:74] != (bg,) * 25 for col in pixels[115:127]))
 
+            hardware_row = None
             for direct in (False, True):
                 if direct:
                     # A real frame without a receive timestamp contributes only to FPS.
@@ -641,22 +657,38 @@ def check_settings(mode, name, height):
                         host_message(win, b"_ALLPLAY_FRAME_V1",
                                      (int(source), 1, 0, 1, arrival & 0xffffffff))
                     else:
-                        send_frame(0x665544, fresh=True)
+                        send_frame(0x665544, fresh=True, decoder=hardware)
                 live = wait_hud(both_updated)
                 check_hud(live)
+                if direct:
+                    assert decoder_row(live) == hardware_row  # VA-API readback and direct display agree.
+                else:
+                    hardware_row = decoder_row(live)
+                    assert hardware_row[:120] == software_row[:120]
+                    # With no CJK font, the differing characters render as identical missing glyphs.
+                    if shutil.which("fc-match") and b"zh-cn" in sp.check_output(
+                            ["fc-match", "-f", "%{lang}", "Noto Sans CJK SC"]):
+                        assert hardware_row[120:] != software_row[120:]
                 latest = last_point(live, 169)
                 assert latest is not None and latest >= 259
                 if direct:
                     host_message(win, b"_ALLPLAY_FRAME_V1", (int(source), 0, 0, 1, 0))
                 else:
-                    send_frame(0x665544, fresh=False)
+                    send_frame(0x665544, fresh=False, decoder=hardware)
                 # The 1 s values expire while history advances to the left.
                 history = wait_hud(lambda pixels: labels(pixels) == idle_text)
                 older = last_point(history, 169)
                 assert older is not None and older < latest
                 assert last_point(history, 31) == 126
+                assert decoder_row(history) == hardware_row
                 assert hud_pixels(int(source)) == plain
-            print("OK: transparent HUD, scrolling rate/latency histories, missing samples and touch passthrough")
+            send_frame(0x665544, fresh=False, decoder=software)
+            wait_hud(lambda pixels: decoder_row(pixels) == software_row)
+            send_frame(0x665544, fresh=False)
+            wait_hud(lambda pixels: decoder_row(pixels) == decoder_row(plain))
+            send_frame(0x665544, fresh=False, decoder=hardware)
+            wait_hud(lambda pixels: decoder_row(pixels) == hardware_row)
+            print("OK: translucent debug panel, decoder changes, scrolling histories and touch passthrough")
         root_click(win, 590, height // 2, left)
         expect(p, "down 590 510", "up 590 510")  # No settings taps reached the phone.
         root_click(win, *gear, left)
@@ -678,7 +710,7 @@ def check_settings(mode, name, height):
                 publish("1 0 0")
                 wait_for(lambda: switches() == (on, off))
                 assert stats_track() == on
-                root_click(win, 810, header, left)  # The label also toggles the local switch.
+                root_click(win, 890, header, left)  # The label also toggles the local switch.
                 wait_for(lambda: stats_track() == off)
                 assert not select.select([daemon], [], [], 0)[0]
                 root_click(win, 1030, hotspot, left)
@@ -768,7 +800,7 @@ def check_native_layout():
         x, y = (width - 1180) // 2, (visible_height - 940) // 2
         wait_for(lambda: rgb(x + 86, y + 40) == 0xFFFFFF)
         assert rgb(x + 1030, y + 84) == 0xC7C9CD
-        for center, color in ((810, 0x21B667), (1020, 0xC7C9CD)):
+        for center, color in ((890, 0x21B667), (1020, 0xC7C9CD)):
             root_click(win, x + center, y + 66, left)
             wait_for(lambda: rgb(x + 1030, y + 84) == color)
         root_click(win, x + 86, y + 66, left)
