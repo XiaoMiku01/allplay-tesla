@@ -68,6 +68,16 @@ if [ "$1" != 0 ]; then
     grep -Fq "AllPlay: park assist signal=1" "$log"
     grep -Fq "AllPlay: driver alert signals=8" "$log"
     grep -Fq "AllPlay: native touch slots=2" "$log"
+    case "$scenario" in
+        registered)
+            grep -F 'PASS launcher restored, stable entry and view' "$log"
+            [ "$(grep -Fc 'set app available app= AllPlay' "$log")" -eq 2 ]
+            [ "$(grep -Fc "Hiding AllPlay from launcher because it's unavailable" "$log")" -eq 0 ]
+            [ "$(grep -Fc 'AllPlay: restored missing launcher entry' "$log")" -eq 1 ] ;;
+        tmp-rescan)
+            grep -F 'PASS launcher unchanged, stable entry and view' "$log"
+            [ "$(grep -Fc 'AllPlay: restored missing launcher entry' "$log")" -eq 0 ] ;;
+    esac
 fi
 WRAPPER
 chmod +x probe

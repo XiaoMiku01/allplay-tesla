@@ -8,6 +8,7 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QPointer>
+#include <QtCore/QSharedPointer>
 #include <QtCore/QSocketNotifier>
 #include <QtCore/QVariant>
 #include <X11/Xatom.h>
@@ -16,8 +17,11 @@
 #include "qtcar_touch.h"
 #include <cstdio>
 
+class AppLauncherInfo;
 class CenterDisplay : public DisplayView {
 public:
+    enum DismissBehavior : int { Standard = 7 };
+    void addLauncherToBars(QSharedPointer<AppLauncherInfo>);
     void maximizeAppWindow(const QString &, bool);
 };
 class AppView;
@@ -30,9 +34,17 @@ public:
     void dismissApp(const QString &);
     void selectApp(const QString &);
 };
+class AppLauncherInfo {
+public:
+    static QSharedPointer<AppLauncherInfo> makeApp(AppView *, CenterDisplay::DismissBehavior);
+    void setIconFilepath(const QString &);
+};
 class AppLauncher {
 public:
     bool isOpen() const;
+    QSharedPointer<const AppLauncherInfo> getLauncherInfo(const QString &);
+    void setLauncherAvailable(const QString &);
+    void updateVisibleIcons();
 };
 class PopupView {
 public:
@@ -108,6 +120,8 @@ class LayoutController final : public QObject {
     QtCarTouch touch;
     bool hadForeground = false;
     QElapsedTimer clock;
+    static constexpr int launcherCheckMs = 5000;
+    qint64 nextLauncherCheck = launcherCheckMs;
     QBasicTimer refresh;
     QSocketNotifier *requestNotifier = nullptr;
     bool requestPending = false, preferencesChanged = false;
@@ -144,6 +158,62 @@ class LayoutController final : public QObject {
         XFlush(d);
     }
 
+    QObject *findLauncher() const {
+        QObject *found = nullptr;
+        for (auto *child : center->children()) {
+            if (!child->inherits("AppLauncher")) continue;
+            // Wait for the old launcher to go away during a panel replacement.
+            if (found) return nullptr;
+            found = child;
+        }
+        return found;
+    }
+
+    void checkLauncher() {
+        const auto now = clock.elapsed();
+        if (now < nextLauncherCheck) return;
+        nextLauncherCheck = now + launcherCheckMs;
+        if (center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        launcher = findLauncher();
+        if (!launcher) return;
+        auto *bar = reinterpret_cast<AppLauncher *>(launcher.data());
+        // An unpinned or temporarily hidden app still has a launcher entry.
+        // Respect the host's visibility policy and the driver's favorites.
+        if (!bar->getLauncherInfo(name).isNull() || integerValue(qtcar_display::ready) != 1 ||
+            readQtCarValue("GUI_barAppsCustomizing").toBool()) return;
+        auto *view = theAppViewManager->appByName(name);
+        if (!view || theAppViewManager->getAppWindow(name) != appWindow()) return;
+
+        // Reuse only the current window. Never create a second view or run
+        // discovery here. Host callbacks can destroy this controller.
+        QPointer<QObject> guard(this);
+        const auto stillCurrent = [&] {
+            return guard && window && center && launcher &&
+                center.data() == reinterpret_cast<QObject *>(theCenterDisplay) &&
+                theAppViewManager && theAppViewManager->appByName(name) == view &&
+                theAppViewManager->getAppWindow(name) == appWindow();
+        };
+        auto info = AppLauncherInfo::makeApp(view, CenterDisplay::Standard);
+        if (info.isNull() || !stillCurrent()) return;
+        info->setIconFilepath(QString::fromLatin1("/usr/tesla/UI/apps/AllPlayView/allplay.png"));
+        if (!stillCurrent() || !bar->getLauncherInfo(name).isNull()) return;
+        theCenterDisplay->addLauncherToBars(info);
+        if (!stillCurrent()) return;
+        const auto entry = bar->getLauncherInfo(name);
+        if (entry.isNull()) {
+            nextLauncherCheck = now + 30000;
+            std::fputs("AllPlay: launcher entry still missing, retry in 30s\n", stderr);
+            return;
+        }
+        // A newly created entry starts unavailable. Only enable our own
+        // addition, never an existing entry or a replacement made by QtCar.
+        if (entry.data() != info.data()) return;
+        bar->setLauncherAvailable(name);
+        if (!stillCurrent() || bar->getLauncherInfo(name).data() != info.data()) return;
+        bar->updateVisibleIcons();
+        std::fputs("AllPlay: restored missing launcher entry\n", stderr);
+    }
+
     bool bind() {
         // LoadPlugin precedes addAppView. Wait for the registered instance,
         // without attempting to discover or register the app again.
@@ -151,9 +221,7 @@ class LayoutController final : public QObject {
         auto *view = reinterpret_cast<QObject *>(theAppViewManager->appByName(name));
         if (!view || theAppViewManager->getAppWindow(name) != appWindow()) return false;
         center = reinterpret_cast<QObject *>(theCenterDisplay);
-        for (auto *child : center->children()) {
-            if (child->inherits("AppLauncher")) { launcher = child; break; }
-        }
+        launcher = findLauncher();
         if (!observe(center, "popupWillShow(PopupView*)", 0) || !(d = XOpenDisplay(nullptr))) {
             std::fputs("AllPlay: native layout unavailable\n", stderr);
             deleteLater();
@@ -610,6 +678,8 @@ class LayoutController final : public QObject {
                 return;
             }
         }
+        checkLauncher();
+        if (!guard) return;
         applying = false;
         // A synchronous Xlib call can buffer a notification and leave the
         // socket empty, so no further activated(int) would wake us for it.

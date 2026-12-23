@@ -74,6 +74,8 @@ DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`�
 
 `allplay-rootd` 在每次 QtCar 启动后调用 `inject/` 中的两个文件，把 AllPlay 注册到应用栏。
 
+AllPlayView 绑定窗口后，在 Qt 主线程上每 5 秒检查一次启动器条目。只有条目缺失且原窗口和视图仍在时，才用当前视图补回图标。编辑底栏期间会暂缓恢复。已有条目不会重新添加，也不会改动驾驶员的收藏或强制显示被隐藏的应用。恢复成功时，QtCar 日志会出现 `AllPlay: restored missing launcher entry`。添加后仍查不到条目时，等待 30 秒再试。
+
 ### 图标
 
 - [assets/allplay.png](assets/allplay.png)：应用栏图标，180×180，随插件安装。

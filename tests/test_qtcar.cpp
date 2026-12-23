@@ -1,5 +1,6 @@
 // Test QtCar's private Qt 4 ABI in a separate Xvfb application in a disposable
 // container, never part of the plugin. No QtCar process or vehicle services.
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QRect>
 #include <QtCore/QSharedPointer>
 #include <QtGui/QApplication>
@@ -129,11 +130,30 @@ public:
 class AppLauncher {
 public:
     void addLauncher(QSharedPointer<AppLauncherInfo>, bool);
+    void removeLauncherByName(const QString &);
     QSharedPointer<const AppLauncherInfo> getLauncherInfo(const QString &);
     void setLauncherAvailable(const QString &);
     void updateVisibleIcons();
     bool isShowingAppInBars(const QString &);
 };
+
+// Launcher icons normally register badges with the driver's profile. The
+// fixture has no profile or vehicle keys. Count actual icon creations here
+// while leaving the launcher, its icons and their availability logic native.
+class AppLauncherIcon;
+class BreadcrumbManager {
+public:
+    static BreadcrumbManager *instance();
+    void registerNewLauncherIcon(QSharedPointer<AppLauncherIcon> &);
+    int icons = 0;
+};
+BreadcrumbManager *BreadcrumbManager::instance() {
+    static BreadcrumbManager badges;
+    return &badges;
+}
+void BreadcrumbManager::registerNewLauncherIcon(QSharedPointer<AppLauncherIcon> &) {
+    ++icons;
+}
 
 static void require(bool ok, const char *what) {
     if (!ok) {
@@ -158,8 +178,11 @@ public:
             const QString id = QString("lab/") + key;
             if (!std::strcmp(key,"GUI_navVehicleCountry") || !std::strcmp(key,"GUI_seenGames") ||
                 !std::strcmp(key,"GUI_locale") || !std::strcmp(key,"GUI_browserLocale") ||
+                !std::strcmp(key,"GUI_bottomBarFavoriteApps") ||
                 !std::strncmp(key,"GUI_mostRecentlyUsed",20))
                 text.push_back(new(storage) StringDataValue(id, force_int(1), false));
+            else if (!std::strcmp(key, "GUI_allReady"))
+                flags.push_back(new(storage) BoolDataValue(id, force_int(1), false, true));
             else
                 flags.push_back(new(storage) BoolDataValue(id, force_int(1), false));
         }
@@ -299,9 +322,8 @@ static void exercise(Window source, const QString &scenario) {
     center.loadAppLauncher();
     auto *launcher = child<AppLauncher>(&center, "AppLauncher");
     require(launcher && launcher->getLauncherInfo(name).isNull(), "unexpected initial launcher state");
-    // Test metadata only. The complete bar also needs the platform profile
-    // and vehicle services which are intentionally absent from this host.
-    launcher->addLauncher(info, false);
+    // Start with a registered, unpinned entry in every live-window case.
+    launcher->addLauncher(info, true);
     require(!launcher->getLauncherInfo(name).isNull(), "launcher lookup");
     launcher->setLauncherAvailable(name);
     launcher->updateVisibleIcons();
@@ -443,6 +465,38 @@ static void exercise(Window source, const QString &scenario) {
     touch(7, TouchMove, {1032,654});
     touch(7, TouchUp,   {1032,654});
     std::fputs("native view sent six taps and a two-finger gesture through TouchDevice\n", stderr);
+
+    // Finish input before waiting for the real timer. Remove only the icon
+    // in one case, keeping the launcher, view and process alive.
+    const bool missingEntry = scenario == "registered";
+    if (missingEntry || rescan) {
+        if (missingEntry) {
+            launcher->removeLauncherByName(name);
+            require(launcher->getLauncherInfo(name).isNull(), "launcher entry removal");
+        }
+        const int initialIcons = BreadcrumbManager::instance()->icons;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (missingEntry && launcher->getLauncherInfo(name).isNull() && elapsed.elapsed() < 6000) {
+            usleep(20000);
+            QCoreApplication::processEvents();
+        }
+        const auto entry = launcher->getLauncherInfo(name);
+        require(!entry.isNull(), "launcher entry not restored");
+        require((entry.data() != info.data()) == missingEntry, "unexpected launcher entry identity");
+        elapsed.restart();
+        while (elapsed.elapsed() < 5300) {
+            usleep(20000);
+            QCoreApplication::processEvents();
+        }
+        require(launcher->getLauncherInfo(name).data() == entry.data() &&
+                views.appByName(name) == view && views.getAppWindow(name) == window,
+                "launcher check replaced the entry, view or window");
+        require(BreadcrumbManager::instance()->icons == initialIcons + int(missingEntry),
+                "unexpected number of launcher icons");
+        std::fprintf(stderr, "PASS launcher %s, stable entry and view\n",
+                     missingEntry ? "restored" : "unchanged");
+    }
 }
 
 int main(int argc, char **argv) {
