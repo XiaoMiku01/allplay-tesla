@@ -25,7 +25,8 @@ static char *receiver_path, *view_path;
 static pthread_mutex_t device_lock = PTHREAD_MUTEX_INITIALIZER;
 static DeviceCommand device;
 static PairCommand pairing;
-static time_t device_expires, pair_expires;
+static time_t device_expires, pair_expires, va_expires;
+static int va_block = -1;
 enum { COMMAND_SECONDS = 6 };
 static pid_t current;
 static time_t last_heartbeat;
@@ -189,6 +190,16 @@ static void receive_one(bool *confirmed) {
         request_pair(PAIR_CANCEL, cmd + 7, cred.pid);
         return;
     }
+    if (!strcmp(cmd, "va-block on") || !strcmp(cmd, "va-block off")) {
+        if (cred.uid != 0 && !is_program(cred.pid, view_path)) return;
+        // Do not apply a stale tap after a slow ConnMan operation.
+        pthread_mutex_lock(&device_lock);
+        va_block = !strcmp(cmd, "va-block on");
+        va_expires = seconds_now() + 3;
+        pthread_mutex_unlock(&device_lock);
+        notify(wake);
+        return;
+    }
     if (!strcmp(cmd, "bluetooth on")) atomic_store(&bluetooth, 1);
     else if (!strcmp(cmd, "bluetooth off")) atomic_store(&bluetooth, 0);
     else if (!strcmp(cmd, "hotspot on")) atomic_store(&hotspot, 1);
@@ -251,6 +262,14 @@ int rootd_control_take(bool bt) {
     return atomic_exchange(bt ? &bluetooth : &hotspot, -1);
 }
 
+int rootd_control_take_va_block(void) {
+    pthread_mutex_lock(&device_lock);
+    int value = seconds_now() < va_expires ? va_block : -1;
+    va_block = -1;
+    pthread_mutex_unlock(&device_lock);
+    return value;
+}
+
 unsigned rootd_control_pending(void) {
     return (atomic_load(&bluetooth) >= 0 ? 1u : 0u) |
            (atomic_load(&hotspot) >= 0 ? 2u : 0u);
@@ -271,4 +290,5 @@ void rootd_control_stop(void) {
     pairing = (PairCommand){0};
     atomic_store(&bluetooth, -1);
     atomic_store(&hotspot, -1);
+    va_block = -1;
 }

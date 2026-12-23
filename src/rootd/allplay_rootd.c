@@ -2,8 +2,8 @@
 //
 // carplay-view runs as the unprivileged tesla user.  It sends one datagram per
 // switch change to /run/allplay-rootd.sock; this daemon (started as root by
-// restart_media.sh) performs the privileged Bluetooth advertising and Wi-Fi
-// SoftAP changes.
+// restart_media.sh) manages Bluetooth advertising, Wi-Fi SoftAP and an
+// optional single-host resolution override.
 //
 // CarPlay Bluetooth advertising is the sequence verified on 200.11:
 //   1. select and power a BR/EDR controller and clear BlueZ's 180-second discoverable timeout
@@ -29,6 +29,7 @@
 #include "rootd_firewall.h"
 #include "rootd_control.h"
 #include "rootd_discovery.h"
+#include "rootd_domain.h"
 #include "rootd_input_peers.h"
 #include "rootd_restore.h"
 #include "rootd_phones.h"
@@ -91,6 +92,10 @@ static long long last_bt_tick;
 static long long next_iap2_refresh;
 static long long next_switch_check;
 static int actual_bt = -1, actual_hotspot = -1;
+
+static void publish_switches(int bluetooth, unsigned pending) {
+    rootd_state_publish(bluetooth, actual_hotspot, pending, radios, rootd_domain_status());
+}
 
 // Main thread only. Keep the pre-suspend intent separate from the live
 // values published to the UI while the two services are coming back.
@@ -383,7 +388,7 @@ static bool bluetooth_enable(void) {
         if (!rootd_adapter_services(bus, &adapter))
             logmsg("hci%u service policy unavailable, leaving it unchanged", adapter.index);
         bt_state = BT_PREPARED;
-        rootd_state_publish(0, actual_hotspot, rootd_control_pending() | 1u, radios);
+        publish_switches(0, rootd_control_pending() | 1u);
     }
     // BlueZ profiles are global. A registration failure is not evidence
     // against this controller. Retry on the same one while it is present.
@@ -542,7 +547,7 @@ static void sync_switches(void) {
     if (!usable) clear_handoff();
     else if (!handoff_ready && now_ms() >= next_iap2_refresh) refresh_iap2_config();
     unsigned pending = pending_switches();
-    rootd_state_publish(actual_bt, actual_hotspot, pending, radios);
+    publish_switches(actual_bt, pending);
     rootd_reconnect_ready(running && !pending && !radio.repair && usable && handoff_ready &&
                           !rootd_discovery_active());
     // An incoming toggle may have paused attempts while we published.
@@ -1210,11 +1215,19 @@ static void qtcar_tick(void) {
 // The reader keeps consuming receiver heartbeats while ConnMan is busy.
 // Only this thread changes radio state or publishes a confirmed switch value.
 static void apply_switches(void) {
+    int block = rootd_control_take_va_block();
+    if (block >= 0) {
+        if (!rootd_domain_set(block != 0))
+            logmsg("va-block %s failed: %s", block ? "on" : "off", strerror(errno));
+        else
+            logmsg("va-block %s", block ? "on" : "off");
+        publish_switches(actual_bt, pending_switches());
+    }
     int bt = rootd_control_take(true);
     if (bt >= 0) {
         failed_adapter[0] = 0;
         radio_request(WAKE_BT, bt != 0);
-        rootd_state_publish(actual_bt, actual_hotspot, pending_switches() | 1u, radios);
+        publish_switches(actual_bt, pending_switches() | 1u);
         if (bt) bluetooth_enable();
         else bluetooth_disable();
         if (!running) return;
@@ -1223,7 +1236,7 @@ static void apply_switches(void) {
     int hotspot = rootd_control_take(false);
     if (hotspot >= 0) {
         radio_request(WAKE_AP, hotspot != 0);
-        rootd_state_publish(actual_bt, actual_hotspot, pending_switches() | 2u, radios);
+        publish_switches(actual_bt, pending_switches() | 2u);
         if (hotspot) hotspot_enable();
         else hotspot_disable();
         if (running) sync_switches();
@@ -1232,10 +1245,15 @@ static void apply_switches(void) {
 
 static int send_request(int argc, char **argv) {
     // allplay-rootd --request bluetooth on
-    if (argc != 4 || (strcmp(argv[2], "bluetooth") && strcmp(argv[2], "hotspot")) ||
+    if (argc != 4 || (strcmp(argv[2], "bluetooth") && strcmp(argv[2], "hotspot") &&
+                      strcmp(argv[2], "va-block")) ||
         (strcmp(argv[3], "on") && strcmp(argv[3], "off"))) {
-        fputs("usage: allplay-rootd --request <bluetooth|hotspot> <on|off>\n", stderr);
+        fputs("usage: allplay-rootd --request <bluetooth|hotspot|va-block> <on|off>\n", stderr);
         return 2;
+    }
+    if (!strcmp(argv[2], "va-block") && getuid() != 0) {
+        fputs("allplay-rootd: va-block requires root\n", stderr);
+        return 1;
     }
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -1272,6 +1290,11 @@ static int serve(void) {
         return 1;
     }
     carplay_limit_log(CARPLAY_LOG_LIMIT);
+
+    // A bind mount can outlive an abruptly terminated daemon. Each new
+    // session starts with the factory hosts file, never a saved request.
+    if (!rootd_domain_set(false))
+        logmsg("va-block startup cleanup: %s", strerror(errno));
 
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -1325,7 +1348,7 @@ static int serve(void) {
     // so read its live AP state instead of restoring a stale request.
     if (actual_bt == 1) {
         radio_request(WAKE_BT, true);
-        rootd_state_publish(actual_bt, actual_hotspot, 1, radios);
+        publish_switches(actual_bt, 1);
         bluetooth_enable();
     }
     sync_switches();
@@ -1376,6 +1399,10 @@ static int serve(void) {
     rootd_reconnect_ready(false);
     rootd_control_stop();
     bool restored = rootd_restore_close();
+    if (!rootd_domain_set(false)) {
+        logmsg("va-block shutdown cleanup: %s", strerror(errno));
+        restored = false;
+    }
     rootd_input_peers_close();
     rootd_state_close();
     withdraw_hotspot();
@@ -1396,10 +1423,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--request"))
         return send_request(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--help")) {
-        fputs("allplay-rootd: privileged AllPlay Bluetooth/hotspot backend\n"
+        fputs("allplay-rootd: privileged AllPlay settings backend\n"
               "  allplay-rootd\n"
               "  allplay-rootd --request bluetooth on|off\n"
-              "  allplay-rootd --request hotspot on|off\n", stderr);
+              "  allplay-rootd --request hotspot on|off\n"
+              "  allplay-rootd --request va-block on|off  (va.tesla.cn, root only)\n", stderr);
         return 0;
     }
     if (argc != 1) {

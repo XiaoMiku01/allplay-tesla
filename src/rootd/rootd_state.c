@@ -19,12 +19,12 @@ static bool valid(const RootdState *s) {
     return s->bluetooth >= -1 && s->bluetooth <= 1 && s->hotspot >= -1 && s->hotspot <= 1 &&
            s->pending <= 3 && r.hci >= HCI_MISSING && r.hci < UINT16_MAX &&
            (unsigned)r.role <= ADAPTER_REAR && (r.hci >= 0 || r.role == ADAPTER_UNKNOWN) &&
-           (unsigned)r.wifi <= WIFI_STARTING;
+           (unsigned)r.wifi <= WIFI_STARTING && s->va_block >= -1 && s->va_block <= 1;
 }
 
 static int format(char *line, size_t size, const RootdState *s) {
-    return snprintf(line, size, "v2 %d %d %u %d %u %u\n", s->bluetooth, s->hotspot, s->pending,
-                    s->radios.hci, (unsigned)s->radios.role, (unsigned)s->radios.wifi);
+    return snprintf(line, size, "v3 %d %d %u %d %u %u %d\n", s->bluetooth, s->hotspot, s->pending,
+                    s->radios.hci, (unsigned)s->radios.role, (unsigned)s->radios.wifi, s->va_block);
 }
 
 bool rootd_state_read(const char *path, RootdState *out) {
@@ -41,15 +41,18 @@ bool rootd_state_read(const char *path, RootdState *out) {
     if (ok) ok = read(fd, line, sizeof line) == st.st_size;
     close(fd);
     if (!ok) return false;
-    RootdState s = {.radios.hci = HCI_UNKNOWN};
-    unsigned role, wifi;
+    RootdState s = {.radios.hci = HCI_UNKNOWN, .va_block = -1};
+    unsigned version, role, wifi;
+    int fields = sscanf(line, "v%1u %2d %2d %1u %5d %1u %1u %2d", &version, &s.bluetooth,
+                        &s.hotspot, &s.pending, &s.radios.hci, &role, &wifi, &s.va_block);
     int n;
-    if (sscanf(line, "v2 %2d %2d %1u %5d %1u %1u", &s.bluetooth, &s.hotspot,
-               &s.pending, &s.radios.hci, &role, &wifi) == 6) {
+    if ((fields == 8 && version == 3) || (fields == 7 && version == 2)) {
         s.radios.role = (AdapterRole)role;
         s.radios.wifi = (WifiDevice)wifi;
-        n = format(canonical, sizeof canonical, &s);
-    } else if (sscanf(line, "v1 %2d %2d %1u", &s.bluetooth, &s.hotspot, &s.pending) == 3) {
+        if (version == 3) n = format(canonical, sizeof canonical, &s);
+        else n = snprintf(canonical, sizeof canonical, "v2 %d %d %u %d %u %u\n",
+                          s.bluetooth, s.hotspot, s.pending, s.radios.hci, role, wifi);
+    } else if (fields == 4 && version == 1) {
         n = snprintf(canonical, sizeof canonical, "v1 %d %d %u\n", s.bluetooth, s.hotspot, s.pending);
     } else return false;
     if (!valid(&s) || n != st.st_size || memcmp(line, canonical, n)) return false;
@@ -64,8 +67,8 @@ static const RootdRadios unknown = {.hci = HCI_UNKNOWN};
 
 void rootd_state_open(void) {
     published = rootd_state_read(STATE_PATH, &last);
-    // Neither an in-flight command nor a controller index survives a restart.
-    if (published) rootd_state_publish(last.bluetooth, last.hotspot, 0, unknown);
+    // Probe devices and the VA block again before reporting their current state.
+    if (published) rootd_state_publish(last.bluetooth, last.hotspot, 0, unknown, -1);
 }
 
 bool rootd_state_previous(int *bluetooth, int *hotspot) {
@@ -74,12 +77,14 @@ bool rootd_state_previous(int *bluetooth, int *hotspot) {
     return published && (last.bluetooth >= 0 || last.hotspot >= 0);
 }
 
-void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios) {
-    RootdState s = {bluetooth, hotspot, pending_mask, radios};
+void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios,
+                         int va_block) {
+    RootdState s = {bluetooth, hotspot, pending_mask, radios, va_block};
     if (!valid(&s)) return;
     if (published && bluetooth == last.bluetooth && hotspot == last.hotspot &&
         pending_mask == last.pending && radios.hci == last.radios.hci &&
-        radios.role == last.radios.role && radios.wifi == last.radios.wifi) return;
+        radios.role == last.radios.role && radios.wifi == last.radios.wifi &&
+        va_block == last.va_block) return;
 
     // Replace the directory entry, never truncate a file held by a reader or
     // follow a symlink at the public path. A failed write keeps the old state.
@@ -103,7 +108,7 @@ void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, Root
 }
 
 void rootd_state_close(void) {
-    if (published) rootd_state_publish(last.bluetooth, last.hotspot, 0, unknown);
+    if (published) rootd_state_publish(last.bluetooth, last.hotspot, 0, unknown, -1);
     published = false;
 }
 #endif

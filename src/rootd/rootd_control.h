@@ -32,6 +32,8 @@ bool rootd_control_device(DeviceCommand *command);
 bool rootd_control_pair(PairCommand *out);
 // Each switch retains only its latest request. -1 means no new request.
 int rootd_control_take(bool bluetooth);
+// A VA block request wakes the consumer without pausing radio reconnection.
+int rootd_control_take_va_block(void);
 unsigned rootd_control_pending(void); // bit 0 Bluetooth, bit 1 hotspot
 void rootd_control_stop(void);
 

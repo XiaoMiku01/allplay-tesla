@@ -17,7 +17,7 @@ typedef enum {
     SETTINGS_NONE, SETTINGS_OPEN, SETTINGS_BACK, SETTINGS_STATS, SETTINGS_BLUETOOTH,
     SETTINGS_HOTSPOT, SETTINGS_PREVIOUS, SETTINGS_NEXT,
     SETTINGS_EXPAND, SETTINGS_SHRINK, SETTINGS_DISABLED,
-    SETTINGS_KEEP, SETTINGS_CONFIRM,
+    SETTINGS_KEEP, SETTINGS_CONFIRM, SETTINGS_VA_BLOCK_ON, SETTINGS_VA_BLOCK_OFF,
     // Each row has its own press/release target.
     SETTINGS_CONNECT, SETTINGS_FORGET = SETTINGS_CONNECT + SETTINGS_ROWS,
     SETTINGS_DISCOVER = SETTINGS_FORGET + SETTINGS_ROWS, SETTINGS_CANCEL_SEARCH, SETTINGS_PAIR
@@ -31,6 +31,11 @@ typedef struct {
 typedef struct {
     bool open, stats_available, show_stats, status_page;
     SettingsSwitch bluetooth, hotspot;
+    struct {
+        bool available, on;
+        long long wait_until;
+        const char *error;
+    } va_block;
     RootdRadios radios;
     Hotspot network;
     long long next_refresh;

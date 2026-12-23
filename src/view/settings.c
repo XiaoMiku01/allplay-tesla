@@ -12,7 +12,7 @@
 
 // Backend hooks. carplay-view runs as tesla; a datagram only asks the
 // root-owned allplay-rootd (started by restart_media.sh) to perform the
-// privileged Bluetooth and SoftAP changes.  Sending is deliberately
+// privileged settings changes. Sending is deliberately
 // non-blocking and best-effort so a missing daemon cannot stall the viewer.
 static bool ask_allplay_rootd(const char *what, const char *arg) {
     const char *path = getenv("ALLPLAY_ROOTD_SOCK");
@@ -85,18 +85,48 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
                    s->radios.wifi != next.radios.wifi || !hotspot_equal(&s->network, &network);
     s->radios = next.radios;
     s->network = network;
+    // Keep the switch at the last confirmed position until rootd publishes
+    // the opposite value. A missing or older snapshot cannot confirm either.
+    bool known = available && next.va_block >= 0;
+    bool blocked = known && next.va_block == 1;
+    if (s->va_block.available != known || s->va_block.on != blocked) {
+        s->va_block.available = known;
+        s->va_block.on = blocked;
+        s->va_block.wait_until = 0;
+        s->va_block.error = NULL;
+        changed = true;
+    } else if (s->va_block.wait_until && now >= s->va_block.wait_until) {
+        s->va_block.wait_until = 0;
+        s->va_block.error = "确认超时，请重试";
+        changed = true;
+    }
     if (!available) return changed;
     bool bt_changed = sync_switch(&s->bluetooth, next.bluetooth, next.pending, 1, now);
     bool hotspot_changed = sync_switch(&s->hotspot, next.hotspot, next.pending, 2, now);
     return changed || bt_changed || hotspot_changed;
 }
 
+static SettingsAction va_block_action(const AllPlaySettings *s);
+static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y);
+
+// Drawing and hit testing use the same row order and dimensions.
+static const struct {
+    SettingsAction (*action)(const AllPlaySettings *);
+    void (*draw)(cairo_t *, const AllPlaySettings *, int);
+} advanced_rows[] = {
+    {va_block_action, draw_va_block},
+};
+
 enum {
-    PAGE_W = 1180, PAGE_H = 940, MARGIN = 64, BACK_X = 86, BACK_Y = 66,
+    PAGE_W = 1180, MARGIN = 64, BACK_X = 86, BACK_Y = 66,
     SWITCH_X = PAGE_W - 150, STATS_X = SWITCH_X - 178,
     FIRST_Y = 246, ROW_H = 114, DEVICES_Y = 468, LIST_Y = 518,
+    DEVICE_ROW_H = 88, ADVANCED_HEADER_H = 64, ADVANCED_ROW_H = 80,
+    ADVANCED_COUNT = sizeof advanced_rows / sizeof advanced_rows[0],
+    ADVANCED_H = ADVANCED_COUNT * ADVANCED_ROW_H,
+    PAGE_H = LIST_Y + SETTINGS_ROWS * DEVICE_ROW_H + ADVANCED_HEADER_H + ADVANCED_H + 14,
     SEARCH_X = 730, PREVIOUS_X = 900, NEXT_X = 1076,
-    CONNECT_X = 800, FORGET_X = 1000, KEEP_X = 420, CONFIRM_X = 760, CONFIRM_Y = 570,
+    CONNECT_X = 800, FORGET_X = 1000, KEEP_X = 420, CONFIRM_X = 760, CONFIRM_Y = PAGE_H/2 + 100,
     GEAR_SIZE = 88, GEAR_MARGIN = 24, RAIL_W = 80, RAIL_STEP = 88,
     STRIP_H = 80, STRIP_STEP = 172
 };
@@ -117,6 +147,18 @@ static const PairedDevices *visible_devices(const AllPlaySettings *s) {
 
 static size_t pages(const AllPlaySettings *s) {
     return (visible_devices(s)->count + SETTINGS_ROWS - 1) / SETTINGS_ROWS;
+}
+
+static int device_rows(const AllPlaySettings *s) {
+    size_t count = visible_devices(s)->count;
+    size_t first = s->page * SETTINGS_ROWS;
+    // Leave room for the illustration and instructions in an empty list.
+    if (count <= first || count - first >= SETTINGS_ROWS) return SETTINGS_ROWS;
+    return (int)(count - first);
+}
+
+static int advanced_top(const AllPlaySettings *s) {
+    return LIST_Y + device_rows(s) * DEVICE_ROW_H + ADVANCED_HEADER_H;
 }
 
 static bool can_discover(const AllPlaySettings *s) {
@@ -280,6 +322,12 @@ static SettingsAction width_action(unsigned flags) {
     return flags & ALLPLAY_CAN_EXPAND ? SETTINGS_EXPAND : SETTINGS_DISABLED;
 }
 
+static SettingsAction va_block_action(const AllPlaySettings *s) {
+    if (!s->va_block.available || s->va_block.wait_until) return SETTINGS_DISABLED;
+    // A change between press and release invalidates the original gesture.
+    return s->va_block.on ? SETTINGS_VA_BLOCK_OFF : SETTINGS_VA_BLOCK_ON;
+}
+
 SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long y) {
     if (!s->open) {
         const SettingsBar *bar = &s->bar;
@@ -311,6 +359,11 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
         if (s->stats_available && px >= STATS_X-24 && px < PAGE_W-MARGIN) return SETTINGS_STATS;
     }
     if (px < MARGIN || px >= PAGE_W - MARGIN) return SETTINGS_NONE;
+    if (!searching(s)) {
+        double y_in_group = py - advanced_top(s);
+        if (y_in_group >= 0 && y_in_group < ADVANCED_H)
+            return advanced_rows[(int)y_in_group / ADVANCED_ROW_H].action(s);
+    }
     if (py >= FIRST_Y - ROW_H/2 && py < FIRST_Y + ROW_H/2) return SETTINGS_BLUETOOTH;
     if (py >= FIRST_Y + ROW_H/2 && py < FIRST_Y + 3*ROW_H/2) return SETTINGS_HOTSPOT;
     if (py >= DEVICES_Y - 40 && py < DEVICES_Y + 40) {
@@ -321,12 +374,11 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
         if (s->page && px >= PREVIOUS_X-40 && px < PREVIOUS_X+40) return SETTINGS_PREVIOUS;
         if (s->page + 1 < pages(s) && px >= NEXT_X-40) return SETTINGS_NEXT;
     }
-    if (py >= LIST_Y && py < LIST_Y + SETTINGS_ROWS * ROW_H) {
-        int row = (int)(py - LIST_Y) / ROW_H;
+    if (py >= LIST_Y && py < LIST_Y + device_rows(s) * DEVICE_ROW_H) {
+        int row = (int)(py - LIST_Y) / DEVICE_ROW_H;
         size_t index = s->page * SETTINGS_ROWS + row;
-        int cy = LIST_Y + row * ROW_H + ROW_H/2;
         const PairedDevices *list = visible_devices(s);
-        if (index < list->count && py >= cy-44 && py < cy+44) {
+        if (index < list->count) {
             const PairedDevice *d = &list->items[index];
             if (searching(s)) {
                 if (px >= FORGET_X-92 && px < FORGET_X+92)
@@ -407,6 +459,17 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
     case SETTINGS_HOTSPOT:
         toggle(&s->hotspot, "hotspot");
         break;
+    case SETTINGS_VA_BLOCK_ON:
+    case SETTINGS_VA_BLOCK_OFF: {
+        if (!s->open || searching(s) || s->confirm_id[0]) break;
+        long long now = now_ms();
+        refresh_switches(s, now);
+        if (action != va_block_action(s)) break;
+        bool sent = ask_allplay_rootd("va-block", action == SETTINGS_VA_BLOCK_ON ? "on" : "off");
+        s->va_block.wait_until = sent ? now + 3000 : 0;
+        s->va_block.error = sent ? NULL : "发送失败，请重试";
+        break;
+    }
     case SETTINGS_PREVIOUS: if (s->page) --s->page; break;
     case SETTINGS_NEXT: if (s->page + 1 < pages(s)) ++s->page; break;
     case SETTINGS_KEEP: s->confirm_id[0] = 0; break;
@@ -721,16 +784,59 @@ static void confirm_forget(cairo_t *c, const PairedDevice *d) {
     carplay_rounded(c, PAGE_W/2, PAGE_H/2, 758, 364, 32);
     cairo_fill(c);
     color(c, INK);
-    carplay_label(c, "取消与这台设备的配对？", PAGE_W/2, 346, 32, true);
-    device_name(c, d, PAGE_W/2, 408, 652, true);
+    carplay_label(c, "取消与这台设备的配对？", PAGE_W/2, PAGE_H/2 - 124, 32, true);
+    device_name(c, d, PAGE_W/2, PAGE_H/2 - 62, 652, true);
     char address[DEVICE_ID_SIZE];
     strcpy(address, d->id);
     for (char *p = address; *p; ++p) if (*p == '_') *p = ':';
     color(c, SECONDARY);
-    carplay_label(c, address, PAGE_W/2, 450, 21, false);
-    carplay_label(c, "车机会移除此设备，以后连接需要重新配对。", PAGE_W/2, 495, 23, false);
+    carplay_label(c, address, PAGE_W/2, PAGE_H/2 - 20, 21, false);
+    carplay_label(c, "车机会移除此设备，以后连接需要重新配对。", PAGE_W/2, PAGE_H/2 + 25, 23, false);
     button(c, KEEP_X, CONFIRM_Y, 306, 80, "保留配对", SUBTLE, INK, true);
     button(c, CONFIRM_X, CONFIRM_Y, 306, 80, "确认取消配对", 0xc83535, 0xffffff, true);
+}
+
+static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
+    cairo_save(c);
+    cairo_translate(c, 128, y);
+    color(c, PAGE_BG);
+    carplay_rounded(c, 0, 0, 60, 60, 17);
+    cairo_fill(c);
+    color(c, ICON);
+    cairo_set_line_width(c, 3);
+    cairo_move_to(c, 0, -18);
+    cairo_line_to(c, 15, -12);
+    cairo_curve_to(c, 15, 3, 14, 11, 0, 19);
+    cairo_curve_to(c, -14, 11, -15, 3, -15, -12);
+    cairo_close_path(c);
+    cairo_move_to(c, -6, -1);
+    cairo_line_to(c, 6, -1);
+    cairo_stroke(c);
+    cairo_restore(c);
+    label(c, "屏蔽 OTA 更新", 188, y, 30, true, INK);
+    if (!s->va_block.available) {
+        color(c, MUTED);
+        carplay_label(c, "不可用", SWITCH_X, y, 22, false);
+        return;
+    }
+    if (s->va_block.wait_until)
+        label(c, "切换中", SWITCH_X - 154, y, 22, false, SECONDARY);
+    else if (s->va_block.error)
+        label(c, s->va_block.error, SWITCH_X - 230, y, 21, false, FAILED);
+    draw_switch(c, y, s->va_block.on);
+}
+
+static void advanced_settings(cairo_t *c, const AllPlaySettings *s) {
+    int top = advanced_top(s);
+    label(c, "高级功能", MARGIN, top - ADVANCED_HEADER_H/2, 26, true, SECTION);
+    color(c, SURFACE);
+    carplay_rounded(c, PAGE_W/2, top + ADVANCED_H/2, PAGE_W - 2*MARGIN, ADVANCED_H, 28);
+    cairo_fill(c);
+    for (int i = 0; i < ADVANCED_COUNT; ++i) {
+        int y = top + i * ADVANCED_ROW_H;
+        if (i) divider(c, y);
+        advanced_rows[i].draw(c, s, y + ADVANCED_ROW_H/2);
+    }
 }
 
 static void devices(cairo_t *c, const AllPlaySettings *s) {
@@ -755,9 +861,6 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
             hint = "请打开蓝牙和热点后连接";
         else if (!hint && list->count && !list->ready)
             hint = "当前无法发起新连接";
-        // The pairing instructions take this line during a search.
-        color(c, MUTED);
-        carplay_label(c, "版本 " ALLPLAY_VERSION, PAGE_W/2, PAGE_H-40, 20, false);
     }
     if (hint) label(c, hint, 258, DEVICES_Y, 22, false, SECONDARY);
     if (pages(s) > 1) {
@@ -769,11 +872,10 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
         carplay_label(c, index, (PREVIOUS_X + NEXT_X)/2, DEVICES_Y, 22, false);
     }
     size_t first = s->page * SETTINGS_ROWS;
-    size_t remaining = list->count - first;
-    int rows = remaining && remaining < SETTINGS_ROWS ? (int)remaining : SETTINGS_ROWS;
-    int center = PAGE_W/2, y = LIST_Y + rows * ROW_H/2;
+    int rows = device_rows(s);
+    int center = PAGE_W/2, y = LIST_Y + rows * DEVICE_ROW_H/2;
     color(c, SURFACE);
-    carplay_rounded(c, center, y, PAGE_W - 2*MARGIN, rows * ROW_H, 28);
+    carplay_rounded(c, center, y, PAGE_W - 2*MARGIN, rows * DEVICE_ROW_H, 28);
     cairo_fill(c);
     if (!list->count) {
         disc(c, center, y-34, 58, PAGE_BG);
@@ -793,12 +895,10 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
         return;
     }
     for (int i = 0; i < rows; ++i) {
-        int top = LIST_Y + i * ROW_H;
+        int top = LIST_Y + i * DEVICE_ROW_H;
         if (i) divider(c, top);
-        device_row(c, s, &list->items[first + i], top + ROW_H/2);
+        device_row(c, s, &list->items[first + i], top + DEVICE_ROW_H/2);
     }
-    const PairedDevice *d = confirmation(s);
-    if (d) confirm_forget(c, d);
 }
 
 void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
@@ -835,6 +935,7 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
     disc(c, BACK_X, BACK_Y, 36, SURFACE);
     arrow(c, BACK_X - 1, BACK_Y, -12, true);
     label(c, "AllPlay 设置", 146, BACK_Y, 38, true, INK);
+    label(c, "版本 " ALLPLAY_VERSION, 420, BACK_Y, 20, false, MUTED);
     if (s->stats_available) {
         label(c, "调试信息", STATS_X, BACK_Y, 26, true, SECTION);
         draw_switch(c, BACK_Y, s->show_stats);
@@ -847,4 +948,7 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
     wireless_row(c, true, s);
     wireless_row(c, false, s);
     devices(c, s);
+    if (!searching(s)) advanced_settings(c, s);
+    const PairedDevice *d = confirmation(s);
+    if (d) confirm_forget(c, d);
 }

@@ -99,6 +99,13 @@ int main(void) {
     submit(sender, "rx inputs ready");
     submit(sender, "rx nonsense");
     submit(sender, "bluetooth true");
+    submit(sender, "va-block");
+    submit(sender, "va-block true");
+    submit(sender, "va-block 1");
+    submit(sender, "va-block on example.com");
+    submit(sender, "va-block off\nva-block on");
+    const char bad_block[] = "va-block on\0extra";
+    CHECK(send(sender, bad_block, sizeof bad_block, 0) == sizeof bad_block);
     const char embedded[] = "bluetooth on\0extra";
     CHECK(send(sender, embedded, sizeof embedded, 0) == sizeof embedded);
     char large[256];
@@ -138,36 +145,47 @@ int main(void) {
     submit(sender, "rx inputs waiting");
     CHECK(!rootd_control_device(&command) && !rootd_control_pending() && !atomic_load(&pauses));
     CHECK(!rootd_control_pair(&pairing) && pairing.action == PAIR_NONE);
+    CHECK(rootd_control_take_va_block() == -1);
+
+    // This switch is independent of Bluetooth and hotspot readiness.
+    submit(sender, "va-block on\n");
+    CHECK(take_wake(wake) == 1 && !rootd_control_pending() && !atomic_load(&pauses));
+    CHECK(rootd_control_take_va_block() == 1 && rootd_control_take_va_block() == -1);
 
     // Simulate the main thread waiting on ConnMan. All heartbeats still
     // arrive and a burst of requests leaves only the last of each switch.
     submit(sender, "bluetooth on\n");
     submit(sender, "hotspot off");
+    submit(sender, "va-block on");
     for (int i = 0; i < 128; ++i) submit(sender, "rx connecting");
     submit(sender, " \tbluetooth off\r\n");
     submit(sender, "hotspot on");
+    submit(sender, "va-block off");
     submit(sender, "rx active");
     wait_beats(131, RX_ACTIVE);
     CHECK(atomic_load(&confirmations) == 1);
-    CHECK(take_wake(wake) == 4 && atomic_load(&pauses) == 4);
+    CHECK(take_wake(wake) == 6 && atomic_load(&pauses) == 4);
     CHECK(rootd_control_pending() == 3 && rootd_control_take(true) == 0);
     CHECK(rootd_control_pending() == 2 && rootd_control_take(false) == 1);
     CHECK(!rootd_control_pending() && rootd_control_take(false) == -1);
+    CHECK(rootd_control_take_va_block() == 0 && rootd_control_take_va_block() == -1);
     submit(sender, "rx stopped");
     submit(sender, "rx inputs ready");
     submit(sender, "rx idle");
     submit(sender, "rx inputs waiting");
     submit(sender, PAIR PHONE);
+    submit(sender, "va-block on");
     submit(sender, "rx active");
     wait_beats(134, RX_ACTIVE);
     CHECK(atomic_load(&live_pid) == getpid());
     CHECK(atomic_load(&confirmations) == 1);
-    CHECK(take_wake(wake) == 1);
+    CHECK(take_wake(wake) == 2);
 
-    // The pending selection precedes the last heartbeat, so both six-second
-    // leases will have expired when the reader stops reporting a live PID.
+    // Both commands precede the last heartbeat and must expire by the
+    // time the reader stops reporting a live PID.
     for (int i = 0; i < 400 && atomic_load(&live_pid); ++i) usleep(20000);
     CHECK(!atomic_load(&live_pid));
+    CHECK(rootd_control_take_va_block() == -1);
     CHECK(!rootd_control_pair(&pairing) && pairing.action == PAIR_NONE);
     submit(sender, "rx inputs ready");
     submit(sender, "rx stopped");
@@ -221,10 +239,13 @@ int main(void) {
     CHECK(take_wake(wake) == 1);
     submit(sender, "bluetooth on");
     CHECK(take_wake(wake) == 1 && rootd_control_pending() == 1);
+    submit(sender, "va-block on");
+    CHECK(take_wake(wake) == 1 && rootd_control_pending() == 1);
     rootd_control_stop();
     rootd_control_stop();
     CHECK(fcntl(wake, F_GETFD) == -1 && errno == EBADF);
     CHECK(fcntl(fd, F_GETFD) >= 0 && !rootd_control_pending() && !rootd_control_device(&command));
+    CHECK(rootd_control_take_va_block() == -1);
     CHECK(!rootd_control_pair(&pairing));
 
     // UID alone cannot authenticate either the viewer or the receiver.
@@ -242,6 +263,21 @@ int main(void) {
     CHECK(rootd_control_take(false) == 1 && !rootd_control_device(&command));
     CHECK(!rootd_control_pair(&pairing));
     rootd_control_stop();
+    // A matching UID with a different executable cannot change the VA block.
+    // Root is allowed even when it isn't the viewer.
+    wake = rootd_control_start(fd, getuid(), SELF, "/proc/self/status", NULL);
+    CHECK(wake >= 0);
+    previous = atomic_load(&beats);
+    submit(sender, "va-block on");
+    submit(sender, "rx idle");
+    wait_beats(previous + 1, RX_IDLE);
+    CHECK(rootd_control_take_va_block() == (getuid() == 0 ? 1 : -1));
+    if (getuid() == 0) CHECK(take_wake(wake) == 1);
+    else {
+        struct pollfd p = {wake, POLLIN, 0};
+        CHECK(poll(&p, 1, 0) == 0);
+    }
+    rootd_control_stop();
     if (getuid() != 0) {
         // The sender is neither the approved UID nor root.
         wake = rootd_control_start(fd, (uid_t)-1, SELF, SELF, NULL);
@@ -252,12 +288,14 @@ int main(void) {
         submit(sender, DISCOVER);
         submit(sender, PAIR PHONE);
         submit(sender, CANCEL);
+        submit(sender, "va-block on");
         for (int i = 0; i < 128; ++i) {
             submit(sender, "rx idle");
             submit(sender, "bluetooth on");
         }
         struct pollfd p = {wake, POLLIN, 0};
         CHECK(poll(&p, 1, 25) == 0 && !rootd_control_device(&command) && !rootd_control_pair(&pairing));
+        CHECK(rootd_control_take_va_block() == -1);
         rootd_control_stop();
         CHECK(atomic_load(&beats) == previous + 1 && atomic_load(&pauses) == 6);
     }

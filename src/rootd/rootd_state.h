@@ -21,10 +21,11 @@ typedef struct {
     int bluetooth, hotspot;
     unsigned pending;
     RootdRadios radios;
+    int va_block; // -1 unavailable, 0 off, 1 on
 } RootdState;
 
-// v2 <bluetooth> <hotspot> <pending> <hci> <role> <wifi>
-// Older v1 snapshots carry only the first three values.
+// v3 <bluetooth> <hotspot> <pending> <hci> <role> <wifi> <va_block>
+// v1 carries the first three values and v2 the first six.
 bool rootd_state_read(const char *path, RootdState *out);
 
 #ifndef DEVICES_VIEW_ONLY
@@ -33,7 +34,8 @@ void rootd_state_open(void);
 bool rootd_state_previous(int *bluetooth, int *hotspot);
 // Pending bit 0 means Bluetooth is changing, bit 1 means hotspot is changing.
 // No passwords, network names or device addresses.
-void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios);
+void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios,
+                         int va_block);
 void rootd_state_close(void);
 #endif
 

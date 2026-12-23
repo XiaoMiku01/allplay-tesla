@@ -159,9 +159,25 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     def color(x, y):
         return pixel(pixmap, x, y + offset)
 
+    devices_y, list_top, row_height = 468, 518, 88
+    first_y, second_y, third_y = (list_top + row_height // 2 + i * row_height for i in range(3))
+
+    def status_dot(center_y):
+        return color(193, center_y + 21)
+
+    def advanced_title_y(visible=3):
+        # The empty paired-device card also occupies all three rows.
+        return list_top + visible * row_height + 32
+
+    def advanced_y(visible=3):
+        return advanced_title_y(visible) + 32 + 40
+
+    def advanced_track(visible=3):
+        return color(1030, advanced_y(visible) + 18)
+
     def name_pixels():
         # Sample just the first name, independent of the installed font.
-        image = c.c_void_p(x11.XGetImage(display, pixmap, 188, 538 + offset,
+        image = c.c_void_p(x11.XGetImage(display, pixmap, 188, first_y - 37 + offset,
                                           300, 34, c.c_ulong(-1), 2))
         assert image
         try:
@@ -170,16 +186,57 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
         finally:
             x11.XDestroyImage(image)
 
+    # Older daemons cannot report this setting. The row must not imply
+    # "off" or send commands when the state is unknown.
+    assert advanced_track() == 0xFFFFFF  # v1
+    click(1030, advanced_y())
+    publish_switches("0 0 0", "12 2 2")  # v2
+    wait_for(lambda: color(1030, 250) == 0xC7C9CD)
+    assert advanced_track() == 0xFFFFFF
+    click(1030, advanced_y())
+    publish_switches("1 0 0", "12 2 2", va_block=0)
+    wait_for(lambda: advanced_track() == 0xC7C9CD)
+    assert not select.select([daemon], [], [], 0)[0]
+
+    # Only confirmed state changes the track. Repeated taps while the
+    # first request is pending must not queue a second command.
+    click(1030, advanced_y())
+    assert daemon.recv(64) == b"va-block on\n"
+    click(1030, advanced_y())
+    publish_switches("1 1 0", "12 2 2", va_block=0)
+    wait_for(lambda: color(1030, 364) == 0x21B667)
+    assert advanced_track() == 0xC7C9CD
+    assert not select.select([daemon], [], [], 0)[0]
+    publish_switches("1 1 0", "12 2 2", va_block=1)
+    wait_for(lambda: advanced_track() == 0x21B667)
+    click(1030, advanced_y())
+    assert daemon.recv(64) == b"va-block off\n"
+    publish_switches("1 0 0", "12 2 2", va_block=0)
+    wait_for(lambda: advanced_track() == 0xC7C9CD)
+    # A state change under the finger must not invert the new value.
+    root_pointer(win, 4, 1030, advanced_y() + offset, left)
+    x11.XSync(display, False)
+    publish_switches("1 0 0", "12 2 2", va_block=1)
+    wait_for(lambda: advanced_track() == 0x21B667)
+    root_pointer(win, 5, 1030, advanced_y() + offset, left)
+    publish_switches("1 0 0", "12 2 2", va_block=-1)
+    wait_for(lambda: advanced_track() == 0xFFFFFF)
+    click(1030, advanced_y())
+    publish_switches("1 0 0", "12 2 2", va_block=1)
+    wait_for(lambda: advanced_track() == 0x21B667)
+    assert not select.select([daemon], [], [], 0)[0]
+    print("OK: advanced switch, legacy and unknown states, pending taps and external changes")
+
     publish()
-    wait_for(lambda: color(193, 596) == 0x96999E)
-    assert color(193, 710) == 0x4D796D and color(193, 824) == 0xD64545
+    wait_for(lambda: status_dot(first_y) == 0x96999E)
+    assert status_dot(second_y) == 0x4D796D and status_dot(third_y) == 0xD64545
     alice = name_pixels()
     assert len(set(alice)) > 1
     # The hotspot is off. The blocked phone stays unavailable after it is on.
-    click(800, 575)
-    publish_switches("1 1 0")
-    wait_for(lambda: color(740, 575) == 0xE5F5EB)
-    click(800, 803)
+    click(800, first_y)
+    publish_switches("1 1 0", "12 2 2", va_block=1)
+    wait_for(lambda: color(740, first_y) == 0xE5F5EB)
+    click(800, third_y)
     rows[0] = (first, iap, "家里的 iPhone" * 10)  # UTF-8 truncation must leave buttons usable.
     publish()
     wait_for(lambda: name_pixels() != alice)
@@ -187,39 +244,54 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
 
     # The first phone disappears between press and release. Don't connect
     # the new occupant of its row, even when that phone is also eligible.
-    root_pointer(win, 4, 800, 575 + offset, left)
+    root_pointer(win, 4, 800, first_y + offset, left)
     x11.XSync(display, False)
     original = rows.pop(0)
     publish()
-    wait_for(lambda: color(193, 596) == 0x4D796D)
-    root_pointer(win, 5, 800, 575 + offset, left)
-    click(1000, 575)
+    wait_for(lambda: status_dot(first_y) == 0x4D796D)
+    root_pointer(win, 5, 800, first_y + offset, left)
+    click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
     assert not select.select([daemon], [], [], 0)[0]
     click(1030, 66)  # Confirmation also blocks the display switch behind it.
+    click(1030, advanced_y())
     click(420, 570)  # Back out of the confirmation.
-    wait_for(lambda: color(193, 596) == 0x4D796D)
+    wait_for(lambda: status_dot(first_y) == 0x4D796D)
     assert color(1030, 84) == 0xC7C9CD
     assert not select.select([daemon], [], [], 0)[0]
 
     rows.insert(0, original)
     publish()
-    wait_for(lambda: color(193, 596) == 0x96999E)
-    click(1076, 468)
-    wait_for(lambda: name_pixels() == alice)
-    click(800, 575)
+    wait_for(lambda: status_dot(first_y) == 0x96999E)
+    # The heading is on its own line above the switch. Tapping either
+    # the text or the right edge of that line must not change the setting.
+    assert advanced_track() == 0x21B667
+    assert color(1030, advanced_title_y()) == 0xF4F5F6
+    click(110, advanced_title_y())
+    click(1030, advanced_title_y())
+    click(1076, devices_y)
+    wait_for(lambda: name_pixels() == alice and advanced_track(1) == 0x21B667)
+    assert advanced_track() == 0xF4F5F6
+    assert not select.select([daemon], [], [], 0)[0]
+    click(1030, advanced_y())  # Old three-row position.
+    click(1030, advanced_title_y(1))
+    click(800, first_y)
     assert daemon.recv(128) == f"connect {adapter} {last}\n".encode()
+    click(1030, advanced_y(1))
+    assert daemon.recv(64) == b"va-block off\n"
+    publish_switches("1 1 0", "12 2 2", va_block=0)
+    wait_for(lambda: advanced_track(1) == 0xC7C9CD)
     rows[-1] = (last, iap | connecting, "Alice")
     publish(False)
-    wait_for(lambda: color(193, 596) == 0xD58A15)
+    wait_for(lambda: status_dot(first_y) == 0xD58A15)
     rows[-1] = (last, iap | active, "Alice")
     publish(False)
-    wait_for(lambda: color(193, 596) == 0x18A058)
-    click(1000, 575)  # No removal of a projecting phone.
+    wait_for(lambda: status_dot(first_y) == 0x18A058)
+    click(1000, first_y)  # No removal of a projecting phone.
     rows[-1] = (last, iap, "Alice")
     publish()
-    wait_for(lambda: color(740, 575) == 0xE5F5EB)
-    click(1000, 575)
+    wait_for(lambda: color(740, first_y) == 0xE5F5EB)
+    click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
     assert not select.select([daemon], [], [], 0)[0]
     # The phone, row and flags stay identical. A controller change alone
@@ -228,117 +300,130 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     x11.XSync(display, False)
     adapter = "02:00:00:AB:CD:02"
     publish()
-    wait_for(lambda: color(740, 575) == 0xE5F5EB)
+    wait_for(lambda: color(740, first_y) == 0xE5F5EB)
     root_pointer(win, 5, 760, 570 + offset, left)
-    click(1000, 575)
+    click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
     assert not select.select([daemon], [], [], 0)[0]
     click(760, 570)
     assert daemon.recv(128) == f"forget {adapter} {last}\n".encode()
     rows[-1] = (last, iap | removing, "Alice")
     publish(False)
-    wait_for(lambda: color(193, 596) == 0xD58A15)
-    assert color(940, 575) == 0xEDEEF0
+    wait_for(lambda: status_dot(first_y) == 0xD58A15)
+    assert color(940, first_y) == 0xEDEEF0
     # A failed removal keeps the phone visible and permits an explicit retry.
     rows[-1] = (last, iap | remove_failed, "Alice")
     publish()
-    wait_for(lambda: color(193, 596) == 0xD64545)
-    click(1000, 575)
+    wait_for(lambda: status_dot(first_y) == 0xD64545)
+    click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
     click(760, 570)
     assert daemon.recv(128) == f"forget {adapter} {last}\n".encode()
     rows.pop()
     publish()
     # Removing the only item on the last page returns to a valid first page.
-    wait_for(lambda: color(193, 710) == 0x4D796D)
-    click(1000, 575)
+    wait_for(lambda: status_dot(second_y) == 0x4D796D)
+    assert advanced_track() == 0xC7C9CD
+    click(1030, advanced_y())
+    assert daemon.recv(64) == b"va-block on\n"
+    publish_switches("1 1 0", "12 2 2", va_block=1)
+    wait_for(lambda: advanced_track() == 0x21B667)
+    click(1000, first_y)
     wait_for(lambda: color(640, 570) == 0xC83535)
     root_pointer(win, 4, 760, 570 + offset, left)
     x11.XSync(display, False)
     rows.pop(0)
     publish()
-    wait_for(lambda: color(193, 596) == 0x4D796D)
+    wait_for(lambda: status_dot(first_y) == 0x4D796D)
+    assert advanced_track(2) == 0x21B667
     root_pointer(win, 5, 760, 570 + offset, left)  # Don't act on a stale confirmation.
     rows.clear()
     publish()
-    wait_for(lambda: color(740, 575) == 0xFFFFFF)
+    wait_for(lambda: color(740, first_y) == 0xFFFFFF)
+    assert advanced_track() == 0x21B667
     assert not select.select([daemon], [], [], 0)[0]
     print("OK: paired devices, names, status, hotplug, pagination, connect and confirmed removal")
 
     # Searching requires an idle rear controller, but not hotspot or reconnect readiness.
     def discover():
-        wait_for(lambda: color(650, 468) == 0x117440)
-        click(730, 468)
+        wait_for(lambda: color(650, devices_y) == 0x117440)
+        click(730, devices_y)
         assert daemon.recv(128) == f"discover {adapter}\n".encode()
-        wait_for(lambda: color(650, 468) == 0xEDEEF0)
+        wait_for(lambda: color(650, devices_y) == 0xEDEEF0)
 
     pairing = Path(tmp, "pairing")
     found = [(first, 0, "Alice"), (second, 0, "Bob"), (third, blocked, "Chris"), (last, 0, "Alice")]
     snapshot("pairing", adapter, found)
     publish_switches("1 0 0", "12 1 2")
     wait_for(lambda: color(1030, 364) == 0xC7C9CD)
-    assert color(650, 468) == 0xF4F5F6 and color(940, 575) == 0xFFFFFF
-    click(730, 468)  # Front controller.
+    assert color(650, devices_y) == 0xF4F5F6 and color(940, first_y) == 0xFFFFFF
+    click(730, devices_y)  # Front controller.
     rows.append((first, iap | active, "Alice"))
     publish(False)
-    publish_switches("1 0 0", "12 2 2")
-    wait_for(lambda: color(193, 596) == 0x18A058)
-    assert color(650, 468) == 0xF4F5F6
-    click(730, 468)  # Projecting.
+    publish_switches("1 0 0", "12 2 2", va_block=1)
+    wait_for(lambda: status_dot(first_y) == 0x18A058)
+    wait_for(lambda: advanced_track(1) == 0x21B667)
+    assert color(650, devices_y) == 0xF4F5F6
+    click(730, devices_y)  # Projecting.
     rows.clear()
     publish(False)
-    wait_for(lambda: color(650, 468) == 0x117440)
-    assert color(940, 575) == 0xFFFFFF  # Ignore unsolicited results.
+    wait_for(lambda: color(650, devices_y) == 0x117440)
+    assert color(940, first_y) == 0xFFFFFF  # Ignore unsolicited results.
     pairing.unlink()
     discover()
+    assert advanced_track() != 0x21B667
+    click(1030, advanced_y())  # Search instructions replace the advanced controls.
     snapshot("pairing", adapter, found)
-    wait_for(lambda: color(940, 575) == 0xE5F5EB)
+    wait_for(lambda: color(940, first_y) == 0xE5F5EB)
     assert name_pixels() == alice
-    click(800, 575)   # The connect button doesn't exist in this view.
-    click(1000, 803)  # Blocked.
-    root_pointer(win, 4, 1000, 575 + offset, left)
+    click(800, first_y)   # The connect button doesn't exist in this view.
+    click(1000, third_y)  # Blocked.
+    root_pointer(win, 4, 1000, first_y + offset, left)
     x11.XSync(display, False)
     snapshot("pairing", adapter, found[1:])
     wait_for(lambda: name_pixels() != alice)
-    root_pointer(win, 5, 1000, 575 + offset, left)  # Don't pair the new first row.
+    root_pointer(win, 5, 1000, first_y + offset, left)  # Don't pair the new first row.
     snapshot("pairing", adapter, found)
     wait_for(lambda: name_pixels() == alice)
-    click(1076, 468)
-    wait_for(lambda: color(940, 689) == 0xF4F5F6)
-    click(1000, 575)
+    click(1076, devices_y)
+    wait_for(lambda: color(940, second_y) == 0xF4F5F6)
+    assert advanced_track(1) == 0xF4F5F6
+    click(1030, advanced_y(1))  # Search results have no advanced section.
+    click(1000, first_y)
     assert daemon.recv(128) == f"pair {adapter} {last}\n".encode()
-    wait_for(lambda: color(940, 575) == 0xEDEEF0)
-    click(1000, 575)  # A second tap before acknowledgment cannot send another request.
+    wait_for(lambda: color(940, first_y) == 0xEDEEF0)
+    click(1000, first_y)  # A second tap before acknowledgment cannot send another request.
     snapshot("pairing", adapter, [(last, connecting, "Alice's phone")], False)
-    wait_for(lambda: name_pixels() != alice and color(193, 596) == 0xD58A15)
+    wait_for(lambda: name_pixels() != alice and status_dot(first_y) == 0xD58A15)
     pairing.unlink()
-    wait_for(lambda: color(650, 468) == 0x117440)
+    wait_for(lambda: color(650, devices_y) == 0x117440)
+    assert advanced_track() == 0x21B667
     assert not select.select([daemon], [], [], 0)[0]
 
     discover()
     snapshot("pairing", adapter, found)
-    wait_for(lambda: color(940, 575) == 0xE5F5EB)
+    wait_for(lambda: color(940, first_y) == 0xE5F5EB)
     snapshot("pairing", adapter, [], False)
-    wait_for(lambda: color(940, 575) == 0xFFFFFF and color(650, 468) == 0xEDEEF0)
+    wait_for(lambda: color(940, first_y) == 0xFFFFFF and color(650, devices_y) == 0xEDEEF0)
     click(86, 66)
     assert daemon.recv(128) == f"cancel {adapter}\n".encode()
     pairing.unlink()
     discover()
     snapshot("pairing", adapter, found)
-    wait_for(lambda: color(940, 575) == 0xE5F5EB)
+    wait_for(lambda: color(940, first_y) == 0xE5F5EB)
     old_adapter, adapter = adapter, "02:00:00:AB:CD:03"
     publish(False)
     assert daemon.recv(128) == f"cancel {old_adapter}\n".encode()
     discover()
     # A stale result set for another controller must not be shown or actionable.
     snapshot("pairing", adapter, found[1:])
-    wait_for(lambda: color(940, 575) == 0xE5F5EB)
+    wait_for(lambda: color(940, first_y) == 0xE5F5EB)
     assert name_pixels() != alice
     click(1030, 246)
     assert daemon.recv(128) == f"cancel {adapter}\n".encode()
     assert daemon.recv(128) == b"bluetooth off\n"
     publish_switches("0 0 0", "12 2 2")
-    wait_for(lambda: color(650, 468) == 0xF4F5F6 and color(940, 575) == 0xFFFFFF)
+    wait_for(lambda: color(650, devices_y) == 0xF4F5F6 and color(940, first_y) == 0xFFFFFF)
     print("OK: rear Bluetooth search, explicit pairing, stale taps, return and controller changes")
 
 
@@ -697,9 +782,13 @@ def check_settings(mode, name, height):
         root_click(win, 1030, bluetooth, left)
         wait_for(lambda: switches() == (off, on))
         if timed:
-            def publish(values, details=None):
+            def publish(values, details=None, *, va_block=None):
                 path = Path(tmp, "next")
-                path.write_text(f"v1 {values}\n" if details is None else f"v2 {values} {details}\n")
+                if va_block is None:
+                    path.write_text(f"v1 {values}\n" if details is None else f"v2 {values} {details}\n")
+                else:
+                    assert details is not None
+                    path.write_text(f"v3 {values} {details} {va_block}\n")
                 path.replace(Path(tmp, "state"))
 
             # A daemon appears after the viewer. No subsequent video frames
