@@ -1,5 +1,6 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/bin")
 set(src "${PROJECT_SOURCE_DIR}/src")
+set(usb "${src}/usb")
 set(rootd "${src}/rootd")
 set(receiver "${src}/receiver")
 set(platform "${PROJECT_SOURCE_DIR}/platform")
@@ -77,6 +78,25 @@ target_sources(test-iap_projection PRIVATE "${platform}/posix/net_native.cpp")
 set_tests_properties(route-guidance PROPERTIES FAIL_REGULAR_EXPRESSION "\\[RGI\\]|amap_trace=")
 
 # Build stateful components against temporary files and isolated buses.
+allplay_test(usb-mounts test_usb_mounts.c "${usb}/usb_mounts.c")
+target_include_directories(test-usb-mounts PRIVATE "${usb}")
+target_compile_definitions(test-usb-mounts PRIVATE USB_MOUNTS_TEST=1)
+allplay_test(usb-info test_usb_info.c)
+target_link_libraries(test-usb-info PRIVATE usb-export)
+add_executable(test-usb-export test_usb_export.c)
+target_link_options(test-usb-export PRIVATE -Wl,--wrap=renameat)
+target_link_libraries(test-usb-export PRIVATE usb-export OpenSSL::Crypto)
+add_test(NAME usb-export COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_usb_export.py"
+    "$<TARGET_FILE:test-usb-export>")
+add_test(NAME usb-startup COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/test_usb_startup.sh"
+    "${PROJECT_SOURCE_DIR}/special/legacy/restart_media.sh")
+add_executable(test-usb-worker test_usb_worker.c "${usb}/allplay_usb.c")
+target_compile_definitions(test-usb-worker PRIVATE USB_WORKER_TEST=1)
+target_link_options(test-usb-worker PRIVATE -static)
+target_link_libraries(test-usb-worker PRIVATE usb-export crypto Threads::Threads)
+add_test(NAME usb-worker COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/test_usb_worker.py"
+    "$<TARGET_FILE:test-usb-worker>")
+
 allplay_test(rootd-adapter test_rootd_adapter.cpp)
 target_link_libraries(test-rootd-adapter PRIVATE rootd-adapter)
 target_link_options(test-rootd-adapter PRIVATE -Wl,--wrap=socket -Wl,--wrap=bind -Wl,--wrap=write)

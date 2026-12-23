@@ -39,9 +39,11 @@
 #include <openssl/pem.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1418,6 +1420,34 @@ static int serve(void) {
     return restored ? 0 : 1;
 }
 
+// Direct daemon invocations must provide the same diagnostics as the launcher.
+// The helper's lock covers both entry points. Only wait for its short-lived
+// launcher, never for a mount, file copy or checksum.
+static void start_usb_diagnostics(void) {
+    char path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path);
+    if (n <= 0 || (size_t)n >= sizeof path) {
+        logmsg("cannot resolve USB helper directory");
+        return;
+    }
+    path[n] = 0;
+    char *last = strrchr(path, '/');
+    if (!last || (size_t)(last - path) + sizeof "/allplay-usb" > sizeof path) return;
+    strcpy(last, "/allplay-usb");
+    char *args[] = {path, "--background", NULL};
+    pid_t pid;
+    int err = posix_spawn(&pid, path, NULL, NULL, args, environ);
+    if (err) {
+        logmsg("cannot start USB diagnostics: %s", strerror(err));
+        return;
+    }
+    int status;
+    pid_t result;
+    do result = waitpid(pid, &status, 0); while (result < 0 && errno == EINTR);
+    if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
+        logmsg("USB diagnostics launcher failed");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stderr, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "--request"))
@@ -1434,6 +1464,7 @@ int main(int argc, char **argv) {
         fputs("usage: allplay-rootd [--request ...]\n", stderr);
         return 2;
     }
+    start_usb_diagnostics();
     if (!dbus_threads_init_default()) return 1;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);

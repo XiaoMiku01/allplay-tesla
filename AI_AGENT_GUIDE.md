@@ -251,6 +251,7 @@ Linux x86-64 默认使用本机工具链，macOS 默认使用 Docker。发布版
 
 ```text
 build/release/bin/allplay-rootd
+build/release/bin/allplay-usb
 build/release/bin/carplay-allplay
 build/release/bin/carplay-supervisor
 build/release/bin/carplay-view
@@ -287,7 +288,7 @@ docker run --rm --platform linux/amd64 --network none \
 
 ```text
 dist/allplay-tesla/restart_media.sh
-dist/allplay-tesla/bin/{allplay-rootd,carplay-allplay,carplay-supervisor,carplay-view}
+dist/allplay-tesla/bin/{allplay-rootd,allplay-usb,carplay-allplay,carplay-supervisor,carplay-view}
 dist/allplay-tesla/apps/AllPlayView/{libAllPlayView.so,app.conf,allplay.png}
 dist/allplay-tesla/inject/{ptrace_call,allplay_sched4.so}
 dist/allplay-tesla/identity/{identity.pk8,certificate.p7b}

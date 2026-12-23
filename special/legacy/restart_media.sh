@@ -8,23 +8,34 @@ PATH=/sbin:/usr/sbin:/bin:/usr/bin${PATH:+:$PATH}
 export PATH
 base=/tmp/allplay-tesla
 cd "$base/bin"
-[ "$(id -u)" = 0 ] && [ -x ./carplay-allplay ] && [ -x ./carplay-view ] &&
-    [ -x ./carplay-supervisor ] && [ -x ./allplay-rootd ] || exit 1
-# A release copied or extracted on a build host can carry that host's uid.
-# Rootd copies this tree into the AppBox overlay and expects it root-owned,
-# while the receiver runs as tesla and creates its state in phone-state/.
-chown -R 0:0 "$base"
-state_dir=$base/phone-state
-mkdir -p "$state_dir"
-chown -R tesla:tesla "$state_dir"
-chmod 700 "$state_dir"
-export PIPEWIRE_RUNTIME_DIR=/var/run/pipewire PIPEWIRE_CONFIG_NAME=client.conf
-user=tesla:tesla:pipewire:audio
-# Verify access before interrupting an existing session.
-timeout 4 /sbin/chpst -u "$user" /usr/bin/pw-cli ls Node | grep -F 'node.name = "mediaserver"' >/dev/null ||
-    { echo "No accessible PipeWire mediaserver sink" >&2; exit 1; }
-timeout 4 /sbin/chpst -u "$user" /usr/bin/audioctl stream-dump | grep -qx 'ok' ||
-    { echo "Cannot read native audiod stream state" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || exit 1
+
+# Publish a fresh, private log before the USB worker starts. Keep tee on its
+# original inode even if another restart replaces the public path.
+publish_log() {
+    fd=/proc/self/fd/3
+    [ -d /proc/self/fd ] || fd=/dev/fd/3
+    mv -f "$dir/log" "$log" || return 1
+    # Drain the pipe even if tee cannot write the log. The reader owns cleanup,
+    # so an inherited descriptor can never hold up script exit.
+    (tee -a "$fd" || cat; rm -r "$dir") <"$dir/output" &
+}
+start_log() {
+    log=$base/restart_media.log
+    [ ! -d "$log" ] && [ ! -L "$log" ] && command -v tee >/dev/null || return 0
+    dir=$(mktemp -d "$base/.restart_media.XXXXXX" 2>/dev/null) || return 0
+    if (umask 077; : >"$dir/log") && mkfifo "$dir/output" &&
+        publish_log 3>>"$dir/log"; then
+        exec >"$dir/output" 2>&1
+        trap 'status=$?; echo "restart_media exit=$status"; exit "$status"' EXIT
+    else
+        rm -r "$dir" || :
+    fi
+}
+start_log
+# Keep diagnostics available even when the rest of the release cannot start.
+echo "Starting AllPlay USB diagnostics"
+./allplay-usb --background || echo "WARNING: USB diagnostics failed to start" >&2
 
 # Restore the PPID-1 whitelist in the factory runmode helper. The helper kills
 # every PPID-1 process it does not recognize at runlevel changes; after a
@@ -89,7 +100,27 @@ patch_runmode_helper() (
     fi
     echo "runmode_helper: installed AllPlay whitelist in orphaned_pids()"
 )
-patch_runmode_helper "$@"
+# The USB task is already running even when media preflight fails.
+patch_runmode_helper allplay-usb "$@"
+
+for program in carplay-allplay carplay-view carplay-supervisor allplay-rootd; do
+    [ -x "./$program" ] || { echo "Missing or non-executable $program" >&2; exit 1; }
+done
+# A release copied or extracted on a build host can carry that host's uid.
+# Rootd copies this tree into the AppBox overlay and expects it root-owned,
+# while the receiver runs as tesla and creates its state in phone-state/.
+chown -R 0:0 "$base"
+state_dir=$base/phone-state
+mkdir -p "$state_dir"
+chown -R tesla:tesla "$state_dir"
+chmod 700 "$state_dir"
+export PIPEWIRE_RUNTIME_DIR=/var/run/pipewire PIPEWIRE_CONFIG_NAME=client.conf
+user=tesla:tesla:pipewire:audio
+# Verify access before interrupting an existing session.
+timeout 4 /sbin/chpst -u "$user" /usr/bin/pw-cli ls Node | grep -F 'node.name = "mediaserver"' >/dev/null ||
+    { echo "No accessible PipeWire mediaserver sink" >&2; exit 1; }
+timeout 4 /sbin/chpst -u "$user" /usr/bin/audioctl stream-dump | grep -qx 'ok' ||
+    { echo "Cannot read native audiod stream state" >&2; exit 1; }
 
 # Root-only settings backend: Bluetooth advertising and the car hotspot.
 # carplay-view (tesla) sends to /run/allplay-rootd.sock.  It is deliberately

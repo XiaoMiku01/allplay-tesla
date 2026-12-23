@@ -43,7 +43,7 @@ DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`�
 # 完整构建，输出到 build/release/
 ./scripts/build.sh
 
-# 只编译四个进程，无需 Qt，输出到 build/no-plugin/
+# 只编译五个可执行程序，无需 Qt，输出到 build/no-plugin/
 ./scripts/build.sh --no-plugin
 
 # 在 build/tests/ 编译并运行 CTest
@@ -65,6 +65,7 @@ DLNA 控制服务用 Expat 解析 SOAP XML。构建镜像安装 `libexpat1-dev`�
 | 产物 | 源码 | 用途 |
 | --- | --- | --- |
 | `build/release/bin/allplay-rootd` | [src/rootd](src/rootd/) | 蓝牙、热点和设备管理 |
+| `build/release/bin/allplay-usb` | [src/usb](src/usb/) | 独立的静态程序，导出固件信息和日志 |
 | `build/release/bin/carplay-allplay` | [src/receiver](src/receiver/) | 接收投屏、解码和音频处理 |
 | `build/release/bin/carplay-supervisor` | [src/supervisor](src/supervisor/) | 管理接收进程和显示进程 |
 | `build/release/bin/carplay-view` | [src/view](src/view/) | X11 显示、触摸和设置界面 |
@@ -89,7 +90,7 @@ AllPlayView 绑定窗口后，在 Qt 主线程上每 5 秒检查一次启动器�
 ```text
 allplay-tesla/
 ├── restart_media.sh          来自 special/legacy/
-├── bin/                      四个进程
+├── bin/                      五个可执行程序
 ├── apps/AllPlayView/         插件、app.conf 和图标
 ├── inject/                   ptrace_call 和 allplay_sched4.so
 └── identity/                 identity.pk8 和 certificate.p7b
@@ -98,6 +99,21 @@ allplay-tesla/
 `identity/` 取自项目根目录，缺少文件时安装阶段会失败。编译过程不读取其中的内容。`phone-state/` 和 `wired-pair/` 是运行时创建的配对状态，不进入发布包。
 
 ## 运行机制
+
+### U 盘诊断导出
+
+`restart_media.sh` 先记录本次启动日志并启动 `allplay-usb --background`，再检查其余程序和音频。直接启动 `allplay-rootd` 时也会在初始化 D-Bus 之前启动同目录的程序。`/run/allplay-usb.lock` 防止重复运行，`/run/allplay-usb.log` 记录导出结果。单独启动导出程序不需要 Qt、音频或蓝牙服务。
+
+每 5 秒检查系统已挂载的可写 USB 卷，包括 TeslaCam 盘，跳过临时、格式化和更新挂载。每个卷根目录的 `allplay-debug/` 约需 106 MiB，日志另占空间。QtCar 日志可能含个人信息，请只接入可信的 U 盘。
+
+| 文件 | 来源及更新方式 |
+| --- | --- |
+| `manifest.json` | CPU 型号和架构、内核、固件版本、地区、平台、变体、构建时间、发布范围、Qt 版本，以及 `/etc/customer-version`、`customerVersion.txt` 和 `version.txt` 的原文 |
+| 二进制文件和 `SHA256SUMS` | `QtCar`、`libQtCarGUI`、`libQtCarUIFramework`、`libQtCore` 和 `libc.so.6` 的实际文件。清单中有源路径、大小和 SHA-256 |
+| `logs/*.log` | `/tmp/allplay-tesla/` 顶层当前日志，包括 `restart_media.log`、`rootd.log`、`rootd-inject.log`、`supervisor.log`，以及 `/run/allplay-usb.log` |
+| `logs/qtcar.log` | 整份 `/var/log/qtcar/current`，不收集轮转归档 |
+
+在 `allplay-debug/` 下运行 `sha256sum -c SHA256SUMS` 可校验已导出的二进制文件。固件资料缺失时仍会保存可用项，`complete` 为 `false`，约 60 秒后重试。日志由独立线程每 5 秒同步，源文件新增内容时只追加差异，轮转或截断后替换。日志独立于 `complete` 状态。
 
 ### 蓝牙
 
@@ -117,14 +133,14 @@ SSDP 组播仅开放目的地址 `239.255.255.250` 的 UDP 1900，出站源端�
 
 ### 版本配套
 
-升级时请一起更新 `allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头标记软件解码和硬件解码，旧版 supervisor 不支持转发这些标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
+升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头标记软件解码和硬件解码，旧版 supervisor 不支持转发这些标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
 
 ## 代码结构
 
 | 目录 | 内容 |
 | --- | --- |
 | [core](core/) | CarPlay、AirPlay 和 iAP2 协议实现 |
-| [src](src/) | 四个进程、插件，以及 [src/common](src/common/) 中的共享接口和车辆数据处理 |
+| [src](src/) | 五个可执行程序、插件，以及 [src/common](src/common/) 中的共享接口和车辆数据处理 |
 | [platform/posix](platform/posix/)、[host](host/) | 网络和媒体后端 |
 | [special](special/) | 应用栏注入和车机启动脚本 |
 | [cmake](cmake/) | QtCar 配置文件 `qtcar.layout`、`qtcar.appbox` 和 `qtcar.buildids` |
