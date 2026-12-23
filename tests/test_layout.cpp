@@ -114,6 +114,257 @@ void minimizeAndReopen() {
     }
 }
 
+void displayInputs() {
+    std::map<std::string, int> values;
+    const auto screen = [&] {
+        return qtcar_display::state([&](const char *name) {
+            const auto it = values.find(name);
+            return it == values.end() ? -1 : it->second;
+        });
+    };
+    CHECK(screen() == ScreenState::Unknown);
+    values["GUI_allReady"] = 1;
+    CHECK(screen() == ScreenState::Unknown);
+    for (int display : {0, 5, 6, 7, 8, 10}) {
+        values["CD_displayState"] = display;
+        CHECK(screen() == ScreenState::Inactive);
+    }
+    for (int display : {1, 9, 99}) {
+        values["CD_displayState"] = display;
+        CHECK(screen() == ScreenState::Unknown);
+    }
+    for (int display : {2, 3, 4}) {
+        values["CD_displayState"] = display;
+        CHECK(screen() == ScreenState::Ready);
+    }
+    values["GUI_allReady"] = 0;
+    CHECK(screen() == ScreenState::Inactive);
+    values["GUI_allReady"] = 1;
+    values["GUI_introVideoPlaying"] = 1;
+    CHECK(screen() == ScreenState::Inactive);
+    values["GUI_splashVideoActivelyPlaying"] = 1;
+    values["GUI_introVideoPlaying"] = 0;
+    CHECK(screen() == ScreenState::Inactive);
+    values["GUI_splashVideoActivelyPlaying"] = 0;
+    CHECK(screen() == ScreenState::Ready);
+}
+
+void wakeLayout(bool full) {
+    LayoutPolicy p;
+    auto s = parked();
+    s.screen = ScreenState::Ready;
+    s.connected = true;
+    s.active = false;
+    CHECK(p.update(s, 0, 0) == Action::Idle); // No previous layout.
+    s.active = true;
+    CHECK(p.update(s, 0, 10) == Action::Idle);
+    CHECK(p.savedLayout() == Layout::Right);
+    if (full) {
+        CHECK(p.update(s, ALLPLAY_EXPAND, 20) == Action::Present);
+        s.presented = s.wide = true;
+        CHECK(p.update(s, 0, 30) == Action::Idle);
+        s.parkAssist = true;
+        CHECK(p.update(s, 0, 50) == Action::Shrink);
+        s.presented = s.wide = false;
+        CHECK(p.update(s, 0, 60) == Action::Idle);
+        CHECK(p.savedLayout() == Layout::Full);
+    }
+    s.parkAssist = s.active = s.settled = false;
+    s.screen = ScreenState::Inactive;
+    CHECK(p.update(s, 0, 1000) == Action::Idle);
+    s.screen = ScreenState::Ready;
+    CHECK(p.update(s, 0, 50000) == Action::Idle);
+    // Display on precedes the vehicle intro. Coalesce both into one wake.
+    s.screen = ScreenState::Inactive;
+    CHECK(p.update(s, 0, 50500) == Action::Idle);
+    s.screen = ScreenState::Ready;
+    CHECK(p.update(s, 0, 53000) == Action::Idle);
+    CHECK(p.update(s, 0, 53899) == Action::Idle);
+    CHECK(p.update(s, 0, 53900) == Action::Select);
+    CHECK(p.update(s, 0, 55900) == Action::Idle); // Do not toggle an opening window.
+    s.active = true;
+    CHECK(p.update(s, 0, 56000) == Action::Idle);
+    s.settled = true;
+    CHECK(p.update(s, 0, 56500) == (full ? Action::Present : Action::Idle));
+    s.presented = s.wide = full;
+    CHECK(p.update(s, 0, 56600) == Action::Idle);
+    if (full) CHECK(p.update(s, ALLPLAY_SHRINK, 56700) == Action::Shrink);
+    CHECK(p.savedLayout() == Layout::Right);
+    s.active = s.settled = s.presented = s.wide = false;
+    CHECK(p.update(s, 0, 59000) == Action::Idle); // Swipe closed.
+    s.connected = false;
+    CHECK(p.update(s, 0, 60000) == Action::Idle);
+    s.connected = true;
+    CHECK(p.update(s, 0, 61000) == Action::Idle); // Reconnection isn't entry.
+}
+
+void resumeAfterRestart() {
+    LayoutPolicy p;
+    p.resumeLayout(Layout::Full);
+    auto s = parked();
+    s.active = false;
+    s.screen = ScreenState::Ready;
+    CHECK(p.update(s, 0, 0) == Action::Idle);
+    CHECK(p.update(s, 0, 5000) == Action::Idle); // No CarPlay session.
+    s.connected = true;
+    s.gear = Gear::Unknown;
+    CHECK(p.update(s, 0, 6000) == Action::Idle);
+    s.gear = Gear::Park;
+    s.allowed = false;
+    CHECK(p.update(s, 0, 6500) == Action::Idle);
+    s.allowed = s.covered = true;
+    CHECK(p.update(s, 0, 7000) == Action::Idle);
+    s.covered = false;
+    CHECK(p.update(s, 0, 7500) == Action::Select);
+    s.active = s.wide = true; // Host restored native maximize.
+    CHECK(p.update(s, 0, 8000) == Action::Shrink);
+    s.wide = false;
+    CHECK(p.update(s, 0, 8200) == Action::Present);
+
+    // A live app already restored by QtCar needs no second selection.
+    p.resumeLayout(Layout::Right);
+    CHECK(p.update(s, 0, 10000) == Action::Idle);
+    CHECK(p.update(s, 0, 11000) == Action::Idle);
+    CHECK(p.savedLayout() == Layout::Right);
+}
+
+void cancelWake() {
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        LayoutPolicy p;
+        p.resumeLayout(Layout::Full);
+        auto s = parked();
+        s.active = false;
+        s.screen = ScreenState::Ready;
+        CHECK(p.update(s, 0, 0) == Action::Idle);
+        if (scenario == 0) CHECK(p.update(s, 0, 30000) == Action::Idle);
+        if (scenario == 1) {
+            s.otherApp = true;
+            CHECK(p.update(s, 0, 1000) == Action::Idle);
+            s.otherApp = false;
+        }
+        s.connected = true;
+        if (scenario >= 2) {
+            CHECK(p.update(s, 0, 1000) == Action::Select);
+            s.active = true;
+            s.settled = false;
+            CHECK(p.update(s, 0, 1100) == Action::Idle);
+            s.settled = true;
+            if (scenario == 2) s.connected = false;
+            if (scenario == 3) s.active = false;
+            CHECK(p.update(s, scenario == 4 ? ALLPLAY_SHRINK : 0, 1200) == Action::Idle);
+            s.connected = true;
+        }
+        CHECK(p.update(s, 0, scenario == 0 ? 31000 : 8000) == Action::Idle);
+    }
+}
+
+void wakeInterrupted() {
+    for (bool connected : {false, true}) {
+        LayoutPolicy p;
+        p.resumeLayout(Layout::Full);
+        auto s = parked();
+        s.screen = ScreenState::Ready;
+        s.active = s.settled = false;
+        s.connected = true;
+        CHECK(p.update(s, 0, 0) == Action::Idle);
+        CHECK(p.update(s, 0, 1000) == Action::Select);
+        s.active = true;
+        CHECK(p.update(s, 0, 1100) == Action::Idle);
+        // Reverse during the slide-in must leave the original target intact.
+        s.gear = Gear::Reverse;
+        p.cameraShown(s, 1200);
+        CHECK(p.update(s, 0, 1200) == Action::Dismiss);
+        s.active = false;
+        s.connected = connected;
+        s.gear = Gear::Drive;
+        CHECK(p.update(s, 0, 1500) == Action::Idle);
+        p.cameraDismissed(2000);
+        CHECK(p.savedLayout() == Layout::Full);
+        CHECK(p.update(s, 0, 2100) == (connected ? Action::Select : Action::Idle));
+        if (!connected) continue;
+        s.active = s.settled = true;
+        CHECK(p.update(s, 0, 2500) == Action::Idle);
+        s.driverAlert = true;
+        CHECK(p.update(s, 0, 7000) == Action::Idle);
+        s.driverAlert = false;
+        CHECK(p.update(s, 0, 8000) == Action::Idle);
+        CHECK(p.update(s, 0, 12999) == Action::Idle);
+        CHECK(p.update(s, 0, 13000) == Action::Present);
+    }
+    LayoutPolicy p;
+    p.resumeLayout(Layout::Right);
+    auto s = parked();
+    s.screen = ScreenState::Ready;
+    s.parkAssist = s.wide = true;
+    CHECK(p.update(s, 0, 0) == Action::Shrink);
+    s.wide = s.parkAssist = false;
+    CHECK(p.update(s, 0, 500) == Action::Idle);
+    CHECK(p.update(s, 0, 6000) == Action::Idle); // Still disconnected.
+    s.connected = true;
+    CHECK(p.update(s, 0, 6500) == Action::Idle);
+    CHECK(p.savedLayout() == Layout::Right);
+}
+
+void restorePreferences() {
+    LayoutPolicy p;
+    p.configureRestore(false, 1);
+    p.resumeLayout(Layout::Full);
+    auto s = parked();
+    s.active = false;
+    s.connected = true;
+    s.screen = ScreenState::Ready;
+    CHECK(p.update(s, 0, 0) == Action::Idle);
+    CHECK(p.update(s, 0, 1500) == Action::Idle);
+    p.configureRestore(true, 1);
+    CHECK(p.update(s, 0, 3000) == Action::Idle); // Turning on is not an entry.
+    s.screen = ScreenState::Inactive;
+    CHECK(p.update(s, 0, 4000) == Action::Idle);
+    s.screen = ScreenState::Ready;
+    CHECK(p.update(s, 0, 5000) == Action::Idle);
+    p.configureRestore(false, 1); // Cancels a pending wake without losing the layout.
+    CHECK(p.update(s, 0, 6000) == Action::Idle);
+    CHECK(p.savedLayout() == Layout::Full);
+
+    for (unsigned seconds : {1u, 10u}) {
+        // All safety interruptions use the same delay, independent of the entry switch.
+        for (int cause = 0; cause < 4; ++cause) {
+            LayoutPolicy q;
+            q.configureRestore(false, seconds);
+            auto window = parked();
+            window.wide = window.presented = true;
+            CHECK(q.update(window, 0, 0) == Action::Idle);
+            if (cause == 0) window.parkAssist = true;
+            if (cause == 1) window.driverAlert = true;
+            if (cause == 2) window.gear = Gear::Drive;
+            if (cause == 3) q.cameraShown(window, 100);
+            CHECK(q.update(window, 0, 100) == (cause == 3 ? Action::Dismiss : Action::Shrink));
+            window.wide = window.presented = false;
+            if (cause == 3) {
+                window.active = false;
+                q.cameraDismissed(200);
+                CHECK(q.update(window, 0, 200) == Action::Select);
+                window.active = true;
+            }
+            window.parkAssist = window.driverAlert = false;
+            CHECK(q.update(window, 0, 500) == Action::Idle);
+            const auto due = 500 + seconds * 1000;
+            CHECK(q.update(window, 0, due - 1) == Action::Idle);
+            CHECK(q.update(window, 0, due) == Action::Present);
+        }
+    }
+
+    // A live setting change updates the running hold without resetting its start.
+    s = parked();
+    s.wide = s.presented = s.parkAssist = true;
+    CHECK(p.update(s, 0, 7000) == Action::Shrink);
+    s.wide = s.presented = s.parkAssist = false;
+    CHECK(p.update(s, 0, 7100) == Action::Idle);
+    p.configureRestore(false, 10);
+    CHECK(p.update(s, 0, 10000) == Action::Idle);
+    p.configureRestore(false, 2);
+    CHECK(p.update(s, 0, 10100) == Action::Present);
+}
+
 // Both P and D use the area between the system bars.
 void driveControls() {
     LayoutPolicy p;
@@ -564,6 +815,13 @@ int main() {
     gearStripTimeout();
     controls();
     minimizeAndReopen();
+    displayInputs();
+    wakeLayout(false);
+    wakeLayout(true);
+    resumeAfterRestart();
+    cancelWake();
+    wakeInterrupted();
+    restorePreferences();
     driveControls();
     parkToDrive();
     outsideFullWidth(allplay::Gear::Neutral);
@@ -591,5 +849,5 @@ int main() {
         warningAfterReverse(warning);
     }
     parkAssistAcrossShift();
-    std::puts("OK: AllPlay controls, cameras, driver alerts, park assist and delayed full width");
+    std::puts("OK: AllPlay controls, entry restore, cameras, alerts, park assist and configurable delay");
 }

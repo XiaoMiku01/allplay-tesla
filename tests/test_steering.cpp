@@ -34,6 +34,8 @@ QVariant allplay::readQtCarValue(const char *name, const char **issue) {
     if (!std::strcmp(name, "GUI_navAudioVolume")) return GUI_navAudioVolume.value;
     if (!std::strcmp(name, "GUI_fartOnSteeringButton")) return specialButton;
     if (!std::strcmp(name, "VAPI_rightHandDrive")) return true;
+    if (!std::strcmp(name, "VAPI_vehicleSpeed")) return 0.0;
+    if (!std::strcmp(name, "VAPI_shiftState")) return 1;
     if (!std::strcmp(name, "GUI_dayMode")) return true;
     assert(false);
     return QVariant();
@@ -375,7 +377,7 @@ static void checkPhone(QObject *controls, SteeringWheelControlsManager &m) {
 // channel while the same projection is still displayed.
 static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v) {
     QObject view;
-    installQtCarInputs(&view);
+    const auto &host = installQtCarInputs(&view);
     VehicleLink receiver;
     VehicleMessage message;
     auto readEvent = [&] {
@@ -398,6 +400,7 @@ static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v)
             usleep(5000);
         }
         assert(message.kind == VehicleMessage::State);
+        assert(host.session() == generation);
         assert(message.state.rightHandDrive == 1 && message.state.night == 0 && !message.state.fix.valid);
     };
     const int before = m.native;
@@ -440,6 +443,7 @@ static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v)
     sync(1, true, true);
     assert(volume.source == 1);
     sync(0, true);
+    assert(host.ownsMedia() && !host.session());
     assert(!volume.source);
     m.voice.hold();
     assert(v.holds == holds + 1);
@@ -456,6 +460,7 @@ static void checkBridge(SteeringWheelControlsManager &m, VoiceControlHandler &v)
     assert(volume.source == 1);
     usleep(800000);
     QCoreApplication::processEvents();
+    assert(!host.session() && !host.ownsMedia());
     assert(!volume.source && volume.level == &GUI_audioVolume);
     m.next.click();
     assert(m.native == before + 3);

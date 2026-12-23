@@ -20,6 +20,7 @@
 #include <unistd.h>
 #define CARPLAY_CONTROLS_CAIRO
 #include "carplay_controls.h"
+#include "layout_preferences.h"
 #include "park_channel.h"
 #include "settings.h"
 #include "view_stats.h"
@@ -73,13 +74,14 @@ typedef struct {
     int source_crop;
     AllPlaySettings settings;
     SettingsAction settings_action;
+    bool settings_scrolled;
     Picture overlay;
     ViewStats stats;
     CarplayDecoder decoder;
     StatsHud hud;
     ParkOverlay park;
     bool pacing_off;
-    Atom layout_atom, request_atom, touch_atom;
+    Atom layout_atom, request_atom, touch_atom, restore_atom;
     enum { NO_CONTROL, HANDLE, LOCK, EDGE } control;
     int start_x, start_y;
     int heartbeat;
@@ -736,14 +738,22 @@ static bool control_touch(View *v, int phase, long x, long y) {
     return true;
 }
 
+static void scroll_settings(View *v, int pixels) {
+    // X11 may deliver several moves before the next paint.
+    if (settings_scroll(&v->settings, v->window.w, content_height(v), pixels))
+        v->settings_scrolled = true;
+}
+
 static bool settings_touch(View *v, int phase, long x, long y) {
     // A drag that began on the phone or on QtCar's edge stays with its owner.
     if (phase != DOWN && !v->settings_action) return false;
     if (phase == DOWN && v->dynamic && v->host.w == WIDE && x < CARPLAY_SYSTEM_EDGE)
         return false;
     SettingsAction hit = settings_hit(&v->settings, v->window.w, content_height(v), x, y);
+    const bool page = v->qtcar_native && v->settings.open;
     if (phase == DOWN) {
-        v->settings_action = hit;
+        // Blank space between rows can start a scroll, too.
+        v->settings_action = page && hit == SETTINGS_NONE ? SETTINGS_DISABLED : hit;
         v->start_x = (int)x;
         v->start_y = (int)y;
         // Start the phone work on press. Keep both the visible window and
@@ -759,9 +769,17 @@ static bool settings_touch(View *v, int phase, long x, long y) {
         }
         return hit != SETTINGS_NONE || v->settings.open;
     }
+    // Once a drag starts, never turn the release into a tap, even if the
+    // finger returns to its starting point or the page reaches the end.
+    if (page && (v->settings_action == SETTINGS_SCROLL || labs(y - v->start_y) >= 12)) {
+        scroll_settings(v, v->start_y - (int)y);
+        v->start_y = (int)y;
+        v->settings_action = phase == UP ? SETTINGS_NONE : SETTINGS_SCROLL;
+        return true;
+    }
     if (hit != v->settings_action || labs(x - v->start_x) >= 40 || labs(y - v->start_y) >= 40) {
         cancel_swap(v);
-        v->settings_action = SETTINGS_NONE;
+        v->settings_action = page && phase != UP ? SETTINGS_DISABLED : SETTINGS_NONE;
     } else if (phase == UP) {
         v->settings_action = SETTINGS_NONE;
         if (hit == SETTINGS_DISABLED) return true;
@@ -775,7 +793,16 @@ static bool settings_touch(View *v, int phase, long x, long y) {
             } else request(v, hit == SETTINGS_EXPAND ? ALLPLAY_EXPAND : ALLPLAY_SHRINK);
             return true;
         }
+        const bool auto_restore = v->settings.auto_restore;
+        const unsigned seconds = v->settings.restore_seconds;
         settings_activate(&v->settings, hit);
+        if (v->restore_atom && (auto_restore != v->settings.auto_restore ||
+                                seconds != v->settings.restore_seconds)) {
+            const unsigned long values[] = {v->settings.auto_restore, v->settings.restore_seconds};
+            XChangeProperty(v->d, DefaultRootWindow(v->d), v->restore_atom, XA_CARDINAL,
+                            32, PropModeReplace, (const unsigned char *)values, 2);
+            XFlush(v->d);
+        }
         update_overlay(v);
         if (!v->settings.open) XClearWindow(v->d, v->win);
         present(v);
@@ -1037,6 +1064,11 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (ev.xbutton.button == Button1)
                     handle_pointer(v, ev.type == ButtonPress ? DOWN : UP, ev.xbutton.send_event,
                                    ev.xbutton.x, ev.xbutton.y, ev.xbutton.x_root, ev.xbutton.y_root);
+                else if (v->qtcar_native && v->settings.open && ev.type == ButtonPress &&
+                         (ev.xbutton.button == Button4 || ev.xbutton.button == Button5)) {
+                    v->settings_action = SETTINGS_NONE;
+                    scroll_settings(v, ev.xbutton.button == Button4 ? -80 : 80);
+                }
                 break;
             case MotionNotify:
                 if ((ev.xmotion.state & Button1Mask) || v->control != NO_CONTROL || v->settings_action)
@@ -1091,12 +1123,14 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 break;
             }
         }
-        if (v->settings.open && settings_refresh(&v->settings)) {
+        const bool refreshed = v->settings.open && settings_refresh(&v->settings);
+        if (refreshed || (v->settings.open && v->settings_scrolled)) {
             // A refreshed list may place a different phone under the finger.
-            if (v->settings_action >= SETTINGS_CONNECT) v->settings_action = SETTINGS_NONE;
+            if (refreshed && v->settings_action >= SETTINGS_CONNECT) v->settings_action = SETTINGS_NONE;
             update_overlay(v);
             present(v);
         }
+        v->settings_scrolled = false;
         int timeout = v->settings.open ? 250 : -1;
         if (v->restore_row_at) {
             const int64_t remaining = v->restore_row_at - monotonic_ms();
@@ -1380,6 +1414,10 @@ int main(int argc, char **argv) {
     XRenderSetPictureFilter(d, v.source, FilterBilinear, NULL, 0);
     if (v.qtcar_native && v.allplay) {
         v.park.atom = XInternAtom(d, PARK_FRAME_ATOM, False);
+        v.restore_atom = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
+        const AllPlayRestoreSettings restore = allplay_read_restore(d, v.restore_atom);
+        v.settings.auto_restore = restore.enabled;
+        v.settings.restore_seconds = restore.seconds;
     }
     XMapWindow(d, v.win);
     if (standalone || v.qtcar_native) {

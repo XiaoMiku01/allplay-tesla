@@ -160,6 +160,7 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
         return pixel(pixmap, x, y + offset)
 
     devices_y, list_top, row_height = 468, 518, 88
+    previous_x, next_x, pair_x = 676, 852, 1016
     first_y, second_y, third_y = (list_top + row_height // 2 + i * row_height for i in range(3))
 
     def status_dot(center_y):
@@ -269,11 +270,15 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     assert color(1030, advanced_title_y()) == 0xF4F5F6
     click(110, advanced_title_y())
     click(1030, advanced_title_y())
-    click(1076, devices_y)
+    click(next_x, devices_y)
     wait_for(lambda: name_pixels() == alice and advanced_track(1) == 0x21B667)
-    assert advanced_track() == 0xF4F5F6
+    # With one paired device all three advanced controls fit without scrolling.
+    assert color(1042, advanced_y(1) + 160 + 12) == 0xE5F5EB
+    click(1030, advanced_y(1) + 80)
+    wait_for(lambda: color(1030, advanced_y(1) + 80 + 18) == 0xC7C9CD)
+    assert advanced_track(1) == 0x21B667
     assert not select.select([daemon], [], [], 0)[0]
-    click(1030, advanced_y())  # Old three-row position.
+    click(940, advanced_y())  # Delay label in the former three-device switch row.
     click(1030, advanced_title_y(1))
     click(800, first_y)
     assert daemon.recv(128) == f"connect {adapter} {last}\n".encode()
@@ -345,29 +350,32 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     print("OK: paired devices, names, status, hotplug, pagination, connect and confirmed removal")
 
     # Searching requires an idle rear controller, but not hotspot or reconnect readiness.
+    def pair_color():
+        return color(pair_x - 80, devices_y)  # Inside the button, clear of the label.
+
     def discover():
-        wait_for(lambda: color(650, devices_y) == 0x117440)
-        click(730, devices_y)
+        wait_for(lambda: pair_color() == 0x117440)
+        click(pair_x, devices_y)
         assert daemon.recv(128) == f"discover {adapter}\n".encode()
-        wait_for(lambda: color(650, devices_y) == 0xEDEEF0)
+        wait_for(lambda: pair_color() == 0xEDEEF0)
 
     pairing = Path(tmp, "pairing")
     found = [(first, 0, "Alice"), (second, 0, "Bob"), (third, blocked, "Chris"), (last, 0, "Alice")]
     snapshot("pairing", adapter, found)
     publish_switches("1 0 0", "12 1 2")
     wait_for(lambda: color(1030, 364) == 0xC7C9CD)
-    assert color(650, devices_y) == 0xF4F5F6 and color(940, first_y) == 0xFFFFFF
-    click(730, devices_y)  # Front controller.
+    assert pair_color() == 0xF4F5F6 and color(940, first_y) == 0xFFFFFF
+    click(pair_x, devices_y)  # Front controller.
     rows.append((first, iap | active, "Alice"))
     publish(False)
     publish_switches("1 0 0", "12 2 2", va_block=1)
     wait_for(lambda: status_dot(first_y) == 0x18A058)
     wait_for(lambda: advanced_track(1) == 0x21B667)
-    assert color(650, devices_y) == 0xF4F5F6
-    click(730, devices_y)  # Projecting.
+    assert pair_color() == 0xF4F5F6
+    click(pair_x, devices_y)  # Projecting.
     rows.clear()
     publish(False)
-    wait_for(lambda: color(650, devices_y) == 0x117440)
+    wait_for(lambda: pair_color() == 0x117440)
     assert color(940, first_y) == 0xFFFFFF  # Ignore unsolicited results.
     pairing.unlink()
     discover()
@@ -385,7 +393,11 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     root_pointer(win, 5, 1000, first_y + offset, left)  # Don't pair the new first row.
     snapshot("pairing", adapter, found)
     wait_for(lambda: name_pixels() == alice)
-    click(1076, devices_y)
+    click(next_x, devices_y)
+    wait_for(lambda: color(940, second_y) == 0xF4F5F6)
+    click(previous_x, devices_y)
+    wait_for(lambda: color(940, second_y) == 0xE5F5EB)
+    click(next_x, devices_y)
     wait_for(lambda: color(940, second_y) == 0xF4F5F6)
     assert advanced_track(1) == 0xF4F5F6
     click(1030, advanced_y(1))  # Search results have no advanced section.
@@ -396,7 +408,7 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     snapshot("pairing", adapter, [(last, connecting, "Alice's phone")], False)
     wait_for(lambda: name_pixels() != alice and status_dot(first_y) == 0xD58A15)
     pairing.unlink()
-    wait_for(lambda: color(650, devices_y) == 0x117440)
+    wait_for(lambda: pair_color() == 0x117440)
     assert advanced_track() == 0x21B667
     assert not select.select([daemon], [], [], 0)[0]
 
@@ -404,7 +416,7 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     snapshot("pairing", adapter, found)
     wait_for(lambda: color(940, first_y) == 0xE5F5EB)
     snapshot("pairing", adapter, [], False)
-    wait_for(lambda: color(940, first_y) == 0xFFFFFF and color(650, devices_y) == 0xEDEEF0)
+    wait_for(lambda: color(940, first_y) == 0xFFFFFF and pair_color() == 0xEDEEF0)
     click(86, 66)
     assert daemon.recv(128) == f"cancel {adapter}\n".encode()
     pairing.unlink()
@@ -423,7 +435,7 @@ def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switche
     assert daemon.recv(128) == f"cancel {adapter}\n".encode()
     assert daemon.recv(128) == b"bluetooth off\n"
     publish_switches("0 0 0", "12 2 2")
-    wait_for(lambda: color(650, devices_y) == 0xF4F5F6 and color(940, first_y) == 0xFFFFFF)
+    wait_for(lambda: pair_color() == 0xF4F5F6 and color(940, first_y) == 0xFFFFFF)
     print("OK: rear Bluetooth search, explicit pairing, stale taps, return and controller changes")
 
 
@@ -839,6 +851,143 @@ def check_settings(mode, name, height):
             print("OK: rootd runtime settings, independent pending state, failed and external changes")
         x11.XFreePixmap(display, pixmap)
     print(f"OK: {name} settings, independent switches, cancellation, frame and touch isolation")
+
+
+def check_restore_settings():
+    root = x11.XDefaultRootWindow(display)
+    restore = x11.XInternAtom(display, b"_ALLPLAY_RESTORE_V1", False)
+    layout = x11.XInternAtom(display, b"_ALLPLAY_LAYOUT_V1", False)
+    cardinal = 6
+    on, off = 0x21B667, 0xC7C9CD
+    enabled, disabled = 0xE5F5EB, 0xEDEEF0
+    # Centers measured from the bottom of the fully scrolled page.
+    switch, minus, plus = (1030, 134), (850, 54), (1030, 54)
+
+    def publish(atom, *values):
+        data = (c.c_ulong * len(values))(*values)
+        x11.XChangeProperty(display, root, atom, cardinal, 32, 0, data, len(values))
+        x11.XSync(display, False)
+
+    def preferences():
+        kind, fmt, n, extra = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong()
+        buf = c.c_void_p()
+        assert x11.XGetWindowProperty(display, root, restore, 0, 2, False, cardinal,
+                                      c.byref(kind), c.byref(fmt), c.byref(n),
+                                      c.byref(extra), c.byref(buf)) == 0
+        if buf:
+            try:
+                assert (kind.value, fmt.value, n.value, extra.value) == (cardinal, 32, 2, 0)
+                return tuple((c.c_ulong * 2).from_address(buf.value))
+            finally:
+                x11.XFree(buf)
+
+    @contextmanager
+    def settings(wide=False, check_drag=False):
+        width, height, flags = (1920, 1040, 5) if wide else (1180, 1020, 1)
+        publish(layout, width, height, flags)
+        with viewer("--qtcar-native", "--offscreen", "--layout", "--size", "1180x1020",
+                    "--host-rect", "1180x1020+0+0", raw="1180x1020", name="AllPlayView") as (p, win):
+            # The viewer maps at 1180x1020 before reading the native layout.
+            # Naming the pixmap before the resize would pin the old surface.
+            expect(p, "layout 1180 0", f"viewport {width} {height}")
+
+            def resized():
+                g = geometry(win)
+                return g["WIDTH"] == width and g["HEIGHT"] == height and g["X"]
+
+            left = wait_for(resized)
+            composite.XCompositeRedirectWindow(display, win, 0)
+            pixmap = composite.XCompositeNameWindowPixmap(display, win)
+            x11.XSync(display, False)
+            try:
+                data = (width.to_bytes(4, "little") +
+                        b"\x33\x22\x11\x00" * (width * (1080 if wide else 1020)))
+                assert p.stdin.write(data) == len(data)
+                assert next_event(p).startswith(b"surface ")
+                wait_for(lambda: pixel(pixmap, width // 2, height // 2) == 0x112233)
+                root_click(win, 56, 840 if wide else 837, left)
+                x, y = (width - 1180) // 2, (height - 940) // 2
+
+                def tap(control):
+                    root_click(win, x + control[0], height - control[1], left)
+
+                def color(control):
+                    cx, cy = x + control[0], height - control[1]
+                    if control == switch:
+                        return pixel(pixmap, cx, cy + 18)
+                    return pixel(pixmap, cx + 12, cy + 12)
+
+                def drag(cx, start, end, back=False):
+                    root_pointer(win, 4, x + cx, start, left)
+                    root_pointer(win, 6, x + cx, end, left)
+                    if back:
+                        root_pointer(win, 6, x + cx, start, left)
+                    root_pointer(win, 5, x + cx, start if back else end, left)
+
+                def bottom():
+                    wait_for(lambda: pixel(pixmap, x + 1030, y + 250) == off and
+                             pixel(pixmap, x + 1030, y + 364) == off)
+                    drag(1030, y + 246, y + 46)  # Begin over Bluetooth.
+                    wait_for(lambda: color(switch) in (on, off) and color(plus) in (enabled, disabled))
+
+                bottom()
+                if check_drag:
+                    # A short scroll returning to the pressed control is not a tap.
+                    for cx, margin in (switch, minus, plus):
+                        start = height - margin
+                        drag(cx, start, start + 30, back=True)
+                    drag(switch[0], height - switch[1], height - 4)
+                    bottom()  # Also proves the Bluetooth switch stayed off.
+                    assert preferences() is None
+                yield tap, color
+                if check_drag:
+                    root_click(win, x + 86, y + 66, left)
+                    wait_for(lambda: pixel(pixmap, 590, 510) == 0x112233)
+                    root_click(win, 590, 510, left)
+                    expect(p, "down 590 510", "up 590 510")
+            finally:
+                x11.XFreePixmap(display, pixmap)
+
+    try:
+        x11.XDeleteProperty(display, root, restore)
+        with settings(check_drag=True) as (tap, color):
+            assert color(switch) == on and preferences() is None
+            tap(switch)
+            wait_for(lambda: color(switch) == off)
+            assert preferences() == (0, 5)
+            for _ in range(5):  # One extra tap at the lower limit.
+                tap(minus)
+            tap(switch)
+            wait_for(lambda: color(switch) == on)
+            assert color(minus) == disabled and color(plus) == enabled
+            assert preferences() == (1, 1)
+        # Replacing the viewer while full screen must restore both values.
+        with settings(wide=True) as (tap, color):
+            assert color(switch) == on and color(minus) == disabled
+            tap(plus)
+            wait_for(lambda: preferences() == (1, 2))
+            for _ in range(9):  # One extra tap at the upper limit.
+                tap(plus)
+            tap(switch)
+            wait_for(lambda: color(switch) == off)
+            assert color(minus) == enabled and color(plus) == disabled
+            assert preferences() == (0, 10)
+        with settings() as (tap, color):
+            assert color(switch) == off and color(plus) == disabled
+            tap(minus)
+            wait_for(lambda: preferences() == (0, 9))
+        for invalid in ((0,), (0, 4, 1), (2, 3), (0, 0), (0, 11)):
+            publish(restore, *invalid)
+            with settings() as (tap, color):
+                assert color(switch) == on
+                tap(switch)
+                wait_for(lambda: color(switch) == off)
+                assert preferences() == (0, 5)
+    finally:
+        x11.XDeleteProperty(display, root, restore)
+        x11.XDeleteProperty(display, root, layout)
+        x11.XSync(display, False)
+    print("OK: advanced settings scrolling, automatic restore, 1–10 second delay and viewer restart")
 
 
 def check_native_layout():
@@ -1995,6 +2144,7 @@ if __name__ == "__main__":
     check_settings("--qtcar-native", "AllPlayView", 940)
     check_settings("--qtcar-native", "AllPlayView", 1020)
     check_settings("--standalone", "AllPlayLab", 1020)
+    check_restore_settings()
     check_native_layout()
     if len(sys.argv) == 3:
         check_demo(sys.argv[2])

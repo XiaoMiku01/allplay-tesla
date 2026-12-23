@@ -131,8 +131,9 @@ public:
         startTimer(50);
     }
     ~QtCarInputs() override { setSteeringConnected(steering, false); }
+    const VehicleLink &link() const { return host; }
 };
 } // namespace
 
-void installQtCarInputs(QObject *parent) { new QtCarInputs(parent); }
+const VehicleLink &installQtCarInputs(QObject *parent) { return (new QtCarInputs(parent))->link(); }
 } // namespace allplay

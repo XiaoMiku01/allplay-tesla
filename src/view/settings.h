@@ -18,6 +18,7 @@ typedef enum {
     SETTINGS_HOTSPOT, SETTINGS_PREVIOUS, SETTINGS_NEXT,
     SETTINGS_EXPAND, SETTINGS_SHRINK, SETTINGS_DISABLED,
     SETTINGS_KEEP, SETTINGS_CONFIRM, SETTINGS_VA_BLOCK_ON, SETTINGS_VA_BLOCK_OFF,
+    SETTINGS_AUTO_RESTORE, SETTINGS_DELAY_DECREASE, SETTINGS_DELAY_INCREASE, SETTINGS_SCROLL,
     // Each row has its own press/release target.
     SETTINGS_CONNECT, SETTINGS_FORGET = SETTINGS_CONNECT + SETTINGS_ROWS,
     SETTINGS_DISCOVER = SETTINGS_FORGET + SETTINGS_ROWS, SETTINGS_CANCEL_SEARCH, SETTINGS_PAIR
@@ -29,7 +30,10 @@ typedef struct {
 } SettingsSwitch;
 
 typedef struct {
-    bool open, stats_available, show_stats, status_page;
+    bool open, native, show_stats, status_page;
+    bool auto_restore;
+    unsigned restore_seconds;
+    int scroll_y;
     SettingsSwitch bluetooth, hotspot;
     struct {
         bool available, on;
@@ -57,6 +61,7 @@ typedef struct {
 } AllPlaySettings;
 
 void settings_place(AllPlaySettings *s, bool native, int w, int h, int video_x, int video_y, int video_h);
+bool settings_scroll(AllPlaySettings *s, int w, int h, int delta_pixels);
 SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long y);
 void settings_activate(AllPlaySettings *s, SettingsAction action);
 bool settings_refresh(AllPlaySettings *s);

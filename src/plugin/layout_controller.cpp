@@ -1,6 +1,7 @@
 // Native QtCar owns every window, popup, and foreground decision.
 #include "qtcar_window.h"
 #include "qtcar_inputs.h"
+#include "vehicle_link.h"
 #include "layout_policy.h"
 #include "driver_alerts.h"
 #include <QtCore/QBasicTimer>
@@ -11,6 +12,7 @@
 #include <QtCore/QVariant>
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include "layout_preferences.h"
 #include "qtcar_touch.h"
 #include <cstdio>
 
@@ -64,6 +66,12 @@ using namespace allplay;
 constexpr char blindSpotShowing[] = "GUI_blindspotCameraShowing";
 constexpr char parkAssistActive[] = "GUI_parkAssistActive";
 
+int integerValue(const char *key) {
+    const auto value = readQtCarValue(key);
+    if (value.userType() == qMetaTypeId<bool>()) return int(value.toBool());
+    return value.userType() == qMetaTypeId<int>() ? value.toInt() : -1;
+}
+
 Gear currentGear() {
     if (!VehicleUtils::isGearValid()) return Gear::Unknown;
     if (VehicleUtils::isGearReverse()) return Gear::Reverse;
@@ -95,15 +103,17 @@ class LayoutController final : public QObject {
     QRect cardFrame;
     QSize restoreSize;
     LayoutPolicy policy;
+    const VehicleLink &inputs;
     GearStripTimeout gearStrip;
     QtCarTouch touch;
     bool hadForeground = false;
     QElapsedTimer clock;
     QBasicTimer refresh;
     QSocketNotifier *requestNotifier = nullptr;
-    bool requestPending = false, applying = false, refreshAfterApply = false;
+    bool requestPending = false, preferencesChanged = false;
+    bool applying = false, refreshAfterApply = false;
     Display *d = nullptr;
-    Atom request, layout;
+    Atom request, layout, lastLayout, restoreSettings;
     QSize publishedSize;
     unsigned publishedFlags = 0;
     unsigned assistReturn = 0;
@@ -118,6 +128,22 @@ class LayoutController final : public QObject {
         }
         return appWindow()->contentRect().size();
     }
+
+    void readPreferences() {
+        preferencesChanged = false;
+        const auto settings = allplay_read_restore(d, restoreSettings);
+        policy.configureRestore(settings.enabled, settings.seconds);
+    }
+
+    // The X server outlives a QtCar restart. Keep the last width separate
+    // from the transient viewer layout and the viewer's preferences.
+    void saveLayout() {
+        const unsigned long value = unsigned(policy.savedLayout());
+        XChangeProperty(d, DefaultRootWindow(d), lastLayout, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&value), 1);
+        XFlush(d);
+    }
+
     bool bind() {
         // LoadPlugin precedes addAppView. Wait for the registered instance,
         // without attempting to discover or register the app again.
@@ -135,7 +161,14 @@ class LayoutController final : public QObject {
         }
         request = XInternAtom(d, ALLPLAY_REQUEST_ATOM, False);
         layout = XInternAtom(d, ALLPLAY_LAYOUT_ATOM, False);
+        lastLayout = XInternAtom(d, ALLPLAY_LAST_LAYOUT_ATOM, False);
+        restoreSettings = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
         XSelectInput(d, DefaultRootWindow(d), PropertyChangeMask);
+        readPreferences();
+        unsigned long saved;
+        if (allplay_read_cardinals(d, lastLayout, &saved, 1) &&
+            (saved == unsigned(Layout::Right) || saved == unsigned(Layout::Full)))
+            policy.resumeLayout(Layout(saved));
         XDeleteProperty(d, DefaultRootWindow(d), request);
         requestNotifier = new QSocketNotifier(ConnectionNumber(d), QSocketNotifier::Read, this);
         if (!observe(requestNotifier, "activated(int)", 6)) {
@@ -168,6 +201,11 @@ class LayoutController final : public QObject {
                 std::fprintf(stderr, "AllPlay: polling driver alert %s\n", key);
         }
         std::fprintf(stderr, "AllPlay: driver alert signals=%u\n", watched);
+        for (const char *key : qtcar_display::watched) {
+            auto *value = findQtCarValue(key);
+            if (!value || !observe(value, "valueChanged(DataValue*)", 2, Qt::AutoConnection))
+                std::fprintf(stderr, "AllPlay: polling display state %s\n", key);
+        }
         // The profile dropdown and climate sheet are native views, not
         // PopupView instances. Let QtCar keep their gestures and stacking.
         const bool menus = observe(center, "disclosureAreaChanged(QRect)", 7);
@@ -198,15 +236,13 @@ class LayoutController final : public QObject {
         s.active = active && active == theAppViewManager->appByName(name);
         s.settled = s.active && theAppViewManager->currentAppExpanded();
         s.otherApp = active && !s.active;
-        s.covered = !blockers.isEmpty() ||
+        s.screen = qtcar_display::state(integerValue);
+        s.connected = inputs.session() && inputs.linked();
+        s.covered = s.screen == ScreenState::Inactive || !blockers.isEmpty() ||
             (launcher && reinterpret_cast<AppLauncher *>(launcher.data())->isOpen());
         s.allowed = appWindow()->appIsAllowed();
         s.parkAssist = readQtCarValue(parkAssistActive).toBool();
-        s.driverAlert = driver_alerts::active([](const char *key) {
-            const auto value = readQtCarValue(key);
-            if (value.userType() == qMetaTypeId<bool>()) return int(value.toBool());
-            return value.userType() == qMetaTypeId<int>() ? value.toInt() : -1;
-        });
+        s.driverAlert = driver_alerts::active(integerValue);
         // The center display decides whether to accept a native request.
         // Reflect only the width actually granted to the content view.
         s.wide = contentSize().width() > 1180;
@@ -401,8 +437,9 @@ class LayoutController final : public QObject {
         while (XPending(d)) {
             XEvent ev;
             XNextEvent(d, &ev);
-            if (ev.type == PropertyNotify && ev.xproperty.window == DefaultRootWindow(d) &&
-                ev.xproperty.atom == request && ev.xproperty.state == PropertyNewValue)
+            if (ev.type != PropertyNotify || ev.xproperty.window != DefaultRootWindow(d)) continue;
+            if (ev.xproperty.atom == restoreSettings) preferencesChanged = true;
+            if (ev.xproperty.atom == request && ev.xproperty.state == PropertyNewValue)
                 requestPending = true;
         }
     }
@@ -439,7 +476,7 @@ class LayoutController final : public QObject {
             touch.cancel();
         } else if (id == 6) {
             drainNotifications();
-            if (requestPending) refreshSoon();
+            if (requestPending || preferencesChanged) refreshSoon();
         } else if (id == 7) {
             touch.cancel();
             recheckLayers = true;
@@ -561,6 +598,7 @@ class LayoutController final : public QObject {
             }
         }
         auto actions = takeRequests();
+        if (preferencesChanged) readPreferences();
         if (actions.isEmpty()) actions.append(0);
         QPointer<QObject> guard(this);
         applying = true;
@@ -576,7 +614,7 @@ class LayoutController final : public QObject {
         // A synchronous Xlib call can buffer a notification and leave the
         // socket empty, so no further activated(int) would wake us for it.
         if (XQLength(d)) drainNotifications();
-        if (refreshAfterApply || requestPending) refreshSoon();
+        if (refreshAfterApply || requestPending || preferencesChanged) refreshSoon();
         refreshAfterApply = false;
     }
 
@@ -599,7 +637,9 @@ class LayoutController final : public QObject {
             recheckLayers = false;
             if (!checkOverlayOrder()) s = state();
         }
+        const Layout previous = policy.savedLayout();
         const Action action = policy.update(s, requestCode, clock.elapsed());
+        if (previous != policy.savedLayout()) saveLayout();
         if (action == Action::Present) {
             QPointer<QObject> guard(this);
             presentContent();
@@ -637,7 +677,8 @@ public:
     LayoutController(AppWindow *app, DisplayView *content)
         : QObject(reinterpret_cast<QObject *>(content)),
           window(reinterpret_cast<QObject *>(app)),
-          contentObject(reinterpret_cast<QObject *>(content)), contentView(content) {
+          contentObject(reinterpret_cast<QObject *>(content)), contentView(content),
+          inputs(installQtCarInputs(contentObject)) {
         clock.start();
         startTimer(100);
     }
@@ -655,5 +696,4 @@ public:
 
 void installAllPlayLayout(AppWindow *window, DisplayView *content) {
     new LayoutController(window, content);
-    allplay::installQtCarInputs(reinterpret_cast<QObject *>(content));
 }

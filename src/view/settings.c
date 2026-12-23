@@ -106,26 +106,17 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     return changed || bt_changed || hotspot_changed;
 }
 
-static SettingsAction va_block_action(const AllPlaySettings *s);
-static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y);
-
-// Drawing and hit testing use the same row order and dimensions.
-static const struct {
-    SettingsAction (*action)(const AllPlaySettings *);
-    void (*draw)(cairo_t *, const AllPlaySettings *, int);
-} advanced_rows[] = {
-    {va_block_action, draw_va_block},
-};
-
 enum {
     PAGE_W = 1180, MARGIN = 64, BACK_X = 86, BACK_Y = 66,
+    HEADER_H = BACK_Y + 48,
     SWITCH_X = PAGE_W - 150, STATS_X = SWITCH_X - 178,
     FIRST_Y = 246, ROW_H = 114, DEVICES_Y = 468, LIST_Y = 518,
     DEVICE_ROW_H = 88, ADVANCED_HEADER_H = 64, ADVANCED_ROW_H = 80,
-    ADVANCED_COUNT = sizeof advanced_rows / sizeof advanced_rows[0],
-    ADVANCED_H = ADVANCED_COUNT * ADVANCED_ROW_H,
-    PAGE_H = LIST_Y + SETTINGS_ROWS * DEVICE_ROW_H + ADVANCED_HEADER_H + ADVANCED_H + 14,
-    SEARCH_X = 730, PREVIOUS_X = 900, NEXT_X = 1076,
+    DELAY_STEP = 90, DELAY_X = SWITCH_X - DELAY_STEP,
+    BOTTOM_PAD = 14,
+    PAGE_H = LIST_Y + SETTINGS_ROWS * DEVICE_ROW_H + ADVANCED_HEADER_H + ADVANCED_ROW_H + BOTTOM_PAD,
+    SEARCH_W = 200, SEARCH_X = PAGE_W - MARGIN - SEARCH_W/2,
+    NEXT_X = SEARCH_X - SEARCH_W/2 - 64, PREVIOUS_X = NEXT_X - 176,
     CONNECT_X = 800, FORGET_X = 1000, KEEP_X = 420, CONFIRM_X = 760, CONFIRM_Y = PAGE_H/2 + 100,
     GEAR_SIZE = 88, GEAR_MARGIN = 24, RAIL_W = 80, RAIL_STEP = 88,
     STRIP_H = 80, STRIP_STEP = 172
@@ -159,6 +150,30 @@ static int device_rows(const AllPlaySettings *s) {
 
 static int advanced_top(const AllPlaySettings *s) {
     return LIST_Y + device_rows(s) * DEVICE_ROW_H + ADVANCED_HEADER_H;
+}
+
+static int advanced_height(const AllPlaySettings *s) {
+    return ADVANCED_ROW_H * (s->native ? 3 : 1);
+}
+
+// The original settings page defines the initial scale and top inset.
+// New rows extend below it without shrinking controls on a short display.
+static int scroll_limit(const AllPlaySettings *s, int w, int h) {
+    if (!s->open || !s->native || searching(s)) return 0;
+    double scale = page_scale(w, h);
+    int bottom = advanced_top(s) + advanced_height(s) + BOTTOM_PAD;
+    double overflow = (h - PAGE_H * scale) / 2 + bottom * scale - h;
+    return overflow > 0 ? (int)(overflow + .5) : 0;
+}
+
+bool settings_scroll(AllPlaySettings *s, int w, int h, int delta_pixels) {
+    if (s->confirm_id[0] && delta_pixels) return false;
+    int limit = scroll_limit(s, w, h);
+    long long target = (long long)s->scroll_y + delta_pixels;
+    int offset = target < 0 ? 0 : target > limit ? limit : (int)target;
+    if (offset == s->scroll_y) return false;
+    s->scroll_y = offset;
+    return true;
 }
 
 static bool can_discover(const AllPlaySettings *s) {
@@ -293,8 +308,10 @@ static void device_request(AllPlaySettings *s, const PairedDevice *d, bool forge
 // phone image stays intact even when the controls sit on the left dock.
 void settings_place(AllPlaySettings *s, bool native, int w, int h,
                     int video_x, int video_y, int video_h) {
-    // The preview and legacy QEMU pipes cannot distinguish video from heartbeats.
-    s->stats_available = native;
+    // Layout restoration and video timing are only available in native QtCar.
+    s->native = native;
+    // Resizing and list changes can both shorten the visible page.
+    settings_scroll(s, w, h, 0);
     if (!native) {
         s->bar = (SettingsBar){w - GEAR_MARGIN - GEAR_SIZE, h - GEAR_MARGIN - GEAR_SIZE,
                                GEAR_SIZE, GEAR_SIZE, SETTINGS_CORNER};
@@ -328,6 +345,17 @@ static SettingsAction va_block_action(const AllPlaySettings *s) {
     return s->va_block.on ? SETTINGS_VA_BLOCK_OFF : SETTINGS_VA_BLOCK_ON;
 }
 
+static SettingsAction advanced_action(const AllPlaySettings *s, double x, double y) {
+    if (y < ADVANCED_ROW_H) return va_block_action(s);
+    if (y < 2 * ADVANCED_ROW_H) return SETTINGS_AUTO_RESTORE;
+    x -= DELAY_X;
+    if (x >= -3*DELAY_STEP/2 && x < -DELAY_STEP/2 && s->restore_seconds > ALLPLAY_RESTORE_MIN_SECONDS)
+        return SETTINGS_DELAY_DECREASE;
+    if (x >= DELAY_STEP/2 && x < 3*DELAY_STEP/2 && s->restore_seconds < ALLPLAY_RESTORE_MAX_SECONDS)
+        return SETTINGS_DELAY_INCREASE;
+    return SETTINGS_DISABLED;
+}
+
 SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long y) {
     if (!s->open) {
         const SettingsBar *bar = &s->bar;
@@ -353,26 +381,27 @@ SettingsAction settings_hit(const AllPlaySettings *s, int w, int h, long x, long
         }
         return SETTINGS_DISABLED;
     }
-    if (py >= BACK_Y-48 && py < BACK_Y+48) {
+    if (py >= BACK_Y-48 && py < HEADER_H) {
         if (px >= BACK_X-48 && px < BACK_X+48)
             return searching(s) ? SETTINGS_CANCEL_SEARCH : SETTINGS_BACK;
-        if (s->stats_available && px >= STATS_X-24 && px < PAGE_W-MARGIN) return SETTINGS_STATS;
+        if (s->native && px >= STATS_X-24 && px < PAGE_W-MARGIN) return SETTINGS_STATS;
     }
-    if (px < MARGIN || px >= PAGE_W - MARGIN) return SETTINGS_NONE;
+    if (py < HEADER_H || px < MARGIN || px >= PAGE_W - MARGIN) return SETTINGS_NONE;
+    py += s->scroll_y / scale;
     if (!searching(s)) {
         double y_in_group = py - advanced_top(s);
-        if (y_in_group >= 0 && y_in_group < ADVANCED_H)
-            return advanced_rows[(int)y_in_group / ADVANCED_ROW_H].action(s);
+        if (y_in_group >= 0 && y_in_group < advanced_height(s))
+            return advanced_action(s, px, y_in_group);
     }
     if (py >= FIRST_Y - ROW_H/2 && py < FIRST_Y + ROW_H/2) return SETTINGS_BLUETOOTH;
     if (py >= FIRST_Y + ROW_H/2 && py < FIRST_Y + 3*ROW_H/2) return SETTINGS_HOTSPOT;
     if (py >= DEVICES_Y - 40 && py < DEVICES_Y + 40) {
-        if (px >= SEARCH_X-110 && px < SEARCH_X+110) {
+        if (px >= SEARCH_X-SEARCH_W/2-10 && px < SEARCH_X+SEARCH_W/2+10) {
             if (searching(s)) return SETTINGS_CANCEL_SEARCH;
             if (can_discover(s)) return SETTINGS_DISCOVER;
         }
         if (s->page && px >= PREVIOUS_X-40 && px < PREVIOUS_X+40) return SETTINGS_PREVIOUS;
-        if (s->page + 1 < pages(s) && px >= NEXT_X-40) return SETTINGS_NEXT;
+        if (s->page + 1 < pages(s) && px >= NEXT_X-40 && px < NEXT_X+40) return SETTINGS_NEXT;
     }
     if (py >= LIST_Y && py < LIST_Y + device_rows(s) * DEVICE_ROW_H) {
         int row = (int)(py - LIST_Y) / DEVICE_ROW_H;
@@ -403,6 +432,7 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         if (action == SETTINGS_DISCOVER) {
             if (searching(s)) return;
             if (ask_allplay_rootd("discover", s->devices.adapter)) {
+                s->scroll_y = 0;
                 strcpy(s->search.phones.adapter, s->devices.adapter);
                 s->search.hci = s->radios.hci;
                 s->search.wait_until = now_ms() + 5000;
@@ -444,10 +474,12 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         s->confirm_id[0] = 0;
         s->notice = NULL;
         s->page = 0;
+        s->scroll_y = 0;
         s->open = true;
         break;
     case SETTINGS_CANCEL_SEARCH: end_search(s, true); break;
     case SETTINGS_BACK:
+        s->scroll_y = 0;
         if (searching(s)) end_search(s, true);
         else s->open = false;
         break;
@@ -458,6 +490,16 @@ void settings_activate(AllPlaySettings *s, SettingsAction action) {
         break;
     case SETTINGS_HOTSPOT:
         toggle(&s->hotspot, "hotspot");
+        break;
+    case SETTINGS_AUTO_RESTORE:
+    case SETTINGS_DELAY_DECREASE:
+    case SETTINGS_DELAY_INCREASE:
+        if (!s->native || !s->open || searching(s) || s->confirm_id[0]) break;
+        if (action == SETTINGS_AUTO_RESTORE) s->auto_restore = !s->auto_restore;
+        if (action == SETTINGS_DELAY_DECREASE && s->restore_seconds > ALLPLAY_RESTORE_MIN_SECONDS)
+            --s->restore_seconds;
+        if (action == SETTINGS_DELAY_INCREASE && s->restore_seconds < ALLPLAY_RESTORE_MAX_SECONDS)
+            ++s->restore_seconds;
         break;
     case SETTINGS_VA_BLOCK_ON:
     case SETTINGS_VA_BLOCK_OFF: {
@@ -796,7 +838,7 @@ static void confirm_forget(cairo_t *c, const PairedDevice *d) {
     button(c, CONFIRM_X, CONFIRM_Y, 306, 80, "确认取消配对", 0xc83535, 0xffffff, true);
 }
 
-static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
+static void begin_advanced_icon(cairo_t *c, int y) {
     cairo_save(c);
     cairo_translate(c, 128, y);
     color(c, PAGE_BG);
@@ -804,6 +846,10 @@ static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
     cairo_fill(c);
     color(c, ICON);
     cairo_set_line_width(c, 3);
+}
+
+static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
+    begin_advanced_icon(c, y);
     cairo_move_to(c, 0, -18);
     cairo_line_to(c, 15, -12);
     cairo_curve_to(c, 15, 3, 14, 11, 0, 19);
@@ -826,17 +872,65 @@ static void draw_va_block(cairo_t *c, const AllPlaySettings *s, int y) {
     draw_switch(c, y, s->va_block.on);
 }
 
+static void draw_auto_restore(cairo_t *c, const AllPlaySettings *s, int y) {
+    begin_advanced_icon(c, y);
+    carplay_rounded(c, 0, 0, 38, 30, 5);
+    cairo_stroke(c);
+    cairo_move_to(c, -4, -8);
+    cairo_line_to(c, 8, 0);
+    cairo_line_to(c, -4, 8);
+    cairo_close_path(c);
+    cairo_fill(c);
+    cairo_restore(c);
+    label(c, "上车自动恢复窗口", 188, y, 30, true, INK);
+    draw_switch(c, y, s->auto_restore);
+}
+
+static void delay_button(cairo_t *c, int x, int y, bool plus, bool enabled) {
+    disc(c, x, y, 32, enabled ? 0xe5f5eb : SUBTLE);
+    color(c, enabled ? 0x117440 : MUTED);
+    cairo_set_line_width(c, 3.5);
+    cairo_move_to(c, x-12, y);
+    cairo_line_to(c, x+12, y);
+    if (plus) {
+        cairo_move_to(c, x, y-12);
+        cairo_line_to(c, x, y+12);
+    }
+    cairo_stroke(c);
+}
+
+static void draw_restore_delay(cairo_t *c, const AllPlaySettings *s, int y) {
+    begin_advanced_icon(c, y);
+    cairo_arc(c, 0, 0, 18, 0, tau);
+    cairo_stroke(c);
+    cairo_move_to(c, 0, -10);
+    cairo_line_to(c, 0, 0);
+    cairo_line_to(c, 8, 5);
+    cairo_stroke(c);
+    cairo_restore(c);
+    label(c, "恢复全屏延时", 188, y, 30, true, INK);
+    delay_button(c, DELAY_X-DELAY_STEP, y, false, s->restore_seconds > ALLPLAY_RESTORE_MIN_SECONDS);
+    delay_button(c, DELAY_X+DELAY_STEP, y, true, s->restore_seconds < ALLPLAY_RESTORE_MAX_SECONDS);
+    char seconds[24];
+    snprintf(seconds, sizeof seconds, "%u 秒", s->restore_seconds);
+    color(c, INK);
+    carplay_label(c, seconds, DELAY_X, y, 28, true);
+}
+
 static void advanced_settings(cairo_t *c, const AllPlaySettings *s) {
-    int top = advanced_top(s);
+    int top = advanced_top(s), height = advanced_height(s);
     label(c, "高级功能", MARGIN, top - ADVANCED_HEADER_H/2, 26, true, SECTION);
     color(c, SURFACE);
-    carplay_rounded(c, PAGE_W/2, top + ADVANCED_H/2, PAGE_W - 2*MARGIN, ADVANCED_H, 28);
+    carplay_rounded(c, PAGE_W/2, top + height/2, PAGE_W - 2*MARGIN, height, 28);
     cairo_fill(c);
-    for (int i = 0; i < ADVANCED_COUNT; ++i) {
-        int y = top + i * ADVANCED_ROW_H;
-        if (i) divider(c, y);
-        advanced_rows[i].draw(c, s, y + ADVANCED_ROW_H/2);
-    }
+    draw_va_block(c, s, top + ADVANCED_ROW_H/2);
+    if (!s->native) return;
+    top += ADVANCED_ROW_H;
+    divider(c, top);
+    draw_auto_restore(c, s, top + ADVANCED_ROW_H/2);
+    top += ADVANCED_ROW_H;
+    divider(c, top);
+    draw_restore_delay(c, s, top + ADVANCED_ROW_H/2);
 }
 
 static void devices(cairo_t *c, const AllPlaySettings *s) {
@@ -848,7 +942,7 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
     const char *hint = s->notice;
     if (scan) {
         if (!hint) hint = waiting ? "等待 iPhone 确认" : failed ? "请返回后重试" : "搜索最长约 90 秒";
-        button(c, SEARCH_X, DEVICES_Y, 200, 60, waiting || failed ? "返回列表" : "取消搜索",
+        button(c, SEARCH_X, DEVICES_Y, SEARCH_W, 60, waiting || failed ? "返回列表" : "取消搜索",
                SUBTLE, INK, true);
         color(c, SECONDARY);
         carplay_label(c, waiting ? "请在 iPhone 上确认配对并允许 CarPlay。返回列表不会取消已发起的配对。" :
@@ -856,7 +950,7 @@ static void devices(cairo_t *c, const AllPlaySettings *s) {
                       PAGE_W/2, PAGE_H-40, 22, false);
     } else {
         if (can_discover(s))
-            button(c, SEARCH_X, DEVICES_Y, 200, 60, "配对新手机", 0x117440, SURFACE, true);
+            button(c, SEARCH_X, DEVICES_Y, SEARCH_W, 60, "配对新手机", 0x117440, SURFACE, true);
         if (!hint && list->count && (!s->bluetooth.on || !s->hotspot.on))
             hint = "请打开蓝牙和热点后连接";
         else if (!hint && list->count && !list->ready)
@@ -936,10 +1030,16 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
     arrow(c, BACK_X - 1, BACK_Y, -12, true);
     label(c, "AllPlay 设置", 146, BACK_Y, 38, true, INK);
     label(c, "版本 " ALLPLAY_VERSION, 420, BACK_Y, 20, false, MUTED);
-    if (s->stats_available) {
+    if (s->native) {
         label(c, "调试信息", STATS_X, BACK_Y, 26, true, SECTION);
         draw_switch(c, BACK_Y, s->show_stats);
     }
+    // Keep navigation and confirmation fixed while the list moves beneath.
+    double body = (h / scale + PAGE_H) / 2 - HEADER_H;
+    cairo_save(c);
+    cairo_rectangle(c, 0, HEADER_H, PAGE_W, body);
+    cairo_clip(c);
+    cairo_translate(c, 0, -s->scroll_y / scale);
     label(c, "无线连接", MARGIN, 143, 26, true, SECTION);
     color(c, SURFACE);
     carplay_rounded(c, PAGE_W/2, FIRST_Y + ROW_H/2, PAGE_W - 2*MARGIN, 2*ROW_H, 28);
@@ -949,6 +1049,16 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
     wireless_row(c, false, s);
     devices(c, s);
     if (!searching(s)) advanced_settings(c, s);
+    cairo_restore(c);
+    int limit = scroll_limit(s, w, h);
+    if (limit) {
+        double track = body - 32;
+        double thumb = track * body / (body + limit / scale);
+        double top = HEADER_H + 16 + (track - thumb) * s->scroll_y / limit;
+        color(c, 0xc7c9cd);
+        carplay_rounded(c, PAGE_W - MARGIN/2, top + thumb/2, 6, thumb, 3);
+        cairo_fill(c);
+    }
     const PairedDevice *d = confirmation(s);
     if (d) confirm_forget(c, d);
 }
