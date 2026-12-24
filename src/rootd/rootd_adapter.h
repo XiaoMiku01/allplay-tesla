@@ -17,14 +17,16 @@ bool rootd_adapter_stack_is(const char *expected);
 typedef enum { RADIO_UNKNOWN = -1, RADIO_UNUSABLE, RADIO_CLASSIC, RADIO_VIRTUAL } RadioKind;
 typedef RadioKind (*AdapterProbe)(const AllplayAdapter *adapter);
 
-// ADAPTER_UNKNOWN selects automatically. A required seat must also match
-// the native stack address. Return 1 for a selection, 0 for no eligible
-// BR/EDR controller and -1 if the inventory or a probe could not be verified.
+// ADAPTER_UNKNOWN prefers the front unless it just failed setup. A required
+// seat must also match the native stack address. The optional try_front flag
+// allows the caller to consider a guarded handover before using a fallback.
+// Return 1 for a selection, 0 for no eligible BR/EDR controller and -1 if
+// the inventory or a probe could not be verified.
 int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints,
                          AdapterProbe probe, AdapterRole required, const char *avoid_address,
-                         AllplayAdapter *out);
+                         AllplayAdapter *out, bool *try_front);
 int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *avoid_address,
-                       AllplayAdapter *out);
+                       AllplayAdapter *out, bool *try_front);
 // 1 = same controller, 0 = absent/replaced, -1 = temporarily unavailable.
 int rootd_adapter_live(DBusConnection *bus, const AllplayAdapter *adapter);
 typedef struct {

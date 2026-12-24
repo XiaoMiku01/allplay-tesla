@@ -390,8 +390,10 @@ static int adapter_properties(DBusMessageIter interfaces, AllplayAdapter *a, boo
 }
 
 int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints, AdapterProbe probe,
-                         AdapterRole required, const char *avoid_address, AllplayAdapter *out) {
+                         AdapterRole required, const char *avoid_address, AllplayAdapter *out,
+                         bool *try_front) {
     *out = (AllplayAdapter){0};
+    if (try_front) *try_front = false;
     if (!objects || dbus_message_get_type(objects) != DBUS_MESSAGE_TYPE_METHOD_RETURN ||
         !dbus_message_has_signature(objects, "a{oa{sa{sv}}}")) return -1;
     const char *owner = dbus_message_get_sender(objects);
@@ -442,20 +444,22 @@ int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints, Adapte
             paired = true;
             if (flags & DEVICE_CONNECTED) connected = true;
         }
-        // Keep existing phone links and the physical-radio preference (some
-        // virtual TCUs report BR/EDR but fail inquiry). For a new pairing on
-        // equivalent radios prefer a front stack confirmed by its address.
-        int seat = a.role == ADAPTER_REAR ? 2 : a.role == ADAPTER_FRONT ? 1 : 0;
-        if (!paired && powered && a.role == ADAPTER_FRONT && hints->front_address[0]) seat = 3;
+        // Only a recent setup failure outranks the front, including a virtual
+        // TCU. Phone history and transport still order the fallback candidates.
         int rank = 64 * (!avoid_address || strcmp(avoid_address, a.address) != 0) +
-                   32 * connected + 16 * (kind == RADIO_CLASSIC) + 8 * paired + 2 * seat + powered;
+                   32 * (a.role == ADAPTER_FRONT) + 16 * connected + 8 * (kind == RADIO_CLASSIC) +
+                   4 * paired + 2 * (a.role == ADAPTER_REAR) + powered;
         if (rank > best || (rank == best && a.index < out->index)) {
             *out = a;
             best = rank;
         }
     }
-    if (best >= 0 && !uncertain && hints->front_address[0] && !front_listed)
+    if (best >= 0 && !uncertain && hints->front_address[0] && !front_listed) {
         fputs("allplay-rootd: native front Bluetooth address has no matching BlueZ Adapter1\n", stderr);
+        if (try_front && required == ADAPTER_UNKNOWN && !hints->front[0] &&
+            (!avoid_address || strcmp(avoid_address, hints->front_address)))
+            *try_front = true;
+    }
     return best >= 0 ? 1 : uncertain ? -1 : 0;
 }
 
@@ -544,8 +548,9 @@ bool rootd_adapter_stack_is(const char *expected) {
 }
 
 int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *avoid_address,
-                       AllplayAdapter *out) {
+                       AllplayAdapter *out, bool *try_front) {
     *out = (AllplayAdapter){0};
+    if (try_front) *try_front = false;
     if (!bus) return -1;
     AdapterHints hints = {0};
     role_marker("/var/run/btd/bt-front", hints.front);
@@ -569,7 +574,8 @@ int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *av
                   dbus_error_has_name(&error, DBUS_ERROR_NAME_HAS_NO_OWNER);
     dbus_error_free(&error);
     if (!objects) return absent && !hints.front[0] && !hints.rear[0] ? 0 : -1;
-    int result = rootd_adapter_choose(objects, &hints, probe_controller, required, avoid_address, out);
+    int result = rootd_adapter_choose(objects, &hints, probe_controller, required, avoid_address,
+                                      out, try_front);
     dbus_message_unref(objects);
     return result;
 }

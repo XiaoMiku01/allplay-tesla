@@ -399,7 +399,7 @@ static int check_bluetooth(bool check_patch) {
     if (!dbus_threads_init_default() || !ensure_bus()) return check_patch ? 2 : 3;
     AllplayAdapter candidate;
     int result = rootd_adapter_find(bus, check_patch ? ADAPTER_FRONT : required_adapter,
-                                    NULL, &candidate);
+                                    NULL, &candidate, NULL);
     if (result == 1 && rootd_adapter_live(bus, &candidate) != 1) result = -1;
     FrontPatch patch = {0};
     FrontFirmware status = FRONT_FW_UNKNOWN;
@@ -822,7 +822,7 @@ static void front_bt_recover_store(void) {
         logmsg("front Bluetooth: interrupted pairing store restore conflicted, preserving files");
 }
 
-// Called only after a selection attempt found no eligible BlueZ controller.
+// Called only while enabling Bluetooth. Return true to refresh the inventory.
 // Keep Synergy in charge once the front recovery budget is exhausted.
 static bool front_bt_maybe_switch(void) {
     if (front_guard.fallback || required_adapter == ADAPTER_REAR) return false;
@@ -874,10 +874,19 @@ static bool front_bt_maybe_switch(void) {
     return true;
 }
 
+static int find_adapter(AllplayAdapter *next, bool *try_front) {
+    AdapterRole target = rootd_front_target(&front_guard, required_adapter);
+    return rootd_adapter_find(ensure_bus() ? bus : NULL, target, failed_adapter, next, try_front);
+}
+
 static bool select_adapter(void) {
     AllplayAdapter next;
-    AdapterRole target = rootd_front_target(&front_guard, required_adapter);
-    int result = rootd_adapter_find(ensure_bus() ? bus : NULL, target, failed_adapter, &next);
+    bool try_front;
+    int result = find_adapter(&next, &try_front);
+    // A rear BlueZ controller can coexist with a native-only front stack.
+    // Keep the fallback if handover is unavailable. Never switch while off.
+    if (bt_state == BT_STARTING && (result == 0 || try_front) && front_bt_maybe_switch())
+        result = find_adapter(&next, NULL);
     if (result != 1) {
         if (adapter.path[0]) forget_adapter();
         radios.hci = result == 0 ? HCI_MISSING : HCI_UNKNOWN;
@@ -928,10 +937,7 @@ static bool bluetooth_enable(void) {
     }
     if (bt_state != BT_PREPARED) {
         bt_state = BT_STARTING;
-        bool selected = select_adapter();
-        if (!selected && radios.hci == HCI_MISSING && front_bt_maybe_switch())
-            selected = select_adapter();
-        if (!selected) {
+        if (!select_adapter()) {
             if (front_guard.fallback && radios.hci == HCI_MISSING) {
                 pause_bluetooth();
                 return false;

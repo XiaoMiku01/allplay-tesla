@@ -83,7 +83,7 @@ void add(Container &objects, const Radio &radio) {
 
 int expect(const AdapterHints &hints, std::initializer_list<Radio> radios,
            const Radio *want = nullptr, AdapterRole role = ADAPTER_UNKNOWN, const char *avoid = nullptr,
-           AdapterRole required = ADAPTER_UNKNOWN) {
+           AdapterRole required = ADAPTER_UNKNOWN, bool tryFront = false) {
     DBusMessage *reply = dbus_message_new(DBUS_MESSAGE_TYPE_METHOD_RETURN);
     assert(reply && dbus_message_set_sender(reply, owner));
     DBusMessageIter args;
@@ -93,8 +93,10 @@ int expect(const AdapterHints &hints, std::initializer_list<Radio> radios,
         for (const auto &radio : radios) add(objects, radio);
     }
     AllplayAdapter out{};
-    int result = rootd_adapter_choose(reply, &hints, probe, required, avoid, &out);
+    bool handover = !tryFront;
+    int result = rootd_adapter_choose(reply, &hints, probe, required, avoid, &out, &handover);
     dbus_message_unref(reply);
+    assert(handover == tryFront);
     assert((result == 1) == (want != nullptr));
     if (!want) {
         assert(!*out.path && !*out.address && !*out.owner);
@@ -235,15 +237,17 @@ int main() {
     testUuid();
     AdapterHints hints{"hci1", "hci12", {}, {}, false, false};
     const Radio front{"hci1", frontMac}, rear{"hci12", rearMac}, other{"hci0", otherMac};
-    expect(hints, {front, rear}, &rear, ADAPTER_REAR);
-    expect({"hci12", "hci1", {}, {}, false, false}, {rear, front}, &front, ADAPTER_REAR);
+    const Radio rearLive{"hci12", rearMac, Connected};
+    // Udev alone can identify the front in auto mode, regardless of HCI numbering.
+    expect(hints, {front, rear}, &front, ADAPTER_FRONT);
+    expect({"hci12", "hci1", {}, {}, false, false}, {front, rear}, &rear, ADAPTER_FRONT);
     assert(expect({"hci12", "hci12", {}, {}, false, false}, {rear}) == -1); // Conflicting role markers.
-    expect(hints, {other, front}, &front, ADAPTER_FRONT);
+    expect(hints, {{"hci0", otherMac, Connected}, front}, &front, ADAPTER_FRONT);
     expect({}, {other}, &other);
     AdapterHints bcm{"hci0", "hci12", {}, {}, true, false};
     std::strcpy(bcm.front_address, frontMac);
     const Radio onboard{"hci0", frontMac};
-    expect(bcm, {onboard}, &onboard, ADAPTER_FRONT);
+    expect(bcm, {onboard, rearLive}, &onboard, ADAPTER_FRONT);
     expect(bcm, {onboard}, &onboard, ADAPTER_FRONT, nullptr, ADAPTER_FRONT);
     assert(expect(bcm, {onboard, rear}, nullptr, ADAPTER_UNKNOWN, nullptr, ADAPTER_REAR) == -1);
     std::strcpy(bcm.rear_address, rearMac);
@@ -255,38 +259,50 @@ int main() {
     qca.front_direct_qca = true;
     assert(expect(qca, {front}) == -1);
     qca.front_bcm = false;
-    expect(qca, {front}, &front, ADAPTER_FRONT);
+    expect(qca, {rearLive, front}, &front, ADAPTER_FRONT);
     expect(qca, {front, rear}, &rear, ADAPTER_REAR, nullptr, ADAPTER_REAR);
     AdapterHints byAddress{};
     std::strcpy(byAddress.front_address, frontMac);
     std::strcpy(byAddress.rear_address, rearMac);
     expect(byAddress, {rear, front}, &front, ADAPTER_FRONT);
     expect(byAddress, {front, rear}, &front, ADAPTER_FRONT);
-    expect(byAddress, {{"hci1", frontMac, None, false}, rear}, &rear, ADAPTER_REAR);
-    expect(byAddress, {front, rear}, &rear, ADAPTER_REAR, frontMac);
-    expect(byAddress, {front, {"hci12", rearMac, Paired}}, &rear, ADAPTER_REAR);
-    expect(byAddress, {{"hci1", frontMac, Paired}, {"hci12", rearMac, Paired}}, &rear, ADAPTER_REAR);
+    expect(byAddress, {{"hci1", frontMac, None, false}, rearLive}, &front, ADAPTER_FRONT);
+    expect(byAddress, {front, {"hci12", rearMac, Paired}}, &front, ADAPTER_FRONT);
+    expect(byAddress, {{"hci1", frontMac, Paired}, {"hci12", rearMac, Paired}}, &front, ADAPTER_FRONT);
     std::strcpy(hints.rear_address, otherMac);
     expect(hints, {rear, front}, &front, ADAPTER_FRONT); // Stale rear marker.
     std::strcpy(hints.rear_address, rearMac);
 
-    Radio paired{"hci1", frontMac, Paired}, live{"hci1", frontMac, Connected};
-    expect(hints, {rear, paired}, &front, ADAPTER_FRONT);
-    expect(hints, {live, {"hci12", rearMac, Paired}}, &front, ADAPTER_FRONT);
-    for (Phone phone : {Blocked, Unpaired, OtherService})
-        expect(hints, {{"hci1", frontMac, phone}, rear}, &rear, ADAPTER_REAR);
+    // Avoid the last setup failure when another controller is available.
+    const Radio live{"hci1", frontMac, Connected};
     expect(hints, {live, rear}, &rear, ADAPTER_REAR, frontMac);
     expect(hints, {live}, &front, ADAPTER_FRONT, frontMac);
 
     const Radio tcu{"hci7", frontMac, Paired}, le{"hci17", otherMac, Connected};
     const AdapterHints tunnel{"hci7", "hci12", {}, {}, false, false};
-    expect(tunnel, {tcu, rear, le}, &rear, ADAPTER_REAR);
+    expect(tunnel, {tcu, rearLive, le}, &tcu, ADAPTER_FRONT);
     expect(tunnel, {tcu, le}, &tcu, ADAPTER_FRONT);
-    expect(tunnel, {{"hci7", frontMac, Connected}, rear}, &tcu, ADAPTER_FRONT);
-    // A TCU front stack may be present only on the native bus (Synergy).
+    expect(byAddress, {{"hci0", rearMac, Connected}, {"hci7", frontMac, None, false}}, &tcu, ADAPTER_FRONT);
+
+    // Without an eligible front, keep the existing phone and transport preferences.
+    expect(byAddress, {{"hci17", frontMac}, rear}, &rear, ADAPTER_REAR);
+    expect({}, {tcu, rear}, &rear);
+    expect({}, {{"hci7", frontMac, Connected}, rear}, &tcu);
+    expect({}, {other, {"hci1", frontMac, Paired}}, &front);
+    for (Phone phone : {Blocked, Unpaired, OtherService})
+        expect({}, {{"hci1", frontMac, phone}, other}, &other);
+
+    // A native-only front can be tried before committing to the rear. Keep
+    // the fallback even when handover is unsupported, deferred or fails.
+    expect(byAddress, {rearLive}, &rear, ADAPTER_REAR, "", ADAPTER_UNKNOWN, true);
+    expect(byAddress, {rear, other}, &rear, ADAPTER_REAR, nullptr, ADAPTER_UNKNOWN, true);
+    expect(byAddress, {rear}, &rear, ADAPTER_REAR, frontMac);
+    expect(byAddress, {rear, {"hci18", frontMac}}, &rear, ADAPTER_REAR); // Probe failed.
+    expect(byAddress, {rear, {"hci18", otherMac}}, &rear, ADAPTER_REAR); // Incomplete inventory.
+    expect(qca, {rear}, &rear, ADAPTER_REAR); // Front marker still present.
+
     // Pinning never redirects discovery to a rear or unidentified controller.
-    expect(byAddress, {rear, other}, &rear, ADAPTER_REAR);
-    expect(byAddress, {{"hci7", frontMac}, rear}, &rear, ADAPTER_REAR);
+    expect(byAddress, {rear}, &rear, ADAPTER_REAR, nullptr, ADAPTER_REAR);
     assert(expect(byAddress, {rear, other}, nullptr, ADAPTER_UNKNOWN, nullptr, ADAPTER_FRONT) == 0);
     assert(expect(tunnel, {tcu, rear}, nullptr, ADAPTER_UNKNOWN, nullptr, ADAPTER_FRONT) == -1);
     assert(expect(byAddress, {{"hci17", frontMac}, rear}, nullptr, ADAPTER_UNKNOWN, nullptr, ADAPTER_FRONT) == 0);

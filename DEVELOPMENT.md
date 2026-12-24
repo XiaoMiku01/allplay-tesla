@@ -150,7 +150,9 @@ allplay-tesla/
 
 #### 前排 BlueZ 切换
 
-`restart_media.sh` 默认由 `allplay-rootd` 自动选择蓝牙控制器。已有可用的 BlueZ 控制器时直接使用，找不到可用控制器时才尝试切换前排到固件自带的 `bluez-tcu` 或 `bluez-qca` 分支。启动脚本保留外部传入的 `ALLPLAY_BT_ADAPTER`，需要固定某一侧时可显式设为 `front` 或 `rear`。
+`allplay-rootd` 在所有车型上默认优先使用前排蓝牙。`restart_media.sh` 保留外部传入的 `ALLPLAY_BT_ADAPTER`，可显式设为 `front` 或 `rear`。
+
+开启 CarPlay 蓝牙时，找不到可用控制器会尝试将前排切换到固件自带的 `bluez-tcu` 或 `bluez-qca`。自动模式下，即使后排可用，只要 BlueZ 清单完整、没有前排标记且原厂前排地址在清单中没有匹配项，rootd 也会先检查能否切换前排。切换成功后重新选卡。硬件不支持、未满足驻车或空闲条件、切换失败时，仍可使用后排。关闭蓝牙时刷新设备列表和执行只读检查均不会触发切换。
 
 1. 写 `/run/allplay/bt-type`，把 `/usr/bin/bt-type` bind mount 到它。先给替换文件添加 XPin exception；若 exception 导入失败或仍被 XPin 拒绝，再临时写 `/sys/kernel/security/xpin/enforce=0`。随后确认 `/usr/bin/bt-type` 确实返回目标分支（`bluez-tcu` 或 `bluez-qca`），不会在脚本仍不可执行时重启 `btd`；旧脚本曾由此误入 `stack-lgit`。再次导入已存在的例外会返回 `EINPROGRESS`，按已放行处理。
 2. TCU 只把 `/usr/bin/btattach`、`/usr/bin/bt-power-tcu`、`/usr/bin/bttcuctl`、`/usr/bin/bt-reset` 的 AppArmor profile 加载为 complain。直连 QCA 使用原厂 `bluez-qca` 对应的 AppArmor profile，实测无需改 complain。不要替换 `btd`、`bluetoothd`、`btd-helper` 或 `obexd` 的 profile：实车确认清空 `btd` profile 后它无法连接系统 D-Bus，日志会出现 `Not connected to DBus`。
@@ -188,7 +190,7 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 4. 每轮最多尝试两次，间隔至少 120 秒。连续匹配 60 秒后清零。第二次操作后仍须重新连续确认不匹配，满足同样的停车和空闲条件才将前排交还 Synergy，不再切回前排 BlueZ。切栈本身连续失败两次或第二次恢复时切栈失败，也结束前排重试。原厂恢复无法确认时记录日志并停止操作前排。
 5. 回退后 AllPlay 仅尝试可核实的后排，即使启动时指定了前排。没有可用后排就暂停 CarPlay 蓝牙，热点不受影响。显式重新开启蓝牙或重启 rootd 才解除本轮限制。可按 `front Bluetooth:` 筛选日志。
 
-本地可运行 `ctest --test-dir <构建目录> -R 'rootd-(front-|adapter)'`。测试使用模拟固件头、HCI 响应和隔离 D-Bus，覆盖陌生补丁、硬件不符、控制器重新注册、重试间隔、第二次成功、耗尽重试和配对库保护。
+本地可运行 `ctest --test-dir <构建目录> -R 'rootd-(front-|adapter)'`。测试使用模拟固件头、HCI 响应和隔离 D-Bus，覆盖虚拟 TCU、直连 QCA 和 BCM 的前排优先、后排已有连接、仅原厂前排可见、失败避让、手动指定、陌生补丁、硬件不符、控制器重新注册、重试间隔、第二次成功、耗尽重试和配对库保护。
 
 #### 前排能打开但搜不到手机的实车记录（CN 2026.26.200.11）
 
@@ -204,7 +206,9 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 #### 选择和配对
 
-自动选择会避开刚初始化失败的控制器，依次优先考虑已连接的 iAP 手机、实体控制器、已有 iAP 配对。虚拟 TCU 即使报告支持 BR/EDR，也可能无法搜索。两块控制器条件相当且都没有可用的 iAP 配对时，优先选择已上电、原厂地址匹配的前排。启动守护进程时可用 `ALLPLAY_BT_ADAPTER=front` 或 `rear` 固定到指定一侧，地址无法核实时不切换到另一侧。已确认前排恢复失败后的回退规则见上文。取消该变量或设为 `auto` 后重启守护进程即可恢复自动选择。
+自动选卡先避开刚初始化失败的控制器，再优先选择已识别且支持经典蓝牙的前排。虚拟 TCU 和尚未上电的前排也适用，后排已有 iAP 配对或连接不改变优先级。前排不可用时，其余候选仍依次按 iAP 连接、实体控制器、iAP 配对、后排标识、上电状态排序。广播正常时不主动换卡。
+
+启动守护进程时可用 `ALLPLAY_BT_ADAPTER=front` 或 `rear` 固定到指定一侧，地址无法核实时不切换到另一侧。已确认前排恢复失败后的回退规则见上文。取消该变量或设为 `auto` 后重启守护进程即可恢复自动选择。
 
 设置页仅在已识别且空闲的控制器上提供「配对新手机」。前排调用 `/BluetoothStack`，后排调用 `com.tesla.BluetoothStackRear` 的 `/BluetoothStackRear`。搜索和配对绑定到同一控制器和 D-Bus 服务进程，用户选中后再核对手机身份。原厂 `deviceIds` 支持 12 位十六进制和带分隔符的 17 字符地址。匹配 BlueZ 设备时统一格式，调用原厂方法时保留原始 ID。多个不同 ID 对应同一地址时拒绝配对。后排和原厂 `bluez-bcm`、`bluez-qca` 前排通过各自的原厂栈请求 `setIncomingConnectionMode("phone", true)`。两侧的配对记录独立，切换后可能要在目标控制器上重新配对，原有记录无需清除。
 
@@ -212,7 +216,7 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 同为 Spinach，前排也可能使用 QCA 串口。以车机的 `bt-type`、控制器归属和串口设备为准。直连使用 `/dev/ttyBT`、`gnnvNN.bin` 和同代 `gnbtfwNN.tlv`。TCU 使用 `/dev/ttyBtTcu` 和 `gnnvNN_tcu.bin`。两类 NVM 分开匹配。
 
-- `qca` 对应原厂 Synergy。没有其它可用 BlueZ 控制器时，rootd 按上文步骤临时切换到固件 `bluez-qca`，并先断电重启控制器。自动选择仍可使用可用的后排。BlueZ 无服务且前后排均无控制器标记时，`--check-bluetooth` 返回 1。查询被拒、超时或服务缺失但标记仍在时返回 3。未找到可用的前排时，`--check-front-firmware` 返回 2。诊断区分固件文件的 `expected` 和实时控制器的 `running`，无法直接读取时保留 `unknown`。
+- `qca` 对应原厂 Synergy。满足上文切换条件时，rootd 会尝试切换到固件 `bluez-qca`，并先断电重启控制器。BlueZ 无服务且前后排均无控制器标记时，`--check-bluetooth` 返回 1。查询被拒、超时或服务缺失但标记仍在时返回 3。未找到可用的前排时，`--check-front-firmware` 返回 2。诊断区分固件文件的 `expected` 和实时控制器的 `running`，无法直接读取时保留 `unknown`。
 - `bluez-qca` 保留原厂确认代理，日志中的 `pairing=native` 指该代理。仅在前排标记、服务、硬件、固件和控制器匹配时读 QCA 版本。连续不匹配也只记录状态，不触发 TCU 的重启、回退或暂停搜索。
 - 用户选择本轮新发现的手机后，停止原厂搜索，由 BlueZ 调用 `Device1.Pair`。等调用成功、`Paired` 和 `Bonded` 均为真，且原厂 `devicePaired` 确认后，仅对从发现起一直处于阻止状态的这台手机写一次 `Blocked=false`。读回已放行且未连接时调用一次 `Device1.Connect`。`Connected` 和 `ServicesResolved` 同时为真后再稳定复查 1.5 秒。服务更换、设备身份变化、请求被拒或再次阻止时结束本轮。此流程不处理旧设备，不设置 `Trusted`，也不在守护循环中反复解除阻止。
 - `rootd-discovery` 用隔离 D-Bus 测试延迟确认、连接中断、再次阻止、拒绝和取消。实车手动调用 BlueZ 配对后曾观察到绑定成功但 `Blocked=true`。解除一次并连接后，连续观察 66 秒，原厂电话和媒体均已连接，期间未再次阻止。新版设置页的完整配对流程仍待实车验证。
@@ -248,10 +252,10 @@ ALLPLAY_BT_ADAPTER=rear  ./allplay-rootd --check-bluetooth
 
 CN 2026.26.200.11 的 TCU 实车上，前排运行 `stack-synergy tcu`，原厂搜索可用，且保留了与后排同一台 iPhone 的配对记录。切换前 BlueZ 只列出后排 `hci0`，上述三次检查依次返回 0、1、0。旧脚本临时替换 `bt-type` 时被 XPin 拒绝，会误入 `stack-lgit`；直接运行 `btattach` 时访问 TCU 串口被 AppArmor 拒绝。现在由上面的 rootd 步骤完成同样的切换，不再使用旧的 `bluez-on` 流程。
 
-2026-12-24 在 200.11 TCU 实车按等价的手动步骤验证了切换：XPin exception 导入成功，只把上述四个 helper profile 设为 complain 后，`bt-type` 返回 `bluez-tcu`，`sv restart btd` 出现 `hci1`，地址与原厂前排 `adapterAddress` 一致，`ALLPLAY_BT_ADAPTER=front --check-bluetooth` 返回 `hci1 (front, BR/EDR)`；`auto` 仍选择正在连接的后排 `hci0`。设置页重新配对、iAP2 和无线投屏仍需在启动新 rootd 后验证。
+2026-12-24 在 200.11 TCU 实车按等价的手动步骤验证了切换：XPin exception 导入成功，只把上述四个 helper profile 设为 complain 后，`bt-type` 返回 `bluez-tcu`，`sv restart btd` 出现 `hci1`，地址与原厂前排 `adapterAddress` 一致，`ALLPLAY_BT_ADAPTER=front --check-bluetooth` 返回 `hci1 (front, BR/EDR)`；当时旧版 `auto` 选择了正在连接的后排 `hci0`。设置页重新配对、iAP2 和无线投屏仍需在启动新 rootd 后验证。
 
 1. 先只读核对两个 `btd` 进程的启动参数、`/var/run/btd/bt-front` 和 `/var/run/btd-rear/bt-rear`。比较两侧原厂地址与 BlueZ 控制器地址。仅有后排匹配时，检查日志中是否出现 `native front Bluetooth address has no matching BlueZ Adapter1`。
-2. 在 P 挡、零车速下，用 `ALLPLAY_BT_ADAPTER=front` 启动守护进程并打开 CarPlay 蓝牙。日志应依次出现前排 BlueZ 切换和 `selected hciN (front, BR/EDR)`；再运行 `ALLPLAY_BT_ADAPTER=front ./allplay-rootd --check-bluetooth`，应返回 0 并显示前排 HCI。随后核对设置页的前排标识、实际搜索结果、手机确认、iAP2 连接和无线投屏。原厂电话配对成功只能证明普通蓝牙配对可用。切换后的前排 BlueZ 配对库独立，第一次需要重新配对。
+2. 在 P 挡、零车速、前排空闲时，用 `ALLPLAY_BT_ADAPTER=auto` 启动守护进程并打开 CarPlay 蓝牙。前排已在 BlueZ 时应直接记录 `selected hciN (front, BR/EDR)`。前排需要切换且满足条件时，应先看到切换日志。两侧都可用时，即使后排已有 iAP 连接，`auto` 和 `front` 的只读检查也应返回同一前排 HCI，`rear` 仍返回后排。随后核对设置页的前排标识、实际搜索结果、手机确认、iAP2 连接和无线投屏。原厂电话配对成功只能证明普通蓝牙配对可用。切换后的前排 BlueZ 配对库独立，第一次需要重新配对。
 3. 验证原车通话、后排耳机和原有手机重连。BlueZ 默认配对代理是全局的，需检查另一侧的原厂设备配对是否受到影响。验证结束后重启车机恢复 Synergy；关闭 CarPlay 蓝牙本身不会恢复前排原厂协议栈。
 
 ### 热点
