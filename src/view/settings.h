@@ -44,6 +44,7 @@ typedef struct {
     int scroll_y;
     SettingsSwitch bluetooth, hotspot;
     ConfirmedSwitch va_block, sim_share;
+    bool mfi_missing;
     RootdRadios radios;
     Hotspot network;
     struct {

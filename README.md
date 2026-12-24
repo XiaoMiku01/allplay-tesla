@@ -51,11 +51,11 @@ allplay-tesla 直接运行在车机上，不需要额外的盒子或转接设备
 | iPhone       | 支持无线 CarPlay                                      |
 | 电脑         | macOS（安装 Docker）或 Linux x86-64，用来编译         |
 | Qt 头文件    | Qt 4.8.7 的 Linux 头文件，须与固件的 Qt 版本一致      |
-| MFi 配件身份 | `identity.pk8` 和 `certificate.p7b`，CarPlay 认证必需 |
+| MFi 身份文件 | 可选，车机有可用的 MFi 芯片时自动使用芯片 |
 
 Qt 头文件**必须与车机固件中的 Qt 版本一致**，2026.26.200.11 使用的是 Qt 4.8.7。本项目不提供 Qt 头文件，需要自行准备。
 
-本项目**不提供** MFi 配件身份，需要自行准备并承担相应的合规责任。把两个文件放进项目根目录的 `identity/`。这个目录已被 Git 忽略，请不要公开其中的文件。
+如果 AllPlay 设置页提示缺少 MFi 身份，请自行准备合法授权的 `identity.pk8` 和 `certificate.p7b`，放入项目根目录的 `identity/` 后重新打包部署。
 
 ## 安装
 
@@ -88,7 +88,7 @@ cmake --install build/release --prefix dist/allplay-tesla
 ```
 
 > [!WARNING]
-> 打包结果 `dist/allplay-tesla` 里包含你的 MFi 私钥，不要分享给别人。
+> 请勿分享包含 MFi 私钥的发布包。
 
 ### 3. 部署到车机
 

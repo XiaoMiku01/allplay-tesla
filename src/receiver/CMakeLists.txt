@@ -74,7 +74,7 @@ else()
     set_property(TARGET carplay-allplay PROPERTY SKIP_BUILD_RPATH TRUE)
 endif()
 
-target_sources(carplay-allplay PRIVATE receiver.cpp microphone.cpp)
+target_sources(carplay-allplay PRIVATE receiver.cpp microphone.cpp ../common/mfi_channel.cpp)
 target_include_directories(carplay-allplay PRIVATE "${platform}")
 target_link_libraries(carplay-allplay PRIVATE app_icon adapter_address allplay_audio vehicle_inputs
     native_video PkgConfig::CAIRO PkgConfig::PLAYBACK)

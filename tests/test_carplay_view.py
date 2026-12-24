@@ -556,6 +556,34 @@ def check_wireless_labels(pixmap, bluetooth, hotspot, publish, switches, on, off
     print("OK: wireless labels, Bluetooth startup and cancellation, hotspot changes, faults and v1 states")
 
 
+def check_mfi_warning(pixmap, tmp, offset):
+    # The warning fits between the wireless heading and the right margin.
+    def warning():
+        width, height = 928, 44
+        image = c.c_void_p(x11.XGetImage(display, pixmap, 188, 143 + offset - height // 2,
+                                         width, height, c.c_ulong(-1), 2))
+        assert image
+        try:
+            red = [(x, y) for y in range(height) for x in range(width)
+                   if (p := x11.XGetPixel(image, x, y)) >> 16 > (p & 255) + 70]
+            assert all(5 < x < width - 5 and 1 < y < height - 2 for x, y in red)
+            return bool(red)
+        finally:
+            x11.XDestroyImage(image)
+
+    state = Path(tmp, "state")
+    assert not warning()
+    for missing in (1, 0, 1, None, 1):
+        path = Path(tmp, "next")
+        path.write_text("v4 0 1 0 12 2 3 0 0\n" if missing is None else
+                        f"v5 0 1 0 12 2 3 0 0 {missing}\n")
+        path.replace(state)
+        wait_for(lambda: warning() == bool(missing))
+    state.unlink()
+    wait_for(lambda: not warning())
+    print("OK: MFi warning only on confirmed missing identity, old and absent snapshots stay quiet")
+
+
 def check_sim_share(win, pixmap, left, tmp, native):
     # On a 1020px display the standalone page reaches its limit after 40px.
     y = 966 + 40 - (80 if native else 40)
@@ -938,6 +966,7 @@ def check_settings(mode, name, height):
         wait_for(lambda: switches() == (off, on))
         if height == 1020:
             check_sim_share(win, pixmap, left, tmp, native)
+        check_mfi_warning(pixmap, tmp, offset)
         if timed:
             def publish(values, details=None, *, va_block=None):
                 path = Path(tmp, "next")

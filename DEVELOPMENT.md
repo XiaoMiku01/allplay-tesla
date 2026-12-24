@@ -93,12 +93,28 @@ allplay-tesla/
 ├── bin/                      五个可执行程序
 ├── apps/AllPlayView/         插件、app.conf 和图标
 ├── inject/                   ptrace_call 和 allplay_sched4.so
-└── identity/                 identity.pk8 和 certificate.p7b
+└── identity/                 可选，包含 identity.pk8 和 certificate.p7b
 ```
 
-`identity/` 取自项目根目录，缺少文件时安装阶段会失败。编译过程不读取其中的内容。`phone-state/` 和 `wired-pair/` 是运行时创建的配对状态，不进入发布包。
+[InstallIdentity.cmake](cmake/InstallIdentity.cmake) 在安装时检查项目根目录的 `identity/`。默认仅在两个文件齐全时成对安装，权限为 `0600`。缺少任意一份时，安装仍可完成，并清理目标包里旧的这两个文件。源文件不受影响。编译过程无需身份文件。`phone-state/` 和 `wired-pair/` 是运行时创建的配对状态，不进入发布包。
+
+即使源码目录里有身份文件，也可在安装时明确排除。Linux 下运行 `ALLPLAY_SKIP_IDENTITY=1 cmake --install build/release --prefix dist/allplay-tesla`。使用 README 中的 Docker 命令时，给 `docker run` 加上 `-e ALLPLAY_SKIP_IDENTITY=1`。升级时直接覆盖车机目录可能保留旧文件，发布包的清理只作用于本次安装目标。
 
 ## 运行机制
+
+### MFi 配件认证
+
+`allplay-rootd` 每次启动时先检查车载芯片，蓝牙和热点关闭时也会检查。当前验证的平台是 Tesla Poppyseed、AMD、CN 2026.26.200.11。[硬件实现](src/rootd/mfi_device.cpp) 核对 Tesla 厂商和 AMD MP2 适配器名称，只访问原厂 `/opt/functional-tests/test-apple_mfi_detect.sh` 指定的 `/dev/i2c-2`、地址 `0x10`。没有扫描其他总线，也不强制抢占已绑定的地址。寄存器定义参考 Apple [HomeKit ADK](https://github.com/apple/HomeKitADK/blob/master/HAP/HAPMFiHWAuth%2BTypes.h)。该适配器上选寄存器与读取要分开，芯片忙时只重试失败的步骤。
+
+1. 检查 MFi 3.0 版本、自检标志和证书长度，分块读取 PKCS#7 证书。让芯片对本地随机生成的 32 字节摘要签名，用证书中的 P-256 公钥验签。芯片私钥留在芯片内。
+2. 芯片不可用时才加载文件。文件身份也须通过本地签名和验签。两者都不可用时阻止 CarPlay 认证，保留设置页和 DLNA。状态快照 v5 在 v4 末尾追加 `mfi_missing`。只有值为 1 时「无线连接」旁才提示补齐文件，旧版或未知状态不提示。
+3. 蓝牙 iAP2 和接收器共用同一身份。接收器通过 [本机通道](src/common/mfi_channel.cpp) 获取证书并完成 AirPlay 和会话内 iAP 认证。`/run/allplay-rootd.mfi` 是独立的 Unix 套接字。服务端检查接收器 UID、可执行文件及请求进程，接收器检查服务端 UID 和证书。只有 `rootd` 打开 I²C 设备或身份文件。芯片操作串行，认证途中失败不会切换证书。切换身份需一起重启守护进程和接收器，升级时也要同步更新设置页。
+
+**验证方法**
+
+- 在 Linux 测试构建目录执行 `ctest -R '^(install-identity|mfi-device|mfi-channel|rootd-iap2|rootd-state)$' --output-on-failure`。这些测试只用临时身份或模拟设备。设置页的显示、隐藏和旧版快照兼容性由 [test_carplay_view.py](tests/test_carplay_view.py) 覆盖。
+- 单独检查硬件时，运行 `cmake --build build/tests --target mfi-probe`，在目标车机上单独运行 `build/tests/tests/bin/mfi-probe`。该程序不使用文件回退，不接受外部待签数据，也不随发布包安装。正在使用芯片的新版守护进程持有设备锁，此时直接查看它的启动日志。
+- 配对时查看 `rootd.log`。启动行 `MFi source=chip` 或 `MFi source=files` 表示本地验签成功，`unavailable` 表示两种来源都不可用。看到 `MFi accepted by phone` 表示 iPhone 已返回 iAP2 认证成功消息。还需确认能建立 AirPlay 会话并投屏。本地验签无法确认 iPhone 对 CarPlay 的授权判断。
 
 ### U 盘诊断导出
 

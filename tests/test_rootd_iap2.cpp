@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <openssl/ec.h>
 #include <poll.h>
 #include <set>
 #include <string>
@@ -29,6 +30,26 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr char iap[] = "/org/allplay/profile/iap2";
 constexpr char carplay[] = "/org/allplay/profile/carplay";
+
+void verifyChallenge(const std::vector<uint8_t>& cert, const std::vector<uint8_t>& digest,
+                     const std::vector<uint8_t>& response) {
+    const auto* p = cert.data();
+    auto* key = d2i_PUBKEY(nullptr, &p, long(cert.size()));
+    CHECK(key && p == cert.data() + cert.size() && response.size() == 64);
+    // Convert the protocol's fixed-width r and s into OpenSSL's DER format.
+    auto* sig = ECDSA_SIG_new();
+    CHECK(sig && ECDSA_SIG_set0(sig, BN_bin2bn(response.data(), 32, nullptr),
+                                BN_bin2bn(response.data() + 32, 32, nullptr)));
+    unsigned char* der = nullptr;
+    int n = i2d_ECDSA_SIG(sig, &der);
+    auto* ctx = EVP_PKEY_CTX_new(key, nullptr);
+    CHECK(n > 0 && ctx && EVP_PKEY_verify_init(ctx) == 1);
+    CHECK(EVP_PKEY_verify(ctx, der, size_t(n), digest.data(), digest.size()) == 1);
+    EVP_PKEY_CTX_free(ctx);
+    OPENSSL_free(der);
+    ECDSA_SIG_free(sig);
+    EVP_PKEY_free(key);
+}
 
 struct Link {
     int fd[2]{};
@@ -57,7 +78,7 @@ struct Link {
         CHECK(!std::memcmp(bytes, "\xff\x55\x02\x00\xee\x10", 6));
     }
     void identify(const char *expected, const std::vector<uint8_t> &expectedMac,
-                  bool checkSubscriptions = false) const {
+                  const RootdMfiIdentity* identity = nullptr) const {
         using namespace core::iap2;
         LinkConfig config;
         config.maxAcknowledgements = 1;
@@ -69,8 +90,8 @@ struct Link {
             if (phone.takeOutput(&out))
                 CHECK(send(fd[1], out.data(), out.size(), MSG_NOSIGNAL) == ssize_t(out.size()));
         };
-        auto notify = [&](uint16_t id) {
-            CHECK(phone.sendControl(csmFrame(id, {}), 0));
+        auto notify = [&](uint16_t id, const Params& body = {}) {
+            CHECK(phone.sendControl(csmFrame(id, body.encode()), 0));
             flush();
         };
         auto receive = [&] {
@@ -108,7 +129,7 @@ struct Link {
         CHECK(bluetooth && parseParams(bluetooth->payload.data(), bluetooth->payload.size(), &transport));
         const auto *address = findParam(transport, 3);
         CHECK(address && address->payload == expectedMac);
-        if (!checkSubscriptions) return;
+        if (!identity) return;
 
         auto checkList = [&](uint16_t key, const std::vector<uint16_t>& ids) {
             const auto* p = findParam(params, key);
@@ -126,13 +147,20 @@ struct Link {
         CHECK(findParam(display, 0) && paramU16(*findParam(display, 0)) == 42);
         CHECK(findParam(display, 6) && paramU16(*findParam(display, 6)) == 512);
 
-        // Bracket the mock success notifications with the fixture's inert
-        // certificate replies. This detects early or duplicate subscriptions
-        // without relying on a quiet period or one recv per control message.
+        // Accept the accessory only after verifying the injected identity's
+        // response. The final certificate request brackets the subscription
+        // burst so early or duplicate subscriptions cannot go unnoticed.
         notify(0x1d02);
         notify(0xaa00);
-        next(id);
-        CHECK(id == 0xaa01);
+        const auto cert = next(id);
+        CHECK(id == 0xaa01 && cert.size() == 1 && cert[0].id == 0);
+        CHECK(cert[0].payload == identity->certificate());
+        std::vector<uint8_t> digest(32);
+        for (size_t i = 0; i < digest.size(); ++i) digest[i] = uint8_t(i + 1);
+        notify(0xaa02, Params{}.bytes(0, digest));
+        const auto response = next(id);
+        CHECK(id == 0xaa03 && response.size() == 1 && response[0].id == 0);
+        verifyChallenge(cert[0].payload, digest, response[0].payload);
         notify(0xaa05);
         notify(0x1d02);
         notify(0xaa05);
@@ -174,8 +202,7 @@ int main() {
     CHECK(!rootd_iap2_configure(nullptr));
     Link disabled(iap, "A", false);
     fixture.configure("unavailable", true);
-    Link noIdentity(iap, "A");
-    noIdentity.awaitReap();
+    Link noIdentity(iap, "A", false);
     fixture.configure("old", false, "02:11:22:33:44:55");
     int nonSocket[2];
     CHECK(pipe(nonSocket) == 0);
@@ -186,7 +213,7 @@ int main() {
     Link a(iap, "A");
     fixture.configure("new", false, "06:AB:CD:EF:00:12");
     Link b(carplay, "A");
-    a.identify("old", {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, true);
+    a.identify("old", {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, fixture.identity.get());
     b.identify("new", {0x06, 0xab, 0xcd, 0xef, 0x00, 0x12});
     Link c(iap, "B");
     Link d(carplay, "B");
@@ -236,5 +263,5 @@ int main() {
     rootd_iap2_stop();
     resumed.closed();
     rootd_iap2_stop();
-    std::puts("PASS rootd iAP2 identification, RouteGuidance and four other subscriptions, snapshots, worker limit, blocked writes, reconnect and cleanup");
+    std::puts("PASS rootd iAP2 identification, authentication, subscriptions, snapshots, worker limit, blocked writes, reconnect and cleanup");
 }

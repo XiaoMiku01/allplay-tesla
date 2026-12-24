@@ -28,10 +28,11 @@ typedef struct {
     RootdRadios radios;
     int va_block; // -1 unavailable, 0 off, 1 on
     SimShareState sim_share;
+    bool mfi_missing; // True only after both the chip and file identity are unavailable.
 } RootdState;
 
-// v4 <bluetooth> <hotspot> <pending> <hci> <role> <wifi> <va_block> <sim_share>
-// v1 carries the first three values, v2 the first six and v3 the first seven.
+// v5 <bluetooth> <hotspot> <pending> <hci> <role> <wifi> <va_block> <sim_share> <mfi_missing>
+// v1 carries the first three values, v2 the first six, v3 the first seven and v4 the first eight.
 bool rootd_state_read(const char *path, RootdState *out);
 
 #ifndef DEVICES_VIEW_ONLY
@@ -41,7 +42,7 @@ bool rootd_state_previous(int *bluetooth, int *hotspot);
 // Pending bit 0 means Bluetooth is changing, bit 1 means hotspot is changing.
 // No passwords, network names or device addresses.
 void rootd_state_publish(int bluetooth, int hotspot, unsigned pending_mask, RootdRadios radios,
-                         int va_block, SimShareState sim_share);
+                         int va_block, SimShareState sim_share, bool mfi_missing);
 void rootd_state_close(void);
 #endif
 

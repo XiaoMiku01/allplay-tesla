@@ -101,7 +101,8 @@ static long long next_switch_check;
 static int actual_bt = -1, actual_hotspot = -1;
 
 static void publish_switches(int bluetooth, unsigned pending) {
-    rootd_state_publish(bluetooth, actual_hotspot, pending, radios, rootd_domain_status(), share_state);
+    rootd_state_publish(bluetooth, actual_hotspot, pending, radios, rootd_domain_status(), share_state,
+                        rootd_mfi_missing());
 }
 
 // Main thread only. Keep the pre-suspend intent separate from the live
@@ -673,8 +674,8 @@ static bool phone_pubkey_hex(char out[65]) {
 }
 
 static void refresh_iap2_config(void) {
-    if (!hotspot.index || (radio.repair & WAKE_AP)) return;
-    char ssid[256], pwd[256] = {0}, dev[64], pk[65], path[1024], identity[1024];
+    if (!hotspot.index || (radio.repair & WAKE_AP) || rootd_mfi_missing()) return;
+    char ssid[256], pwd[256] = {0}, dev[64], pk[65], path[1024];
     bool ok = false;
     if (!rootd_bluetooth_running() || adapter_live() != 1 ||
         !allplay_publish_address(ADAPTER_ADDRESS_PATH, adapter.address, viewer_group)) goto done;
@@ -682,10 +683,9 @@ static void refresh_iap2_config(void) {
         !connman_get_string("SapPwd", pwd, sizeof pwd, 5000)) goto done;
     base_path(path, sizeof path, "phone-state/device_id");
     if (!read_one_line(path, dev, sizeof dev) || !phone_pubkey_hex(pk)) goto done;
-    base_path(identity, sizeof identity, "identity");
     const RootdIap2Config config = {
         .bt_mac = adapter.address, .ip = hotspot.ip, .port = ALLPLAY_AIRPLAY_PORT,
-        .ssid = ssid, .passphrase = pwd, .identity_dir = identity,
+        .ssid = ssid, .passphrase = pwd, .identity = rootd_mfi_identity(),
         .device_id = dev, .public_key_hex = pk,
     };
     ok = rootd_iap2_configure(&config);
@@ -1366,6 +1366,9 @@ static int serve(void) {
         close(fd);
         return 1;
     }
+    char identity_dir[1024];
+    base_path(identity_dir, sizeof identity_dir, "identity");
+    rootd_mfi_select(identity_dir);
     unlink(CONTROL_PATH);
     struct sockaddr_un a;
     memset(&a, 0, sizeof a);
@@ -1389,6 +1392,13 @@ static int serve(void) {
     int wake = rootd_control_start(fd, viewer_uid, receiver_path, view_path, update_input_peers);
     if (wake < 0) {
         logmsg("control reader startup failed");
+        unlink(CONTROL_PATH);
+        close(fd);
+        return 1;
+    }
+    if (!rootd_mfi_start(viewer_group)) {
+        logmsg("cannot start private MFi channel");
+        rootd_control_stop();
         unlink(CONTROL_PATH);
         close(fd);
         return 1;
@@ -1458,6 +1468,7 @@ static int serve(void) {
     rootd_reconnect_ready(false);
     share_requested = false;
     sync_sharing(NULL);
+    rootd_mfi_stop();
     rootd_control_stop();
     bool restored = rootd_restore_close();
     if (!rootd_domain_set(false)) {

@@ -25,10 +25,7 @@ pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/AppBoxOffsets.cmake")
 install(PROGRAMS "${CMAKE_CURRENT_LIST_DIR}/special/legacy/restart_media.sh" DESTINATION .)
-install(FILES
-    "${CMAKE_CURRENT_LIST_DIR}/identity/identity.pk8"
-    "${CMAKE_CURRENT_LIST_DIR}/identity/certificate.p7b"
-    DESTINATION identity)
+install(SCRIPT "${CMAKE_CURRENT_LIST_DIR}/cmake/InstallIdentity.cmake")
 
 add_subdirectory(core)
 add_subdirectory(src)

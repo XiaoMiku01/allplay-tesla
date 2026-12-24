@@ -223,8 +223,8 @@ nm -D --defined-only build/release/inject/allplay_sched4.so | grep ' allplay_sch
 - **libavformat.a**：首次运行
   `./scripts/build-ffmpeg.sh`，下载并校验 FFmpeg 6.1.5，生成
   `third_party/ffmpeg/libavformat.a`。已有该文件时不会重复下载。
-- **MFi identity**：把 `identity.pk8` 和 `certificate.p7b` 放到项目根目录的
-  `identity/`。它们被 Git 忽略，不能提交；打包时会安装到发布包。
+- **MFi 身份文件（可选）**。车机优先使用可用的 MFi 芯片。仅在设置页提示缺少 MFi 身份时，
+  将获授权的 `identity.pk8` 和 `certificate.p7b` 放到项目根目录的 `identity/`，重新打包部署。请勿提交这些文件。
 - **libcurl**：当前默认使用 `src/receiver/curl_stub.c` 生成同名 SONAME 桩库，
   不需要复制固件 libcurl，也不要把桩库放进发布包。若要链接目标固件库，传
   `-DALLPLAY_TARGET_CURL=/path/to/libcurl.so.4`，并把这个 libcurl 需要的
@@ -265,8 +265,7 @@ build/release/inject/allplay_sched4.so
 
 ## 7. 生成发布包
 
-`scripts/build.sh` **只编译，不安装**。安装前先确认 `identity/identity.pk8` 和
-`identity/certificate.p7b` 已放入项目。Linux：
+`scripts/build.sh` 只编译。打包时，两份 MFi 身份文件齐全才会一起安装。在 Linux 上运行
 
 ```sh
 rm -rf dist/allplay-tesla
@@ -291,7 +290,7 @@ dist/allplay-tesla/restart_media.sh
 dist/allplay-tesla/bin/{allplay-rootd,allplay-usb,carplay-allplay,carplay-supervisor,carplay-view}
 dist/allplay-tesla/apps/AllPlayView/{libAllPlayView.so,app.conf,allplay.png}
 dist/allplay-tesla/inject/{ptrace_call,allplay_sched4.so}
-dist/allplay-tesla/identity/{identity.pk8,certificate.p7b}
+dist/allplay-tesla/identity/{identity.pk8,certificate.p7b}  # 可选
 ```
 
 需要传压缩包时：
@@ -300,7 +299,7 @@ dist/allplay-tesla/identity/{identity.pk8,certificate.p7b}
 tar -C dist -czf allplay-tesla-deploy.tar.gz allplay-tesla
 ```
 
-这个目录包含 MFi 私钥，不要公开传播。`phone-state/`、`wired-pair/` 不在包内，
+如果打包了 MFi 私钥，请勿分享发布目录和压缩包。`phone-state/`、`wired-pair/` 不在包内，
 它们是运行时创建的配对状态。
 
 ## 8. 在车机 root shell 部署

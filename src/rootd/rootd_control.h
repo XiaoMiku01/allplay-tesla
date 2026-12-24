@@ -33,6 +33,10 @@ int rootd_control_start(int fd, uid_t uid, const char *receiver_path, const char
 int rootd_control_info_listen(const char *path, gid_t group);
 // Only the configured viewer UID and executable may receive a reply.
 int rootd_control_info_accept(int listener);
+// For the private receiver channel, started and joined within control's lifetime.
+// Retain the peer to verify the sender of the one permitted follow-up packet.
+struct ucred;
+int rootd_control_receiver_accept(int listener, struct ucred *peer);
 bool rootd_control_device(DeviceCommand *command);
 bool rootd_control_pair(PairCommand *out);
 // Each switch retains only its latest request. -1 means no new request.

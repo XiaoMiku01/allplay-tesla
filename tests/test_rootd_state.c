@@ -38,6 +38,7 @@ static void check_state(int bt, int hotspot, unsigned pending, RootdRadios radio
     CHECK(rootd_state_read(NULL, &s));
     CHECK(s.bluetooth == bt && s.hotspot == hotspot && s.pending == pending);
     CHECK(s.va_block == va_block && s.sim_share == sim_share);
+    CHECK(!s.mfi_missing);
     CHECK(s.radios.hci == radios.hci && s.radios.role == radios.role && s.radios.wifi == radios.wifi);
 }
 
@@ -51,50 +52,55 @@ int main(void) {
     RootdRadios detected = {12, ADAPTER_REAR, WIFI_STANDBY};
     rootd_state_open();
     CHECK(!rootd_state_previous(&bt, &hotspot) && bt == -1 && hotspot == -1);
-    rootd_state_publish(0, -1, 0, unknown, -1, SIM_SHARE_OFF);
+    rootd_state_publish(0, -1, 0, unknown, -1, SIM_SHARE_OFF, false);
     struct stat first, second;
     CHECK(lstat(PATH, &first) == 0 && S_ISREG(first.st_mode));
     CHECK((first.st_mode & 0777) == 0444 && first.st_uid == geteuid());
     int reader = open(PATH, O_RDONLY);
-    rootd_state_publish(0, -1, 0, unknown, -1, SIM_SHARE_OFF);
-    rootd_state_publish(2, 0, 0, unknown, -1, SIM_SHARE_OFF);
-    rootd_state_publish(1, 1, 4, unknown, -1, SIM_SHARE_OFF);
-    rootd_state_publish(1, 1, 0, (RootdRadios){HCI_MISSING, ADAPTER_FRONT, WIFI_READY}, -1, SIM_SHARE_OFF);
-    rootd_state_publish(1, 1, 0, (RootdRadios){65535, ADAPTER_REAR, WIFI_READY}, -1, SIM_SHARE_OFF);
-    rootd_state_publish(0, -1, 0, unknown, -2, SIM_SHARE_OFF);
-    rootd_state_publish(0, -1, 0, unknown, 2, SIM_SHARE_OFF);
-    rootd_state_publish(0, -1, 0, unknown, -1, (SimShareState)-2);
-    rootd_state_publish(0, -1, 0, unknown, -1, (SimShareState)5);
+    rootd_state_publish(0, -1, 0, unknown, -1, SIM_SHARE_OFF, false);
+    rootd_state_publish(2, 0, 0, unknown, -1, SIM_SHARE_OFF, false);
+    rootd_state_publish(1, 1, 4, unknown, -1, SIM_SHARE_OFF, false);
+    rootd_state_publish(1, 1, 0, (RootdRadios){HCI_MISSING, ADAPTER_FRONT, WIFI_READY}, -1, SIM_SHARE_OFF, false);
+    rootd_state_publish(1, 1, 0, (RootdRadios){65535, ADAPTER_REAR, WIFI_READY}, -1, SIM_SHARE_OFF, false);
+    rootd_state_publish(0, -1, 0, unknown, -2, SIM_SHARE_OFF, false);
+    rootd_state_publish(0, -1, 0, unknown, 2, SIM_SHARE_OFF, false);
+    rootd_state_publish(0, -1, 0, unknown, -1, (SimShareState)-2, false);
+    rootd_state_publish(0, -1, 0, unknown, -1, (SimShareState)5, false);
     CHECK(lstat(PATH, &second) == 0 && first.st_ino == second.st_ino);
 
     // Discovery can change independently of both switches and the pending mask.
-    rootd_state_publish(0, -1, 0, missing, -1, SIM_SHARE_OFF);
-    check_contents(reader, "v4 0 -1 0 -1 0 0 -1 0\n");
-    check_contents(open(PATH, O_RDONLY), "v4 0 -1 0 -2 0 1 -1 0\n");
+    rootd_state_publish(0, -1, 0, missing, -1, SIM_SHARE_OFF, false);
+    check_contents(reader, "v5 0 -1 0 -1 0 0 -1 0 0\n");
+    check_contents(open(PATH, O_RDONLY), "v5 0 -1 0 -2 0 1 -1 0 0\n");
     check_state(0, -1, 0, missing, -1, SIM_SHARE_OFF);
-    rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF);
+    rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF, false);
     check_state(0, -1, 0, detected, -1, SIM_SHARE_OFF);
     detected.hci = 65534;
-    rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF);
+    rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF, false);
     check_state(0, -1, 0, detected, -1, SIM_SHARE_OFF);
     detected.role = ADAPTER_FRONT;
-    rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF);
+    rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF, false);
     check_state(0, -1, 0, detected, -1, SIM_SHARE_OFF);
     for (WifiDevice wifi = WIFI_READY; wifi <= WIFI_STARTING; ++wifi) {
         detected.wifi = wifi;
-        rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF);
+        rootd_state_publish(0, -1, 0, detected, -1, SIM_SHARE_OFF, false);
         check_state(0, -1, 0, detected, -1, SIM_SHARE_OFF);
     }
-    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_OFF);
-    check_contents(open(PATH, O_RDONLY), "v4 1 0 3 65534 1 5 1 0\n");
+    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_OFF, false);
+    check_contents(open(PATH, O_RDONLY), "v5 1 0 3 65534 1 5 1 0 0\n");
     // A VA-only change must trigger a replacement even while radios are busy.
-    rootd_state_publish(1, 0, 3, detected, 0, SIM_SHARE_OFF);
+    rootd_state_publish(1, 0, 3, detected, 0, SIM_SHARE_OFF, false);
     check_state(1, 0, 3, detected, 0, SIM_SHARE_OFF);
-    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_OFF);
+    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_OFF, false);
     check_state(1, 0, 3, detected, 1, SIM_SHARE_OFF);
-    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_WAIT_AP);
+    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_WAIT_AP, false);
     check_state(1, 0, 3, detected, 1, SIM_SHARE_WAIT_AP);
 
+    // Only the MFi result changes. Restart must discard this result until reprobed.
+    rootd_state_publish(1, 0, 3, detected, 1, SIM_SHARE_WAIT_AP, true);
+    check_contents(open(PATH, O_RDONLY), "v5 1 0 3 65534 1 5 1 1 1\n");
+    RootdState state;
+    CHECK(rootd_state_read(NULL, &state) && state.mfi_missing);
     rootd_state_open(); // restart after interruption during a request
     CHECK(rootd_state_previous(&bt, &hotspot) && bt == 1 && hotspot == 0);
     check_state(1, 0, 0, unknown, -1, SIM_SHARE_OFF);
@@ -102,13 +108,13 @@ int main(void) {
     // Replacing a live sharing state alone must be visible to the settings page.
     SimShareState states[] = {SIM_SHARE_OFF, SIM_SHARE_WAIT_CELL, SIM_SHARE_ERROR, SIM_SHARE_ACTIVE};
     for (size_t i = 0; i < sizeof states / sizeof states[0]; ++i) {
-        rootd_state_publish(1, 1, 0, unclassified, -1, states[i]);
+        rootd_state_publish(1, 1, 0, unclassified, -1, states[i], false);
         check_state(1, 1, 0, unclassified, -1, states[i]);
     }
-    check_contents(open(PATH, O_RDONLY), "v4 1 1 0 0 0 3 -1 3\n");
+    check_contents(open(PATH, O_RDONLY), "v5 1 1 0 0 0 3 -1 3 0\n");
     rootd_state_open(); // Even a settled radio can be renumbered during a restart.
     check_state(1, 1, 0, unknown, -1, SIM_SHARE_OFF);
-    rootd_state_publish(-1, 1, 2, detected, 1, SIM_SHARE_WAIT_AP);
+    rootd_state_publish(-1, 1, 2, detected, 1, SIM_SHARE_WAIT_AP, true);
     rootd_state_close();
     check_state(-1, 1, 0, unknown, -1, SIM_SHARE_UNAVAILABLE);
     rootd_state_open();
@@ -121,7 +127,7 @@ int main(void) {
     check_state(1, 1, 2, unknown, -1, SIM_SHARE_UNAVAILABLE);
     rootd_state_open();
     CHECK(rootd_state_previous(&bt, &hotspot) && bt == 1 && hotspot == 1);
-    check_contents(open(PATH, O_RDONLY), "v4 1 1 0 -1 0 0 -1 0\n");
+    check_contents(open(PATH, O_RDONLY), "v5 1 1 0 -1 0 0 -1 0 0\n");
     rootd_state_close();
     CHECK(unlink(PATH) == 0);
 
@@ -129,7 +135,7 @@ int main(void) {
     check_state(0, 1, 1, detected, -1, SIM_SHARE_UNAVAILABLE);
     rootd_state_open();
     CHECK(rootd_state_previous(&bt, &hotspot) && bt == 0 && hotspot == 1);
-    check_contents(open(PATH, O_RDONLY), "v4 0 1 0 -1 0 0 -1 0\n");
+    check_contents(open(PATH, O_RDONLY), "v5 0 1 0 -1 0 0 -1 0 0\n");
     rootd_state_close();
     CHECK(unlink(PATH) == 0);
 
@@ -138,6 +144,10 @@ int main(void) {
     rootd_state_open();
     check_state(0, 1, 0, unknown, -1, SIM_SHARE_OFF);
     rootd_state_close();
+    CHECK(unlink(PATH) == 0);
+
+    fixture(PATH, "v4 0 1 0 65534 1 5 1 3\n", 0444);
+    check_state(0, 1, 0, detected, 1, SIM_SHARE_ACTIVE);
     CHECK(unlink(PATH) == 0);
 
     const char *invalid[] = {
@@ -150,7 +160,9 @@ int main(void) {
         "v3 1 0 0 12 1 0 -2\n", "v3 1 0 0 12 1 0 +1\n", "v3 1 0 0 12 1 0 01\n",
         "v3 1 0 0 12 1 0 1\nextra", "v3 1 0 0 12 1 0 1", "v3 1 0 0 12 1 0 1 0\n",
         "v4 1 0 0 12 1 0 1\n", "v4 1 0 0 12 1 0 1 -2\n", "v4 1 0 0 12 1 0 1 5\n",
-        "v4 1 0 0 12 1 0 1 01\n", "v4 1 0 0 12 1 0 1 3\nextra", "v5 1 0 0 12 1 0 1 3\n"
+        "v4 1 0 0 12 1 0 1 01\n", "v4 1 0 0 12 1 0 1 3\nextra", "v5 1 0 0 12 1 0 1 3\n",
+        "v5 1 0 0 12 1 0 1 3 -1\n", "v5 1 0 0 12 1 0 1 3 2\n", "v5 1 0 0 12 1 0 1 3 01\n",
+        "v5 1 0 0 12 1 0 1 3 1 0\n", "v6 1 0 0 12 1 0 1 3 1\n"
     };
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
         fixture(PATH, invalid[i], 0444);
@@ -169,11 +181,11 @@ int main(void) {
     CHECK(symlink("sentinel", PATH) == 0);
     rootd_state_open();
     CHECK(!rootd_state_previous(&bt, &hotspot));
-    rootd_state_publish(0, 1, 0, detected, -1, SIM_SHARE_OFF);
+    rootd_state_publish(0, 1, 0, detected, -1, SIM_SHARE_OFF, false);
     rootd_state_close();
-    check_contents(open(PATH, O_RDONLY), "v4 0 1 0 -1 0 0 -1 -1\n");
+    check_contents(open(PATH, O_RDONLY), "v5 0 1 0 -1 0 0 -1 -1 0\n");
     check_contents(open("sentinel", O_RDONLY), "v1 1 1 0\n");
     CHECK(unlink(PATH) == 0 && unlink("sentinel") == 0);
     CHECK(chdir("/") == 0 && rmdir(dir) == 0);
-    puts("PASS v1-v4 snapshots, radio probes, SIM sharing, atomic updates, restart and invalid records");
+    puts("PASS v1-v5 snapshots, radio probes, MFi, SIM sharing, atomic updates, restart and invalid records");
 }

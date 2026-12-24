@@ -182,7 +182,8 @@ static bool refresh_switches(AllPlaySettings *s, long long now) {
     bool new_network = !hotspot_equal(&s->network, &network);
     if (new_network) settings_clear_hotspot_info(s);
     bool changed = s->radios.hci != next.radios.hci || s->radios.role != next.radios.role ||
-                   s->radios.wifi != next.radios.wifi || new_network;
+                   s->radios.wifi != next.radios.wifi || s->mfi_missing != next.mfi_missing || new_network;
+    s->mfi_missing = next.mfi_missing;
     s->radios = next.radios;
     s->network = network;
     if (sync_confirmed(&s->va_block, available ? next.va_block : -1, now)) changed = true;
@@ -1210,6 +1211,9 @@ void settings_draw(cairo_t *c, const AllPlaySettings *s, int w, int h) {
     cairo_clip(c);
     cairo_translate(c, 0, -s->scroll_y / scale);
     label(c, "无线连接", MARGIN, 143, 26, true, SECTION);
+    if (s->mfi_missing)
+        label(c, "缺少 MFi 认证，请将 identity.pk8 和 certificate.p7b 放入 identity/ 目录",
+              204, 143, 22, false, FAILED);
     color(c, SURFACE);
     carplay_rounded(c, PAGE_W/2, FIRST_Y + ROW_H/2, PAGE_W - 2*MARGIN, 2*ROW_H, 28);
     cairo_fill(c);

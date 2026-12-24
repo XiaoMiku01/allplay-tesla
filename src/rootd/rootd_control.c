@@ -72,17 +72,26 @@ int rootd_control_info_listen(const char *path, gid_t group) {
     return -1;
 }
 
-int rootd_control_info_accept(int listener) {
+static int accept_program(int listener, const char *path, struct ucred *peer) {
     int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) return -1;
-    struct ucred peer;
-    socklen_t len = sizeof peer;
+    socklen_t len = sizeof *peer;
     if (wake >= 0 && viewer != (uid_t)-1 &&
-        !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) && len == sizeof peer &&
-        peer.uid == viewer && is_program(peer.pid, view_path)) return fd;
+        !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, peer, &len) && len == sizeof *peer &&
+        peer->uid == viewer && is_program(peer->pid, path)) return fd;
     close(fd);
     errno = EACCES;
     return -1;
+}
+
+int rootd_control_info_accept(int listener) {
+    struct ucred peer;
+    return accept_program(listener, view_path, &peer);
+}
+
+int rootd_control_receiver_accept(int listener, struct ucred *peer) {
+    if (!peer) { errno = EINVAL; return -1; }
+    return accept_program(listener, receiver_path, peer);
 }
 
 static void heartbeat(const char *line, pid_t pid, bool *confirmed) {

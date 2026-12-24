@@ -18,6 +18,8 @@ function(allplay_test name)
 endfunction()
 
 allplay_test(allplay-layout test_layout.cpp)
+add_test(NAME install-identity COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_install_identity.py"
+    "${CMAKE_COMMAND}")
 allplay_test(view-stats test_view_stats.c)
 allplay_test(receiver-status test_receiver_status.cpp)
 allplay_test(log-limit test_log_limit.c)
@@ -131,6 +133,13 @@ allplay_test(rootd-input-peers test_rootd_input_peers.c "${rootd}/rootd_input_pe
 target_compile_definitions(test-rootd-input-peers PRIVATE ALLPLAY_PEERS_TEST=1)
 allplay_test(rootd-state test_rootd_state.c "${rootd}/rootd_state.c")
 target_compile_definitions(test-rootd-state PRIVATE ROOTD_STATE_TEST=1)
+allplay_test(mfi-device test_mfi_device.cpp "${rootd}/mfi_device.cpp")
+target_link_libraries(test-mfi-device PRIVATE allplay_core)
+add_executable(mfi-probe EXCLUDE_FROM_ALL mfi_probe.cpp "${rootd}/mfi_device.cpp")
+target_link_libraries(mfi-probe PRIVATE allplay_core)
+allplay_test(mfi-channel test_mfi_channel.cpp "${src}/common/mfi_channel.cpp"
+    "${rootd}/rootd_mfi_channel.cpp" "${rootd}/rootd_control.c")
+target_link_libraries(test-mfi-channel PRIVATE rootd-devices allplay_core Threads::Threads)
 allplay_test(rootd-iap2 test_rootd_iap2.cpp)
 target_link_libraries(test-rootd-iap2 PRIVATE rootd-iap2)
 allplay_test(rootd-control test_rootd_control.c "${rootd}/rootd_control.c")

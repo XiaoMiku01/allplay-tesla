@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "rootd_mfi.h"
 
 // Keep the iAP2 handoff and the receiver's /info endpoint in sync.
 #define ALLPLAY_RECEIVER_NAME "AllPlay"
@@ -13,8 +14,9 @@ extern "C" {
 // Configuration may be updated concurrently by the rootd main thread.
 // All strings are copied. Active connections keep their original snapshot.
 typedef struct {
-    const char *bt_mac, *ip, *ssid, *passphrase, *identity_dir, *device_id, *public_key_hex;
+    const char *bt_mac, *ip, *ssid, *passphrase, *device_id, *public_key_hex;
     uint16_t port;
+    const RootdMfiIdentity *identity; // daemon-owned, survives all workers
 } RootdIap2Config;
 
 bool rootd_iap2_configure(const RootdIap2Config *config);

@@ -11,9 +11,8 @@
 // public key (the pk pushed to the phone in 0x4301). After process/machine restarts it must be **the same key**,
 // otherwise the phone's pairing record becomes invalid and pairing must be redone every time.
 //
-// This is distinct from identity/ (MFi accessory identity pk8/p7b):
-//   · here is the **AirPlay pairing layer** identity (Ed25519) — generated per machine;
-//   · identity/ is the **Apple MFi certification** identity — shared by all machines (a separately supplied credential file, not code).
+// This Ed25519 pairing identity is generated per machine. The MFi accessory
+// identity comes separately from a coprocessor or optional identity/ files.
 #pragma once
 
 #include <openssl/evp.h>

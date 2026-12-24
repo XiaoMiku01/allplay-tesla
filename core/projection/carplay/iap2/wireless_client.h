@@ -62,8 +62,7 @@ struct WirelessTriggerConfig {
 
     // MFi (one of two sources; mfiIdentity takes precedence)
     std::string mfiDir;       ///< identity/ (identity.pk8 + certificate.p7b)
-    /// Externally injected identity (not owned; must outlive run()). For platforms where "the identity is not on the filesystem":
-    /// HarmonyOS reads the bytes from HAP rawfile, and future hardware MFi chips will use the same path.
+    /// The host may provide a chip or a file-backed identity. It must outlive run().
     const mfi::IMfiIdentity* mfiIdentity = nullptr;
 
     /// External cancellation flag (optional). After 0x4301 is sent, run() keeps the link alive for a long time until the phone disconnects;

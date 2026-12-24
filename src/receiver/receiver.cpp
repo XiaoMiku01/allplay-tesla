@@ -7,6 +7,7 @@
 #include "adapter_address.h"
 #include "app_icon.h"
 #include "receiver_status.h"
+#include "mfi_channel.h"
 #include "../rootd/rootd_iap2.h"
 #include "vehicle_inputs.h"
 #ifdef ALLPLAY_PARK_VIDEO
@@ -692,7 +693,12 @@ int receive([[maybe_unused]] const char* state) {
     // checks each control connection against rootd's current hotspot instead.
     cfg.bindAddr = "::";
     cfg.port = ALLPLAY_AIRPLAY_PORT;
-    cfg.mfiDir = "/tmp/allplay-tesla/identity";
+    // Rootd owns both the chip and the optional file identity. Keep the
+    // channel alive for the receiver, including the in-session iAP link.
+    auto identity = allplay::connectMfiChannel();
+    cfg.mfiDir.clear();
+    cfg.mfiIdentity = identity.get();
+    if (!identity) std::fputs("AllPlay MFi unavailable, CarPlay cannot authenticate\n", stderr);
     cfg.stateDir = "/tmp/allplay-tesla/phone-state";
     // Read rootd's current selection for each /info, including after a radio reset.
     cfg.readBtMac = [] {

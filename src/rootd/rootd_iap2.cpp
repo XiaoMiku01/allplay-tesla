@@ -97,7 +97,8 @@ public:
             try {
                 core::iap2::WirelessTrigger trigger(this, std::move(cfg));
                 trigger.setStageCb([](core::iap2::TriggerStage stage) {
-                    std::fprintf(stderr, "allplay-rootd: iAP2 stage=%d\n", int(stage));
+                    std::fprintf(stderr, "allplay-rootd: iAP2 stage=%d%s\n", int(stage),
+                        stage == core::iap2::TriggerStage::Authenticated ? " MFi accepted by phone" : "");
                 });
                 if (!trigger.run() && !cancelled_)
                     std::fputs("allplay-rootd: iAP2 ended before handoff\n", stderr);
@@ -126,7 +127,7 @@ bool present(const char *s) { return s && *s; }
 
 bool rootd_iap2_configure(const RootdIap2Config *cfg) {
     if (!cfg || !present(cfg->bt_mac) || !present(cfg->ip) || !cfg->port ||
-        !present(cfg->ssid) || !present(cfg->passphrase) || !present(cfg->identity_dir) ||
+        !present(cfg->ssid) || !present(cfg->passphrase) || !cfg->identity ||
         !present(cfg->device_id) || !present(cfg->public_key_hex) ||
         std::strlen(cfg->public_key_hex) != 64) return false;
     try {
@@ -139,7 +140,7 @@ bool rootd_iap2_configure(const RootdIap2Config *cfg) {
         next->ssid = cfg->ssid;
         next->passphrase = cfg->passphrase;
         next->securityType = 2;
-        next->mfiDir = cfg->identity_dir;
+        next->mfiIdentity = cfg->identity;
         next->name = ALLPLAY_RECEIVER_NAME;
         next->serial = next->deviceIdentifier = cfg->device_id;
         next->publicKeyHex = cfg->public_key_hex;

@@ -465,7 +465,7 @@ void WirelessTrigger::handleMessage(uint16_t msgId, const std::vector<uint8_t>& 
         bool ok = false;
         auto sig = mfi_ ? mfi_->signDigest(ch->payload.data(), ch->payload.size(), &ok)
                         : std::vector<uint8_t>{};
-        if (!ok) { error_ = "MFi signing failed (challenge length is not 32?)"; return; }
+        if (!ok) { error_ = "MFi challenge signing failed"; return; }
         Params p;
         p.bytes(0, sig);
         sendMessage(kAuthenticationResponse, p);
@@ -552,7 +552,7 @@ bool WirelessTrigger::run()
     transportSeen_ = false;
     startSessionSent_ = false;
 
-    // Identity sources: external injection (HarmonyOS rawfile / future hardware chip) > mfiDir > empty certificate
+    // Identity sources: host-supplied identity > mfiDir > empty certificate
     ownedMfi_.reset();
     mfi_ = cfg_.mfiIdentity;
     if (mfi_) {
