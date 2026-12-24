@@ -13,9 +13,8 @@
 //   4. make the adapter discoverable and pairable
 // Off removes the two UUIDs and restores the scan settings we changed.
 //
-// The hotspot switch calls qcar-connman's ToggleSap on /ConnmanDbus.  It waits
-// for SapEnabled and, like the proven manual sequence, retries false -> true
-// when the first true did not actually start beaconing.
+// The TCU uses ToggleSap and SapEnabled. Onboard Wi-Fi gets a separate
+// AP on its existing radio so the station can stay connected.
 #define _GNU_SOURCE
 #include "carplay_log.h"
 #include "radio_snapshot.h"
@@ -31,6 +30,8 @@
 #include "rootd_reconnect.h"
 #include "rootd_state.h"
 #include "rootd_wifi.h"
+#include "rootd_ap.h"
+#include "rootd_ap_dhcp.h"
 #include "rootd_firewall.h"
 #include "rootd_sim_share.h"
 #include "hotspot_info.h"
@@ -171,6 +172,7 @@ static void sync_sharing(const Hotspot *ap) {
         unlink(HOTSPOT_INFO_PATH);
     }
     SimShareState next = rootd_sim_share_sync(share_requested, ap, now_ms());
+    rootd_ap_dhcp_policy(ap && rootd_ap_matches(ap), next == SIM_SHARE_ACTIVE);
     if (next != share_state) {
         const char *status = next == SIM_SHARE_OFF ? "off" :
                              next == SIM_SHARE_WAIT_AP ? "waiting for hotspot" :
@@ -448,17 +450,19 @@ static int check_bluetooth(bool check_patch) {
 }
 
 // ---------------------------------------------------------------------------
-// Front TCU Bluetooth bootstrap
+// Front QCA Bluetooth bootstrap
 //
-// A QCA TCU can boot the Synergy stack. Its firmware may also contain
-// a bluez-tcu branch which attaches an HCI over /dev/ttyBtTcu, but
-// /usr/bin/bt-type never selects that branch. Switching avoids changing the
-// system image:
-//   * bind-mount a small bt-type override which reports bluez-tcu
+// A QCA TCU or direct UART can boot the Synergy stack. Its firmware may also
+// contain a bluez-tcu or bluez-qca branch, but /usr/bin/bt-type never selects
+// one. Switching avoids changing the system image:
+//   * bind-mount a small bt-type override which reports the BlueZ stack
 //   * give that file an XPin exception (or temporarily disable XPin)
-//   * put only the helpers that read bt-type or open the TCU serial port in
-//     AppArmor complain mode
+//   * for the TCU, put only the helpers that read bt-type or open its serial
+//     port in AppArmor complain mode. The direct UART already has usable
+//     AppArmor profiles, so those must stay in force.
 //   * restart the front btd and its QtCar client
+//   * the direct UART's qca2 driver downloads the patch and NVM itself, so
+//     its radio must be power-cycled instead of reusing Synergy's firmware
 //
 // Do not replace the AppArmor profiles of btd, bluetoothd, btd-helper or
 // obexd: an empty complain profile removes their D-Bus permissions, and btd
@@ -505,17 +509,36 @@ static bool front_bt_write(const char *path, const char *text, mode_t mode) {
     return ok;
 }
 
-static bool front_bt_supported(void) {
+static bool front_bt_supported(const char *target) {
     static const char *const paths[] = {
-        "/sys/bus/platform/devices/TCU0001:00",
         "/usr/bin/bt-type", "/usr/bin/btattach", "/etc/sv/btd/run", "/etc/sv/btattach/run",
-        "/usr/bin/bt-power", "/usr/bin/bt-power-tcu", "/etc/sv/bt-tunnel/run",
-        "/etc/sv/qtcar-bluetooth/run", "/etc/sandbox.d/vars/btd.bluez.tcu.vars",
-        "/etc/sandbox.d/vars/btattach.tcu.vars",
+        "/usr/bin/bt-power", "/etc/sv/qtcar-bluetooth/run",
     };
     for (size_t i = 0; i < sizeof paths / sizeof *paths; ++i)
         if (access(paths[i], F_OK)) return false;
-    return true;
+    if (!strcmp(target, "bluez-tcu")) {
+        static const char *const tcu[] = {
+            "/sys/bus/platform/devices/TCU0001:00", "/usr/bin/bt-power-tcu",
+            "/etc/sv/bt-tunnel/run", "/etc/sandbox.d/vars/btd.bluez.tcu.vars",
+            "/etc/sandbox.d/vars/btattach.tcu.vars",
+        };
+        for (size_t i = 0; i < sizeof tcu / sizeof *tcu; ++i)
+            if (access(tcu[i], F_OK)) return false;
+        return true;
+    }
+    if (!strcmp(target, "bluez-qca")) {
+        static const char *const qca[] = {
+            "/sys/bus/platform/devices/BTQC6595:00", "/dev/ttyBT", "/usr/bin/bt-power-mcu",
+            "/etc/sv/bluetoothd/run", "/etc/sv/btd-helper/run",
+            "/etc/sv/dbus-session-btd/run", "/etc/sv/obexd/run", "/etc/sv/dbus/run",
+            "/etc/kafel/btd.kafel", "/etc/kafel/btattach.kafel",
+            "/etc/sandbox.d/vars/btd.bluez.vars", "/etc/sandbox.d/vars/btattach.vars",
+        };
+        for (size_t i = 0; i < sizeof qca / sizeof *qca; ++i)
+            if (access(qca[i], F_OK)) return false;
+        return true;
+    }
+    return false;
 }
 
 static bool front_bt_marker_present(void) {
@@ -544,7 +567,10 @@ static bool front_bt_xpin_allow(void) {
     }
     unsigned int fd = (unsigned int)lfd;
     int rc = ioctl(cfd, XPIN_IOC_ADD_EXCEPTIONS, &fd);
-    if (rc < 0) logmsg("front Bluetooth XPin exception import: %s", strerror(errno));
+    if (rc < 0 && errno != EINPROGRESS && errno != EALREADY)
+        logmsg("front Bluetooth XPin exception import: %s", strerror(errno));
+    else if (rc < 0)
+        rc = 0; // The exception was already imported by an earlier attempt.
     close(lfd);
     close(cfd);
     return rc == 0;
@@ -686,29 +712,51 @@ static bool front_bt_settled(void) {
     return false;
 }
 
-static bool front_bt_activate(void) {
+static const char *front_bt_target(FrontImage *image) {
+    // Choose by the active selector first, so a board that exposes both
+    // platform devices can never take the other transport's handover path.
+    if (rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu"))
+        return rootd_front_tcu_ready(image) ? "bluez-tcu" : NULL;
+    if (rootd_adapter_stack_is("qca") || rootd_adapter_stack_is("bluez-qca"))
+        return rootd_front_uart_ready(image) ? "bluez-qca" : NULL;
+    return NULL;
+}
+
+static bool front_bt_target_attached(const char *target) {
+    if (!strcmp(target, "bluez-qca"))
+        return rootd_adapter_stack_is("qca") || rootd_adapter_stack_is("bluez-qca");
+    if (!strcmp(target, "bluez-tcu"))
+        return rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu");
+    return false;
+}
+
+static bool front_bt_activate(const char *target) {
+    char script[64];
     if (mkdir("/run/allplay", 0755) < 0 && errno != EEXIST) {
         logmsg("front Bluetooth: create /run/allplay: %s", strerror(errno));
         return false;
     }
-    if (!front_bt_write(FRONT_BT_TYPE, "#!/bin/sh\necho bluez-tcu\n", 0755)) {
+    if (snprintf(script, sizeof script, "#!/bin/sh\necho %s\n", target) >= (int)sizeof script ||
+        !front_bt_write(FRONT_BT_TYPE, script, 0755)) {
         logmsg("front Bluetooth: write %s: %s", FRONT_BT_TYPE, strerror(errno));
         return false;
     }
     if (!front_bt_xpin_allow())
         logmsg("front Bluetooth: XPin exception unavailable, retrying after verification");
-    if (!front_bt_apparmor()) return false;
+    // The direct UART uses the stock bluez-qca helpers, whose profiles are
+    // already sufficient. Only the TCU helpers need temporary complain mode.
+    if (!strcmp(target, "bluez-tcu") && !front_bt_apparmor()) return false;
     if (!front_bt_mount()) return false;
-    if (!rootd_adapter_stack_is("bluez-tcu")) {
+    if (!rootd_adapter_stack_is(target)) {
         front_bt_xpin_disable();
-        if (!rootd_adapter_stack_is("bluez-tcu")) {
+        if (!rootd_adapter_stack_is(target)) {
             logmsg("front Bluetooth: bt-type still reports the Synergy stack");
             front_bt_unmount();
             return false;
         }
     }
 
-    logmsg("front Bluetooth: switching front TCU to firmware bluez-tcu");
+    logmsg("front Bluetooth: switching front to firmware %s", target);
     // Stop the XML writer before deciding which format is on disk. The
     // native LGIT migration removes Synergy records even when it imports
     // zero devices. Keep the original inode out of that migration only
@@ -716,6 +764,10 @@ static bool front_bt_activate(void) {
     if (front_bt_service("stop", "btd") || !running ||
         !rootd_front_store_park(FRONT_BT_STORE)) {
         logmsg("front Bluetooth: unsafe pairing store transition, cancelling");
+        goto rollback;
+    }
+    if (!strcmp(target, "bluez-qca") && front_bt_service("cycle", NULL) != 0) {
+        logmsg("front Bluetooth: direct QCA power cycle failed");
         goto rollback;
     }
     if (front_bt_service("start", "btd") != 0) {
@@ -733,7 +785,7 @@ static bool front_bt_activate(void) {
     if (!front_bt_settled()) goto rollback;
     if (!rootd_front_store_restore(FRONT_BT_STORE))
         logmsg("front Bluetooth: pairing store conflict, preserving both files");
-    logmsg("front Bluetooth: firmware bluez-tcu attached a controller");
+    logmsg("front Bluetooth: firmware %s attached a controller", target);
     return true;
 
 rollback:
@@ -754,8 +806,11 @@ static bool front_native_idle(void) {
 // A killed daemon may leave the original inode parked. Resume the
 // transaction only if there is no second database at the active name.
 static void front_bt_recover_store(void) {
-    if (required_adapter == ADAPTER_REAR || access("/sys/bus/platform/devices/TCU0001:00", F_OK) ||
-        !(rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu")) ||
+    if (required_adapter == ADAPTER_REAR ||
+        (access("/sys/bus/platform/devices/TCU0001:00", F_OK) &&
+         access("/sys/bus/platform/devices/BTQC6595:00", F_OK)) ||
+        !(rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu") ||
+          rootd_adapter_stack_is("qca") || rootd_adapter_stack_is("bluez-qca")) ||
         rootd_front_store_inspect(FRONT_BT_STORE) != FRONT_STORE_PARKED) return;
     if (front_bt_marker_present() && !front_bt_settled()) {
         logmsg("front Bluetooth: pairing store recovery waiting for a stable controller");
@@ -780,14 +835,10 @@ static bool front_bt_maybe_switch(void) {
         front_bt_ready = false;
     }
     if (t < front_bt_retry_at) return false;
-    if (rootd_front_uart_synergy()) {
-        logmsg("front Bluetooth: direct QCA UART uses Synergy, waiting for a native BlueZ controller");
-        front_bt_retry_at = t + 30000;
-        return false;
-    }
     FrontImage image;
-    if (!front_bt_supported() || !rootd_adapter_stack_is("qca-tcu") || !rootd_front_tcu_ready(&image)) {
-        logmsg("front Bluetooth: QCA TCU transport or firmware pair not confirmed, deferring");
+    const char *target = front_bt_target(&image);
+    if (!target || !front_bt_supported(target) || !front_bt_target_attached(target)) {
+        logmsg("front Bluetooth: QCA transport or firmware pair not confirmed, deferring");
         front_bt_retry_at = t + 30000;
         return false;
     }
@@ -799,7 +850,7 @@ static bool front_bt_maybe_switch(void) {
         front_bt_retry_at = now_ms() + 30000;
         return false;
     }
-    if (!front_bt_activate()) {
+    if (!front_bt_activate(target)) {
         if (++front_bt_handover_failures >= 2 || front_guard.attempts >= 2) {
             // A failed handover has already rolled the selector back.
             logmsg("front Bluetooth: handover retries exhausted, checking for a rear controller");
@@ -979,6 +1030,9 @@ static int read_boolean(const char *dest, const char *path, const char *iface, c
 }
 
 static int sap_enabled(void) {
+    if (rootd_ap_owned()) return rootd_ap_enabled(ensure_bus() ? bus : NULL);
+    int tcu = rootd_wifi_tcu();
+    if (tcu != 1) return tcu; // idle onboard AP, or unknown platform
     return read_boolean(CONNMAN_DEST, CONNMAN_PATH, CONNMAN_IFACE, "SapEnabled");
 }
 
@@ -1015,10 +1069,19 @@ static void sync_switches(void) {
     actual_hotspot = sap_enabled();
     Hotspot next;
     radios.wifi = rootd_wifi_probe(actual_hotspot, now_ms(), &next);
+    if (rootd_ap_owned() && radios.wifi == WIFI_READY && !rootd_ap_matches(&next)) {
+        next = (Hotspot){0};
+        radios.wifi = WIFI_NO_LINK;
+    }
     // SapEnabled can stay true through a rename, DHCP change or AP restart.
     // Retire the old handoff before publishing a different identity.
     if (hotspot.index && !hotspot_equal(&hotspot, &next)) withdraw_hotspot();
     observe_suspend();
+    // The board can lose its virtual interface during a driver restart.
+    // Reuse the bounded wake path, without adopting another application's AP.
+    if (rootd_ap_owned() && (radio.wanted & WAKE_AP) && !radio.ap_off_requested &&
+        now_ms() >= radio.freeze_until && (actual_hotspot == 0 || radios.wifi == WIFI_NO_LINK))
+        radio.repair |= WAKE_AP;
     resume_radios();
     if (radio.repair & WAKE_AP) {
         if (hotspot.index) withdraw_hotspot();
@@ -1086,6 +1149,14 @@ static bool connman_get_string(const char *property, char *out, size_t cap, int 
     return ok;
 }
 
+static bool hotspot_credentials(HotspotInfo *info, int timeout_ms) {
+    // A ConnMan change while this AP is running must not change the
+    // credentials handed to a phone until the new network is actually up.
+    if (rootd_ap_owned()) return rootd_ap_info(info);
+    return connman_get_string("SapSsid", info->ssid, sizeof info->ssid, timeout_ms) &&
+           connman_get_string("SapPwd", info->password, sizeof info->password, timeout_ms);
+}
+
 // Never put AP credentials in the public state or on the command socket.
 // The accepted peer is the verified settings executable, even without BT.
 static void reply_hotspot_info(void) {
@@ -1094,8 +1165,7 @@ static void reply_hotspot_info(void) {
     HotspotInfo info = {0};
     if (share_requested && hotspot.index && actual_hotspot == 1 &&
         !(rootd_control_pending() & WAKE_AP) && sap_enabled() == 1 &&
-        connman_get_string("SapSsid", info.ssid, sizeof info.ssid, 600) &&
-        connman_get_string("SapPwd", info.password, sizeof info.password, 600) && running)
+        hotspot_credentials(&info, 600) && running)
         send(fd, &info, sizeof info, MSG_NOSIGNAL | MSG_DONTWAIT);
     explicit_bzero(&info, sizeof info);
     close(fd);
@@ -1143,22 +1213,28 @@ static bool phone_pubkey_hex(char out[65]) {
 
 static void refresh_iap2_config(void) {
     if (!hotspot.index || (radio.repair & WAKE_AP) || rootd_mfi_missing()) return;
-    char ssid[256], pwd[256] = {0}, dev[64], pk[65], path[1024];
+    char dev[64], pk[65], path[1024];
+    HotspotInfo info = {0};
     bool ok = false;
     if (!rootd_bluetooth_running() || adapter_live() != 1 ||
         !allplay_publish_address(ADAPTER_ADDRESS_PATH, adapter.address, viewer_group)) goto done;
-    if (!connman_get_string("SapSsid", ssid, sizeof ssid, 5000) ||
-        !connman_get_string("SapPwd", pwd, sizeof pwd, 5000)) goto done;
+    uint8_t channel = 0;
+    if (rootd_ap_owned() && !rootd_ap_channel(&hotspot, &channel)) {
+        if (!next_iap2_refresh) logmsg("onboard AP channel unavailable, deferring iAP2");
+        goto done;
+    }
+    if (!hotspot_credentials(&info, 5000)) goto done;
     base_path(path, sizeof path, "phone-state/device_id");
     if (!read_one_line(path, dev, sizeof dev) || !phone_pubkey_hex(pk)) goto done;
     const RootdIap2Config config = {
         .bt_mac = adapter.address, .ip = hotspot.ip, .port = ALLPLAY_AIRPLAY_PORT,
-        .ssid = ssid, .passphrase = pwd, .identity = rootd_mfi_identity(),
+        .ssid = info.ssid, .passphrase = info.password, .identity = rootd_mfi_identity(),
+        .channel = channel,
         .device_id = dev, .public_key_hex = pk,
     };
     ok = rootd_iap2_configure(&config);
 done:
-    explicit_bzero(pwd, sizeof pwd);
+    explicit_bzero(&info, sizeof info);
     if (!ok) {
         rootd_iap2_clear_config();
         if (!next_iap2_refresh) logmsg("iAP2 configuration unavailable, will retry");
@@ -1195,7 +1271,8 @@ static bool front_repair_allowed(void) {
            now_ms() >= radio.freeze_until && !(rootd_control_pending() & WAKE_BT) &&
            front_receiver_idle() && !rootd_discovery_active() &&
            bt_state == BT_ADVERTISING && rootd_bluetooth_running() &&
-           front_bt_mounted() && front_bt_marker_present() && front_bt_supported();
+           front_bt_mounted() && front_bt_marker_present() &&
+           front_bt_supported(adapter.direct_qca ? "bluez-qca" : "bluez-tcu");
 }
 
 static bool front_mismatch_confirmed(const AllplayAdapter *a, const FrontPatch *previous) {
@@ -1286,6 +1363,23 @@ static void front_guard_tick(void) {
 }
 
 static bool sap_toggle(bool enabled) {
+    if (rootd_ap_owned()) {
+        withdraw_hotspot();
+        if (!rootd_ap_stop(ensure_bus() ? bus : NULL)) return false;
+        if (!enabled) return true;
+    }
+    int tcu = rootd_wifi_tcu();
+    if (tcu < 0) return false;
+    if (!tcu) {
+        if (!enabled) return true;
+        HotspotInfo info = {0};
+        bool ok = hotspot_credentials(&info, 1500) && running &&
+                  !(rootd_control_pending() & WAKE_AP) && ensure_bus() &&
+                  rootd_ap_start(bus, &info);
+        explicit_bzero(&info, sizeof info);
+        if (!ok) logmsg("onboard AP unavailable, leaving the Wi-Fi station unchanged");
+        return ok;
+    }
     DBusMessage *msg = dbus_message_new_method_call(
         CONNMAN_DEST, CONNMAN_PATH, CONNMAN_IFACE, "ToggleSap");
     if (!msg) return false;
@@ -1322,6 +1416,11 @@ static bool hotspot_enable(void) {
     if (running && sap_toggle(true) && wait_sap(1, 15000)) {
         logmsg("Wi-Fi hotspot enabled");
         return true;
+    }
+    if (rootd_ap_owned() || rootd_wifi_tcu() != 1) {
+        if (rootd_ap_owned() && !sap_toggle(false))
+            logmsg("onboard AP cleanup incomplete");
+        return false;
     }
     // BlueZ/Connman can leave SapEnabled stuck after an earlier failure.
     // The manual recovery sequence was ToggleSap(false) then ToggleSap(true).
@@ -1402,7 +1501,7 @@ static void resume_bluetooth(long long t) {
 static int hotspot_link(void) {
     if (radios.wifi == WIFI_UNKNOWN || radios.wifi == WIFI_STARTING) return -1;
     if (radios.wifi != WIFI_READY) return 0;
-    if (access("/sys/bus/platform/devices/TCU0001:00", F_OK)) return 1;
+    if (rootd_wifi_tcu() != 1) return 1;
     // Some installations cannot query the modem. In that case retain the
     // confirmed SapEnabled + UP + IPv4 result instead of blocking iAP2.
     FILE *f = popen("TCUCTL_TIMEOUT=2 /usr/bin/timeout 4 /usr/bin/tcuctl hostapd is-beaconing 2>/dev/null", "re");
@@ -1986,6 +2085,8 @@ static int serve(void) {
     withdraw_hotspot();
     forget_adapter();
     rootd_state_previous(&actual_bt, &actual_hotspot);
+    if (rootd_wifi_tcu() == 0 && !rootd_ap_recover())
+        logmsg("onboard AP ownership or cleanup uncertain, deferring setup");
     observe_suspend();
     // Our profiles disappeared with the old daemon. ConnMan outlives it,
     // so read its live AP state instead of restoring a stale request.
@@ -2070,6 +2171,10 @@ static int serve(void) {
     rootd_input_peers_close();
     rootd_state_close();
     withdraw_hotspot();
+    if (rootd_ap_owned() && !rootd_ap_stop(bus)) {
+        logmsg("onboard AP cleanup incomplete");
+        restored = false;
+    }
     if (share_state != SIM_SHARE_OFF) restored = false;
     bluetooth_disable();
     unlink(CONTROL_PATH);

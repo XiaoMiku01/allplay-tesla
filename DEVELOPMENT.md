@@ -144,26 +144,26 @@ allplay-tesla/
 
 #### 前后排支持范围
 
-在 CN 2026.26.200.11 的 rootfs 中，`/usr/bin/is-tcu-available` 检查 `TCU0001:00`。有 TCU 时，`/usr/bin/bt-type` 选择 `qca-tcu` 或 `qca-elektra`，`/etc/sv/btd/run` 启动前排 `stack-synergy`。固件保留了 `bluez-tcu` 和 `btattach` 分支，这版选择脚本不会自动进入。带后屏和相应 USB 蓝牙硬件的车型由 `/etc/sv/btd-rear/run` 启动 `stack-bluez-rear`。
+在 CN 2026.26.200.11 的 rootfs 中，`/usr/bin/is-tcu-available` 检查 `TCU0001:00`。有 TCU 时，`/usr/bin/bt-type` 选择 `qca-tcu` 或 `qca-elektra`，`/etc/sv/btd/run` 启动前排 `stack-synergy`。直连 QCA7605（`BTQC6595:00`、`/dev/ttyBT`）由 `bt-type` 选择 `qca`。固件保留了 `bluez-tcu`、`bluez-qca` 和 `btattach` 分支，这版选择脚本不会自动进入前两条 BlueZ 分支。带后屏和相应 USB 蓝牙硬件的车型由 `/etc/sv/btd-rear/run` 启动 `stack-bluez-rear`。
 
-原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。AllPlay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程，因此需要切换到固件的 `bluez-tcu` 分支。
+原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。AllPlay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程，因此需要切换到固件的 `bluez-tcu` 或 `bluez-qca` 分支。
 
 #### 前排 BlueZ 切换
 
-`restart_media.sh` 默认由 `allplay-rootd` 自动选择蓝牙控制器。已有可用的 BlueZ 控制器时直接使用，找不到可用控制器时才尝试切换前排到固件自带的 `bluez-tcu` 分支。启动脚本保留外部传入的 `ALLPLAY_BT_ADAPTER`，需要固定某一侧时可显式设为 `front` 或 `rear`。
+`restart_media.sh` 默认由 `allplay-rootd` 自动选择蓝牙控制器。已有可用的 BlueZ 控制器时直接使用，找不到可用控制器时才尝试切换前排到固件自带的 `bluez-tcu` 或 `bluez-qca` 分支。启动脚本保留外部传入的 `ALLPLAY_BT_ADAPTER`，需要固定某一侧时可显式设为 `front` 或 `rear`。
 
-1. 写 `/run/allplay/bt-type`，把 `/usr/bin/bt-type` bind mount 到它。先给替换文件添加 XPin exception；若 exception 导入失败或仍被 XPin 拒绝，再临时写 `/sys/kernel/security/xpin/enforce=0`。随后确认 `/usr/bin/bt-type` 确实返回 `bluez-tcu`，不会在脚本仍不可执行时重启 `btd`；旧脚本曾由此误入 `stack-lgit`。
-2. 仅把 `/usr/bin/btattach`、`/usr/bin/bt-power-tcu`、`/usr/bin/bttcuctl`、`/usr/bin/bt-reset` 的 AppArmor profile 加载为 complain。不要替换 `btd`、`bluetoothd`、`btd-helper` 或 `obexd` 的 profile：实车确认清空 `btd` profile 后它无法连接系统 D-Bus，日志会出现 `Not connected to DBus`。
-3. 仅在原厂栈为 `qca-tcu`、TCU 串口和服务齐全、车载固件目标明确时切换。先确认 P 挡、零车速和原厂前排空闲，停止前排 `btd` 并保护 Synergy 配对库，再启动 BlueZ。等待 5 秒后检查 `/var/run/btd/bt-front`，再等最多 10 秒。控制器就绪后重启 `qtcar-bluetooth`，让原厂蓝牙客户端重新绑定。若控制器未出现，尝试恢复 Synergy。
+1. 写 `/run/allplay/bt-type`，把 `/usr/bin/bt-type` bind mount 到它。先给替换文件添加 XPin exception；若 exception 导入失败或仍被 XPin 拒绝，再临时写 `/sys/kernel/security/xpin/enforce=0`。随后确认 `/usr/bin/bt-type` 确实返回目标分支（`bluez-tcu` 或 `bluez-qca`），不会在脚本仍不可执行时重启 `btd`；旧脚本曾由此误入 `stack-lgit`。再次导入已存在的例外会返回 `EINPROGRESS`，按已放行处理。
+2. TCU 只把 `/usr/bin/btattach`、`/usr/bin/bt-power-tcu`、`/usr/bin/bttcuctl`、`/usr/bin/bt-reset` 的 AppArmor profile 加载为 complain。直连 QCA 使用原厂 `bluez-qca` 对应的 AppArmor profile，实测无需改 complain。不要替换 `btd`、`bluetoothd`、`btd-helper` 或 `obexd` 的 profile：实车确认清空 `btd` profile 后它无法连接系统 D-Bus，日志会出现 `Not connected to DBus`。
+3. 仅在原厂栈为 `qca-tcu` 或 `qca`、对应串口和服务齐全、车载固件目标明确时切换。先确认 P 挡、零车速和原厂前排空闲，停止前排 `btd` 并保护 Synergy 配对库，再启动 BlueZ。直连 QCA 在启动 `btd` 前还要调用 `bt-power cycle`：`bluez-qca` 的 `btattach -P qca2` 会自行重新下载补丁和 NVM，不能复用已加载 Synergy 补丁的控制器。等待 5 秒后检查 `/var/run/btd/bt-front`，再等最多 10 秒。控制器就绪后重启 `qtcar-bluetooth`，让原厂蓝牙客户端重新绑定。若控制器未出现，尝试恢复 Synergy。
 
-实车上前排为 `hci1`，在 `/sys` 中属于虚拟控制器，地址与原厂前排 `adapterAddress` 相同。切换过程中后排 `hci0` 和 `btd-rear` 持续运行。控制器编号可能改变，实际归属以标记文件和地址为准。切换不会写回 rootfs，重启车机后默认恢复 Synergy，rootd 会按需再次切换。仅关闭 CarPlay 蓝牙不会切回 Synergy。前排 BlueZ 使用独立配对库，首次使用可能需要重新配对。
+TCU 实车上前排为 `hci1`，在 `/sys` 中属于虚拟控制器；直连 QCA 切换后是 UART 控制器，本车为 `hci0`。地址与原厂前排 `adapterAddress` 相同。切换过程中后排 `hci0` 和 `btd-rear` 持续运行。控制器编号可能改变，实际归属以标记文件和地址为准。切换不会写回 rootfs，重启车机后默认恢复 Synergy，rootd 会按需再次切换。仅关闭 CarPlay 蓝牙不会切回 Synergy。前排 BlueZ 使用独立配对库，首次使用可能需要重新配对。
 
 #### 前排补丁检测与恢复
 
 rootd 按硬件能力和实际运行的 RAM 补丁判断，不按整车版本、平台代号、BlueZ 版本或固定的 LMP 子版本放行。
 
-- 检查 TCU 设备、`/dev/ttyBtTcu` 字符设备链接和原厂服务。读取 `/lib/firmware` 及其 `qca` 子目录中同代 `gnnvNN_tcu.bin` 和 `gnbtfwNN.tlv` 的文件头，从 TLV 获取产品号、ROM 和目标补丁号。缺失、格式异常、目标冲突或链接指向固件目录之外时不切栈。
-- 用前后排标记、原厂地址、BlueZ 服务进程和 HCI UART 地址核对前排身份。先读取 HCI 本地版本，确认厂商为 Qualcomm 且 LMP 子版本与原厂报告一致，再查询 QCA 的产品号、ROM、SoC 和 RAM 补丁号。报文格式参考 Linux [btqca.c](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.c) 和 [btqca.h](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.h)。补丁和 NVM 均由原厂 Synergy 初始化，rootd 只读版本，不下发补丁。
+- 检查 TCU 设备、`/dev/ttyBtTcu` 字符设备链接和原厂服务。读取 `/lib/firmware` 及其 `qca` 子目录中同代 `gnnvNN_tcu.bin` 和 `gnbtfwNN.tlv` 的文件头，从 TLV 获取产品号、ROM 和目标补丁号。缺失、格式异常、目标冲突或链接指向固件目录之外时不切栈。直连 QCA 用 `BTQC6595:00`、`/dev/ttyBT` 和同代 `gnnvNN.bin` 做同样的目标检查，两个传输的 NVM 分开匹配。
+- 用前后排标记、原厂地址、BlueZ 服务进程和 HCI UART 地址核对前排身份。先读取 HCI 本地版本，确认厂商为 Qualcomm 且 LMP 子版本与原厂报告一致，再查询 QCA 的产品号、ROM、SoC 和 RAM 补丁号。报文格式参考 Linux [btqca.c](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.c) 和 [btqca.h](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btqca.h)。TCU 的补丁和 NVM 由原厂 Synergy 初始化；直连 QCA 切到 `bluez-qca` 后由内核 `qca2` 驱动下载，rootd 只读版本，不主动下发补丁。
 - 只有产品号和 ROM 与目标一致且响应有效，才比较补丁号。即使运行版本从未见过或高于目标，同样按不匹配处理。无法读取、版本字段无效、硬件不符或控制器归属有疑问时等待下次采样，不重启、不计失败。
 
 运行 `allplay-rootd --check-front-firmware` 可独立检查前排。下列脚本默认使用运行中的 rootd，也可传入待测二进制的绝对路径。检查不启动服务、不搜索、不访问配对库。输出中的 `allplay_selected` 表示 AllPlay 当前是否选择了这个前排控制器。
@@ -179,6 +179,8 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 | 2 | `unknown` | 无法确认硬件、固件或运行状态，或当前 rootd 不支持该检查 |
 
 **守护和回退**
+
+以下 TCU 二次恢复和回退预算仅用于 `bluez-tcu`。直连 `bluez-qca` 只做初次切栈，补丁状态仍会上报，但不触发这里的重启或回退。
 
 1. 切栈时只识别配对文件的 XML 根标签。Synergy 库在原目录原子改名为 `.allplay-synergy-bt_devices.xml`，保留原 inode 和权限。BlueZ 和 QtCarBluetooth 重启、前排连续稳定约 4 秒后恢复原名。切换失败时回退，rootd 异常退出后下次启动检查遗留暂存。遇到 LGIT、备份、格式异常或文件冲突时暂停切换，不覆盖目标文件。
 2. 前排广播期间，匹配时每 10 秒采样，其他状态每 5 秒采样。对 AllPlay 接管的前排，发现不匹配时暂停新搜索。连续两次读到同一控制器、同一目标和同一组不匹配的版本才考虑恢复。更换控制器或读取失败会中断连续采样。
@@ -210,9 +212,12 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 同为 Spinach，前排也可能使用 QCA 串口。以车机的 `bt-type`、控制器归属和串口设备为准。直连使用 `/dev/ttyBT`、`gnnvNN.bin` 和同代 `gnbtfwNN.tlv`。TCU 使用 `/dev/ttyBtTcu` 和 `gnnvNN_tcu.bin`。两类 NVM 分开匹配。
 
-- `qca` 对应原厂 Synergy。确认直连硬件时保留原厂栈，不切换、断电或迁移配对库。自动选择仍可使用可用的后排。BlueZ 无服务且前后排均无控制器标记时，`--check-bluetooth` 返回 1。查询被拒、超时或服务缺失但标记仍在时返回 3。未找到可用的前排时，`--check-front-firmware` 返回 2。诊断区分固件文件的 `expected` 和实时控制器的 `running`，无法直接读取时保留 `unknown`。
-- 原厂已提供 `bluez-qca` 前排控制器时，沿用下文 BCM 的原厂配对代理和双重确认，显示 `stack=bluez-qca pairing=native`。仅在前排标记、服务、硬件、固件和控制器匹配时读 QCA 版本。连续不匹配也只记录状态，不触发 TCU 的重启、回退或暂停搜索。该路径已通过本地模拟，仍待原厂启用此分支的实车验证。
+- `qca` 对应原厂 Synergy。没有其它可用 BlueZ 控制器时，rootd 按上文步骤临时切换到固件 `bluez-qca`，并先断电重启控制器。自动选择仍可使用可用的后排。BlueZ 无服务且前后排均无控制器标记时，`--check-bluetooth` 返回 1。查询被拒、超时或服务缺失但标记仍在时返回 3。未找到可用的前排时，`--check-front-firmware` 返回 2。诊断区分固件文件的 `expected` 和实时控制器的 `running`，无法直接读取时保留 `unknown`。
+- `bluez-qca` 保留原厂确认代理，日志中的 `pairing=native` 指该代理。仅在前排标记、服务、硬件、固件和控制器匹配时读 QCA 版本。连续不匹配也只记录状态，不触发 TCU 的重启、回退或暂停搜索。
+- 用户选择本轮新发现的手机后，停止原厂搜索，由 BlueZ 调用 `Device1.Pair`。等调用成功、`Paired` 和 `Bonded` 均为真，且原厂 `devicePaired` 确认后，仅对从发现起一直处于阻止状态的这台手机写一次 `Blocked=false`。读回已放行且未连接时调用一次 `Device1.Connect`。`Connected` 和 `ServicesResolved` 同时为真后再稳定复查 1.5 秒。服务更换、设备身份变化、请求被拒或再次阻止时结束本轮。此流程不处理旧设备，不设置 `Trusted`，也不在守护循环中反复解除阻止。
+- `rootd-discovery` 用隔离 D-Bus 测试延迟确认、连接中断、再次阻止、拒绝和取消。实车手动调用 BlueZ 配对后曾观察到绑定成功但 `Blocked=true`。解除一次并连接后，连续观察 66 秒，原厂电话和媒体均已连接，期间未再次阻止。新版设置页的完整配对流程仍待实车验证。
 - 一台 Spinach 实车的直连 QCA7605 V2 使用 Synergy，启动日志报告 RAM `0x4D41`、NVM `0x0009`。临时选择脚本被 XPin 拒绝，原厂服务进入 `stack-lgit`，未出现前排 HCI。自动恢复后核实原始配对库、串口参数和服务状态。在 P 挡、零车速、无通话和媒体连接时，手机停在蓝牙设置页，原厂前排搜索 12 秒，约第 6 秒发现一台 iPhone。未发起配对。该结果只验证 Synergy 搜索，尚未验证 AllPlay 的 iAP2 和投屏。
+- 2026-12-24 在这台直连 QCA7605 V2 上验证：`--check-front-firmware` 在切换前读出目标 `expected=0x4D41`。构建的 rootd 在 P 挡、零车速下请求打开蓝牙后，导入 `/run/allplay/bt-type` 的 XPin exception，覆盖脚本返回 `bluez-qca`；停止 Synergy、暂存配对库后先 `bt-power cycle` 再启动 `btd`，内核 `qca2` 重新下载 `gnbtfw20.tlv` 和 `gnnv20.bin`，日志出现 `QCA setup on UART is completed` 和前排 `hci0`，rootd 随后记录 `selected hci0 (front, BR/EDR) stack=bluez-qca pairing=native` 并开启广播。若跳过断电，内核会在 Synergy 已加载补丁的控制器上再次下发 TLV，报 `QCA Failed to send TLV segment (-110)` 并触发硬件错误 `0x40`。验证后恢复了 `qca`/Synergy；iAP2 和投屏仍需验证。
 
 #### 原厂前排 BlueZ BCM
 
@@ -243,7 +248,23 @@ CN 2026.26.200.11 的 TCU 实车上，前排运行 `stack-synergy tcu`，原厂�
 
 ### 热点
 
-热点开启后，守护进程识别实际接口、IPv4 和前缀长度。200.11 的 TCU 按 `eth0` 上的 VLAN 22 识别热点，板载无线网卡按 AP 模式及其网桥识别。结果写入 `/run/allplay-rootd.hotspot`，不包含热点名称或密码。接收器按当前热点核对新的控制连接。
+热点开关由 `rootd` 按硬件选择。检测到 `TCU0001:00` 时优先使用原厂 ConnMan 的 `ToggleSap`、`SapEnabled` 和原有重试流程，200.11 上按 `eth0` 的 VLAN 22 识别热点。平台信息不可读时暂停操作。确认没有 TCU 后才探测板载 Wi-Fi，不依赖车型或固件版本号。
+
+板载分支见 [rootd_ap.c](src/rootd/rootd_ap.c)。保持车机 Wi-Fi 开启，通过 `iw dev` 找到唯一的 managed 接口，在同一块无线网卡上检查 STA 与 AP 并发能力。优先用当前 Wi-Fi 信道，已连接时只有硬件允许多信道并发才可改用其他可用频率。跳过禁用、禁止主动发射和雷达检测信道。若无线驱动未加载、已有 AP、接口名冲突或条件不满足，放弃启动，不关闭原连接，也不调用需要网桥的 `ToggleSap`。
+
+独立接口 `allplayap0` 必须与原接口同属一个 phy 且 MAC 不同。仅在此接口上停用 IPv6，使用系统 wpa_supplicant 的 D-Bus 接口创建临时 WPA2-PSK 网络。热点名和密码取自 ConnMan 的 `SapSsid` 和 `SapPwd`，参数无效时不开热点。iAP2 和设置页使用这次启动时的值。只有 wpa_supplicant 确认当前网络已就绪、DHCP 正在运行，且内核报告的 AP 接口、索引、IPv4 和前缀均吻合，才发布 `/run/allplay-rootd.hotspot`。接收器按该快照核对新连接，快照不含热点名和密码。
+
+从 `192.168.247.0/29` 到 `192.168.240.0/29` 依次排除与现有路由重叠的网段。车机使用 .1，内置 DHCP 只在新接口上分配 .2 至 .6。要求 FORWARD 默认策略为 DROP。专用输入和输出链先允许 DHCP，CarPlay 复用现有的按接口放行规则。热点发布并完成首轮共享状态检查后，DHCP 才响应客户端。
+
+Spinach 实车的 INPUT 链末尾依次拒绝 UDP、TCP 和其余协议。在这些规则之后追加入口会导致手机已关联却一直拿不到 IP，专用链的 DHCP 计数保持为零。[rootd_ap_filter.c](src/rootd/rootd_ap_filter.c) 仅在完整匹配这三条尾部规则时将 `allplayap0` 的入口插在它们之前，保留前面的接口限制与 INVALID 丢弃规则。其他布局仍按原方式追加。关热点时按接口与目标链精确删除入口。
+
+板载热点向 iAP2 交接时，用 `iw dev allplayap0 info` 读取实际主信道，核对接口名、索引、AP 类型和频率。不能用中心频率、原 Wi-Fi 的信道或启动时的候选值代替。读不到有效主信道时暂缓交接并重试。TCU 继续沿用原值 0。Wi-Fi 配置（`0x5703`）与会话启动请求（`0x4301`）取自同一份配置，后者携带当前热点 IPv4 和接收器端口。日志只记录信道、安全类型和本地端点，不记录热点名、密码或原始报文。
+
+排查时对比热点快照、`iw` 主信道和两条 iAP2 日志。stage 5 只表示已尝试发送启动请求。要另外核对手机是否接入、是否发起到端口 7000 的 TCP 连接，以及接收器是否进入投屏并显示非零帧。浏览器收到 HTTP 200 只能验证端口可达。测试 `rootd-iap2` 会从模拟手机端解码两类消息，`rootd-ap` 覆盖主信道变化、接口被替换及错误频率。
+
+关闭、退出或启动失败时撤销本次创建的资源，休眠恢复和接口丢失沿用热点重试逻辑。`/run/allplay-rootd.board-ap` 仅记录接口索引，异常重启后核对接口名、索引和别名，再清理遗留接口和专用规则。标记冲突时保留现场，避免删除其他服务的接口。
+
+本地运行 `ctest -R '^(rootd-(ap.*|wifi|firewall|sim-share)|hotspot.*)$' --output-on-failure`。实车验收时，先用第一部手机向车机提供 Wi-Fi，再通过设置页开启热点，第二部手机连接并核对 DHCP、CarPlay 和原连接。关闭热点后确认原 Wi-Fi 仍在线，独立接口和专用链已经移除。TCU 车应继续使用原厂热点且不出现 `allplayap0`。
 
 两个快照文件均由 root 持锁，并以 `0640` 权限发布。设置页在开关下显示蓝牙控制器和热点的接口、IP，未找到设备或热点持续未就绪时显示红字。
 
@@ -253,9 +274,13 @@ CN 2026.26.200.11 的 TCU 实车上，前排运行 `stack-synergy tcu`，原厂�
 
 [rootd_sim_share.c](src/rootd/rootd_sim_share.c) 复用 200.11 的 `cellular` 表，要求其默认路由经过 `eth0.2`（VLAN 20，地址 `192.168.20.2`，网关 `192.168.20.1`），并检查两端的 IPv4 转发已启用。优先级 18220 的策略规则同时匹配当前热点入口和源子网。只追加受限的 `FORWARD` 和 `POSTROUTING` 规则，排除车内网等私有目的地址，仅放行已建立和相关连接的回包。不修改主路由表、全局转发开关或现有规则。安装失败时回滚，异常退出后下次启动按 `/run/allplay-rootd.sim-share.rules` 清理本进程添加的规则。
 
-状态快照 v4 在 v3 末尾增加共享状态。新版设置页读取 v1–v3 时将此项显示为不可用。热点名和密码通过独立的本机套接字按需传递，`rootd` 校验设置页的 UID 和可执行文件后才从 ConnMan 读取。两项均不写入状态快照、规则记录或日志。关闭共享、热点失效或退出设置页会清除显示缓存。
+板载热点可以与车机 Wi-Fi 默认路由并存。添加策略路由后，先用 `ip -4 route get` 模拟首个租约地址从 `allplayap0` 进入时到公网 DNS 的路由，不发送数据包。确认经蜂窝网关和 `eth0.2` 转发后才安装 NAT 和转发规则，运行中每 15 秒复核。若查到 Wi-Fi 出口、链路失效或安装失败，撤销共享，继续提供本地连接。TCU 不执行这项额外查询。
 
-「共享中」表示车机已配置转发。热点的 DHCP 仍由原车管理。实车验收时请核对手机的 IPv4 路由器是否为设置页显示的热点 IP（TCU 通常是 `192.168.22.2`），并确认 DNS 可用。若路由器为空或指向其他地址，手机的上网请求可能不会到达车机。可在测试设备上使用同网段的空闲地址、正确的子网掩码、车机热点 IP 作为网关和可用的公网 DNS 验证，测试后恢复自动配置。临时关闭手机自身的蜂窝数据，验证共享开关能控制上网，且关闭共享后本地 CarPlay 仍可用。
+板载 DHCP 仅在共享生效时下发热点网关和公网 DNS（1.1.1.1、8.8.8.8）。租期 180 秒，建议首次续租时间为 30 秒。关闭共享后立即撤销转发，客户端的路由和 DNS 在重新获取租约后更新。验收时先保持车机连接另一部手机的 Wi-Fi，关闭测试手机自身的蜂窝数据，检查共享开关、断网恢复以及原 Wi-Fi 默认路由是否保持不变。
+
+状态快照 v4 在 v3 末尾增加共享状态。新版设置页读取 v1–v3 时将此项显示为不可用。热点名和密码通过独立的本机套接字按需传递，`rootd` 校验设置页的 UID 和可执行文件后才返回当前热点的凭据。两项均不写入状态快照、规则记录或日志。关闭共享、热点失效或退出设置页会清除显示缓存。
+
+「共享中」表示车机已配置转发。TCU 热点的 DHCP 仍由原车管理。实车验收时请核对手机的 IPv4 路由器是否为设置页显示的热点 IP（TCU 通常是 `192.168.22.2`），并确认 DNS 可用。若路由器为空或指向其他地址，手机的上网请求可能不会到达车机。可在测试设备上使用同网段的空闲地址、正确的子网掩码、车机热点 IP 作为网关和可用的公网 DNS 验证，测试后恢复自动配置。临时关闭手机自身的蜂窝数据，验证共享开关能控制上网，且关闭共享后本地 CarPlay 仍可用。
 
 在测试构建目录执行 `ctest -R 'rootd-(sim-share|control|state|firewall)' --output-on-failure` 可验证规则范围、故障回滚和状态协议。设置页测试见 [test_carplay_view.py](tests/test_carplay_view.py)，使用模拟热点信息。
 
@@ -307,6 +332,10 @@ ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 | [third_party/AllPlay](third_party/AllPlay/) | 上游版本、许可和第三方声明 |
 
 ## 驻车视频的协议与测试
+
+首次参数 `SETUP` 前，`/info` 返回接收器的本地能力。协商后，只有本次 `enabledFeatures` 包含 `videoPlayback` 才继续声明驻车视频。其他会话使用基础投屏配置，同时省略视频附加特性位、`videoPlaybackInfo`、`playbackCapabilities` 和视频专用显示字段。HEVC、分屏和驻车许可分别判断。后续流的建立和单流关闭不改变协商结果，整场会话结束后重新判断。
+
+在 Spinach 实车上，未协商驻车视频的 iPhone 收到完整视频声明后，在 `RECORD` 后立即发送会话级 `TEARDOWN`。验证时对照 `setup=feature negotiated=0` 与 `/info` 的基础特性位，再确认后续 `SETUP` 建立 iAP2 通道和屏幕流、显示帧数持续增长。对支持驻车视频的手机，检查 `negotiated=1` 和 `info=offered`，播放仍受驻车许可限制。本地运行 `ctest -R '^(park_session|screen-negotiation|park_classic|park_routes)$' --output-on-failure`。
 
 [DlnaService](src/receiver/dlna_service.cpp) 从已验证的 CarPlay 会话读取手机 IPv4，核对热点接口和驻车许可后启动 MediaRenderer。HTTP 优先使用热点地址的 TCP 8192，冲突时由系统分配，SSDP 公告包含实际端口。连接、热点或许可变化后销毁订阅和播放队列。AirPlay 与 DLNA 共享解码器，只有当前媒体的来源能通过网络控制该条目。
 
