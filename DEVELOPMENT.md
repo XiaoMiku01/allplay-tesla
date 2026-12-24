@@ -143,7 +143,7 @@ allplay-tesla/
 
 #### 前排 BlueZ 切换
 
-`restart_media.sh` 启动 `allplay-rootd` 时固定传入 `ALLPLAY_BT_ADAPTER=front`。即使后排已有连接，AllPlay 也只选择前排。打开 CarPlay 蓝牙后，如果没有匹配的前排 BlueZ 控制器，rootd 会尝试切换到固件自带的 `bluez-tcu` 分支。直接启动 rootd 时可以选择 `auto` 或 `rear`。
+`restart_media.sh` 默认由 `allplay-rootd` 自动选择蓝牙控制器。已有可用的 BlueZ 控制器时直接使用，找不到可用控制器时才尝试切换前排到固件自带的 `bluez-tcu` 分支。启动脚本保留外部传入的 `ALLPLAY_BT_ADAPTER`，需要固定某一侧时可显式设为 `front` 或 `rear`。
 
 1. 写 `/run/allplay/bt-type`，把 `/usr/bin/bt-type` bind mount 到它。先给替换文件添加 XPin exception；若 exception 导入失败或仍被 XPin 拒绝，再临时写 `/sys/kernel/security/xpin/enforce=0`。随后确认 `/usr/bin/bt-type` 确实返回 `bluez-tcu`，不会在脚本仍不可执行时重启 `btd`；旧脚本曾由此误入 `stack-lgit`。
 2. 仅把 `/usr/bin/btattach`、`/usr/bin/bt-power-tcu`、`/usr/bin/bttcuctl`、`/usr/bin/bt-reset` 的 AppArmor profile 加载为 complain。不要替换 `btd`、`bluetoothd`、`btd-helper` 或 `obexd` 的 profile：实车确认清空 `btd` profile 后它无法连接系统 D-Bus，日志会出现 `Not connected to DBus`。
