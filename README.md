@@ -19,6 +19,10 @@
 
 allplay-tesla 直接运行在车机上，不需要额外的盒子或转接设备。安装后，车机应用栏会出现 AllPlay 图标，iPhone 靠近时自动连接。
 
+<p align="center">
+  <img src="assets/demo.gif" width="800" alt="AllPlay 实车演示：分屏切换到全屏导航、切歌、显示转向影像，倒车结束后恢复分屏">
+</p>
+
 > [!IMPORTANT]
 >
 > - **适用固件**：当前偏移量只适用于 **AMD 车型、CN 构建版、版本号 2026.26.200.11** 的固件。其他固件需要自行寻找并修改偏移量，见[适配其他固件](#适配其他固件)。
@@ -34,6 +38,10 @@ allplay-tesla 直接运行在车机上，不需要额外的盒子或转接设备
 - **车辆信息**：向 iPhone 提供车辆定位、车速、电量和昼夜模式，供地图等应用使用。
 - **驻车视频**：支持 AirPlay 和 DLNA。在 P 挡且车辆静止时，可以通过兼容 App 的投屏菜单选择 AllPlay。
 
+## AI AGENT GUIDE
+```text
+我给你提供车机 Root Shell 的获取方法：……，严格按照 [AI_AGENT_GUIDE.md](https://github.com/XiaoMiku01/allplay-tesla/blob/main/AI_AGENT_GUIDE.md) 中的步骤，自主完成授权范围内的项目适配、编译、打包、部署与验收。
+```
 ## 使用前准备
 
 | 需要         | 说明                                                  |
@@ -120,7 +128,7 @@ cmake --install build/release --prefix dist/allplay-tesla
 
 | 按键        | CarPlay 连接时的作用                 |
 | ----------- | ------------------------------------ |
-| 上键 / 下键 | 上一首 / 下一首，来电时为接听 / 挂断 |
+| 左滚轮左 / 左滚轮右 | 上一首 / 下一首，来电时为接听 / 挂断 |
 | 中键        | 播放或暂停                           |
 | 语音键      | 长按唤起 Siri，短按使用原车语音      |
 
