@@ -180,7 +180,7 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 **守护和回退**
 
-以下 TCU 二次恢复和回退预算仅用于 `bluez-tcu`。直连 `bluez-qca` 只做初次切栈，补丁状态仍会上报，但不触发这里的重启或回退。
+以下 TCU 二次恢复和回退预算仅用于 `bluez-tcu`。直连 `bluez-qca` 上报补丁状态，掉电恢复由独立的守护逻辑处理，见下文「前排直连 QCA」。
 
 1. 切栈时只识别配对文件的 XML 根标签。Synergy 库在原目录原子改名为 `.allplay-synergy-bt_devices.xml`，保留原 inode 和权限。BlueZ 和 QtCarBluetooth 重启、前排连续稳定约 4 秒后恢复原名。切换失败时回退，rootd 异常退出后下次启动检查遗留暂存。遇到 LGIT、备份、格式异常或文件冲突时暂停切换，不覆盖目标文件。
 2. 前排广播期间，匹配时每 10 秒采样，其他状态每 5 秒采样。对 AllPlay 接管的前排，发现不匹配时暂停新搜索。连续两次读到同一控制器、同一目标和同一组不匹配的版本才考虑恢复。更换控制器或读取失败会中断连续采样。
@@ -218,6 +218,14 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 - `rootd-discovery` 用隔离 D-Bus 测试延迟确认、连接中断、再次阻止、拒绝和取消。实车手动调用 BlueZ 配对后曾观察到绑定成功但 `Blocked=true`。解除一次并连接后，连续观察 66 秒，原厂电话和媒体均已连接，期间未再次阻止。新版设置页的完整配对流程仍待实车验证。
 - 一台 Spinach 实车的直连 QCA7605 V2 使用 Synergy，启动日志报告 RAM `0x4D41`、NVM `0x0009`。临时选择脚本被 XPin 拒绝，原厂服务进入 `stack-lgit`，未出现前排 HCI。自动恢复后核实原始配对库、串口参数和服务状态。在 P 挡、零车速、无通话和媒体连接时，手机停在蓝牙设置页，原厂前排搜索 12 秒，约第 6 秒发现一台 iPhone。未发起配对。该结果只验证 Synergy 搜索，尚未验证 AllPlay 的 iAP2 和投屏。
 - 2026-12-24 在这台直连 QCA7605 V2 上验证：`--check-front-firmware` 在切换前读出目标 `expected=0x4D41`。构建的 rootd 在 P 挡、零车速下请求打开蓝牙后，导入 `/run/allplay/bt-type` 的 XPin exception，覆盖脚本返回 `bluez-qca`；停止 Synergy、暂存配对库后先 `bt-power cycle` 再启动 `btd`，内核 `qca2` 重新下载 `gnbtfw20.tlv` 和 `gnnv20.bin`，日志出现 `QCA setup on UART is completed` 和前排 `hci0`，rootd 随后记录 `selected hci0 (front, BR/EDR) stack=bluez-qca pairing=native` 并开启广播。若跳过断电，内核会在 Synergy 已加载补丁的控制器上再次下发 TLV，报 `QCA Failed to send TLV segment (-110)` 并触发硬件错误 `0x40`。验证后恢复了 `qca`/Synergy；iAP2 和投屏仍需验证。
+
+##### 维修模式退出后的掉电恢复
+
+直连 QCA7605 实车退出维修模式后，`bt-type` 仍为 `bluez-qca`，但前排 HCI 和标记消失，`btd` 与 `btattach` 均停止，`bt-power state` 返回 `BT power=off`。此时原厂蓝牙服务无法响应切栈前的空闲检查。手动执行一次 `bt-power btdon` 后约 6 秒恢复广播，手机随后回连。恢复后 `BLUETOOTH_serviceState` 仍可能显示 `Shutdown`，守护不使用该值。
+
+- AllPlay 仍请求开启蓝牙，允许选择前排，且 BlueZ 明确未找到可用控制器时，rootd 检查直连硬件、固件、`bluez-qca` 选择器和前排标记。维修模式必须明确关闭，车辆须挂 P 挡且车速为零，接收器空闲，无搜索、待处理开关或唤醒冻结。还须确认电源关闭、两个服务均为 `down`，且 `com.tesla.BluetoothStack` 没有所有者。关键状态未知时不操作。
+- 连续两次检查均满足条件，间隔 5 至 10 秒，才请求原厂 `bt-power btdon`。不重复切栈、不主动断电、不改配对库。交由常规控制器选择和广播流程确认恢复。首次请求后至少等 120 秒再重新采样，最多请求两次。前排直连恢复广播或用户关闭蓝牙后重置计数。
+- 本地运行 `ctest -R '^rootd-front-guard$' --output-on-failure`，覆盖维修模式、服务启动中、状态读取失败、采样过期和重试上限。实车复测时在 P 挡、零车速下保持 AllPlay 蓝牙开启，确认维修模式内不补电。退出后若原厂未自行上电，检查 `requesting btdon`、前排控制器重新选中、恢复广播和手机回连日志。另在关闭 AllPlay 蓝牙后确认不会触发。实车已验证手动上电，自动恢复待验证。
 
 #### 原厂前排 BlueZ BCM
 

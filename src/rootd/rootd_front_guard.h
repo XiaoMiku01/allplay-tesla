@@ -15,6 +15,18 @@ typedef struct {
     bool fallback;
 } FrontGuard;
 
+// A missing direct UART has no adapter to sample. Keep its power-on budget
+// separate from the TCU firmware guard and from BlueZ's controller lifetime.
+typedef struct {
+    long long next_check;
+    unsigned attempts;
+    bool confirming;
+} FrontPowerGuard;
+
+bool rootd_front_power_due(const FrontPowerGuard *guard, long long now);
+bool rootd_front_power_begin(FrontPowerGuard *guard, long long now, bool safe);
+bool rootd_front_uart_power_off(void);
+
 bool rootd_front_parked(void);
 bool rootd_front_stationary(const char *gear, const char *speed);
 bool rootd_front_probe_due(const FrontGuard *guard, const AllplayAdapter *a, long long now);

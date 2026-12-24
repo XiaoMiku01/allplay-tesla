@@ -19,13 +19,13 @@ bool rootd_front_stationary(const char *gear, const char *speed) {
     return !strcmp(p, "\"");
 }
 
-static bool vehicle_value(const char *name, char out[32]) {
+static bool read_value(const char *program, const char *arg, const char *extra, char out[32]) {
     int fd[2];
     if (pipe2(fd, O_CLOEXEC)) return false;
     pid_t pid = fork();
     if (pid == 0) {
         if (dup2(fd[1], STDOUT_FILENO) < 0) _exit(126);
-        execl("/usr/bin/timeout", "timeout", "2", "/usr/local/bin/lv", name, "1", (char *)NULL);
+        execl("/usr/bin/timeout", "timeout", "2", program, arg, extra, (char *)NULL);
         _exit(127);
     }
     close(fd[1]);
@@ -48,10 +48,48 @@ static bool vehicle_value(const char *name, char out[32]) {
     return n != 0;
 }
 
+static bool vehicle_value(const char *name, char out[32]) {
+    return read_value("/usr/local/bin/lv", name, "1", out);
+}
+
 bool rootd_front_parked(void) {
     char gear[32], speed[32];
     return vehicle_value("VAPI_vehicleSpeed", speed) && vehicle_value("VAPI_shiftState", gear) &&
            rootd_front_stationary(gear, speed);
+}
+
+static bool service_down(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    char state[16];
+    ssize_t n = read(fd, state, sizeof state);
+    close(fd);
+    // "down, want up" is already starting. Do not race the native service.
+    return n == 5 && !memcmp(state, "down\n", 5);
+}
+
+bool rootd_front_uart_power_off(void) {
+    char mode[32], power[32];
+    // BLUETOOTH_serviceState can still say Shutdown on a working controller.
+    return vehicle_value("GUI_serviceMode", mode) && !strcmp(mode, "\"false\"") &&
+           read_value("/usr/bin/bt-power", "state", NULL, power) && !strcmp(power, "BT power=off") &&
+           service_down("/run/service/btd/supervise/stat") &&
+           service_down("/run/service/btattach/supervise/stat");
+}
+
+bool rootd_front_power_due(const FrontPowerGuard *g, long long now) {
+    return g->attempts < 2 && now >= g->next_check;
+}
+
+bool rootd_front_power_begin(FrontPowerGuard *g, long long now, bool safe) {
+    if (!safe) g->confirming = false;
+    if (!rootd_front_power_due(g, now)) return false;
+    // Two fresh observations, allowing the factory service to recover first.
+    bool confirmed = safe && g->confirming && now - g->next_check <= 5000;
+    g->confirming = safe && !confirmed;
+    g->next_check = now + (confirmed ? 120000 : 5000);
+    if (confirmed) ++g->attempts;
+    return confirmed;
 }
 
 void rootd_front_forget(FrontGuard *g) {

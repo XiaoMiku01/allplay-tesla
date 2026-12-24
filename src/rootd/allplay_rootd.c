@@ -85,6 +85,7 @@
 // Main-thread selection. The dispatcher takes its own immutable copy.
 static AllplayAdapter adapter;
 static FrontGuard front_guard;
+static FrontPowerGuard front_power;
 static int bluetooth_log_fd = -1;
 static long long next_bluetooth_log;
 static AdapterRole required_adapter;
@@ -204,6 +205,7 @@ static void radio_request(unsigned bit, bool on) {
     if (on) radio.wanted |= bit;
     else radio.wanted &= ~bit;
     if (bit == WAKE_AP) radio.ap_off_requested = !on;
+    if (bit == WAKE_BT && !on) front_power = (FrontPowerGuard){0};
 }
 
 static void observe_suspend(void) {
@@ -717,14 +719,14 @@ static const char *front_bt_target(FrontImage *image) {
     // platform devices can never take the other transport's handover path.
     if (rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu"))
         return rootd_front_tcu_ready(image) ? "bluez-tcu" : NULL;
-    if (rootd_adapter_stack_is("qca") || rootd_adapter_stack_is("bluez-qca"))
+    if (rootd_adapter_stack_is("qca"))
         return rootd_front_uart_ready(image) ? "bluez-qca" : NULL;
     return NULL;
 }
 
 static bool front_bt_target_attached(const char *target) {
     if (!strcmp(target, "bluez-qca"))
-        return rootd_adapter_stack_is("qca") || rootd_adapter_stack_is("bluez-qca");
+        return rootd_adapter_stack_is("qca");
     if (!strcmp(target, "bluez-tcu"))
         return rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu");
     return false;
@@ -835,6 +837,12 @@ static bool front_bt_maybe_switch(void) {
         front_bt_ready = false;
     }
     if (t < front_bt_retry_at) return false;
+    // A powered-off btd cannot answer front_native_idle(). The power guard
+    // handles an already selected UART stack without repeating handover.
+    if (rootd_adapter_stack_is("bluez-qca")) {
+        front_bt_retry_at = t + 30000;
+        return false;
+    }
     FrontImage image;
     const char *target = front_bt_target(&image);
     if (!target || !front_bt_supported(target) || !front_bt_target_attached(target)) {
@@ -955,6 +963,7 @@ static bool bluetooth_enable(void) {
     next_bluetooth_log = 0;
     failed_adapter[0] = 0;
     last_bt_tick = now_ms();
+    if (adapter.direct_qca) front_power = (FrontPowerGuard){0};
     logmsg("CarPlay Bluetooth advertising enabled on hci%u", adapter.index);
     return true;
 
@@ -1266,6 +1275,57 @@ static bool front_receiver_idle(void) {
     return rx == RX_IDLE || rx == RX_STOPPED;
 }
 
+static bool front_stack_stopped(void) {
+    const char *name = "com.tesla.BluetoothStack";
+    DBusMessage *msg = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                                    DBUS_INTERFACE_DBUS, "NameHasOwner");
+    if (!msg) return false;
+    if (!dbus_message_append_args(msg, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID)) {
+        dbus_message_unref(msg);
+        return false;
+    }
+    DBusMessage *reply = bus_call(msg, 1000);
+    if (!reply) return false;
+    dbus_bool_t owned;
+    bool stopped = dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &owned, DBUS_TYPE_INVALID)
+                   && !owned;
+    dbus_message_unref(reply);
+    return stopped;
+}
+
+static bool front_power_wanted(void) {
+    // A resume can itself be waiting for the missing controller (WAKE_BT).
+    return running && (radio.wanted & WAKE_BT) && !front_guard.fallback &&
+           required_adapter != ADAPTER_REAR && bt_state == BT_STARTING &&
+           radios.hci == HCI_MISSING && !adapter.path[0] && !front_bt_marker_present() &&
+           now_ms() >= radio.freeze_until && !rootd_control_pending() &&
+           !rootd_discovery_active();
+}
+
+static void front_power_tick(long long t) {
+    if (!front_power_wanted()) {
+        front_power.confirming = false;
+        return;
+    }
+    if (!rootd_front_power_due(&front_power, t)) return;
+    FrontImage image;
+    bool safe = front_bt_supported("bluez-qca") && rootd_adapter_stack_is("bluez-qca") &&
+                rootd_front_uart_ready(&image) && front_receiver_idle() &&
+                rootd_front_parked() && rootd_front_uart_power_off() &&
+                front_stack_stopped() && front_receiver_idle() &&
+                rootd_adapter_stack_is("bluez-qca") && front_power_wanted();
+    if (!rootd_front_power_begin(&front_power, now_ms(), safe)) return;
+
+    // Use the same positive-only operation as the vehicle on service-mode exit.
+    // Normal selection will verify the controller and restore advertising.
+    logmsg("front Bluetooth: direct QCA powered off, requesting btdon (attempt %u/2)",
+           front_power.attempts);
+    int status = front_bt_service("btdon", NULL);
+    if (status) logmsg("front Bluetooth: btdon failed (status %d)", status);
+    last_bt_tick = now_ms();
+    next_bluetooth_log = next_switch_check = 0;
+}
+
 static bool front_repair_allowed(void) {
     return !allplay_native_pairing(&adapter) && running && (radio.wanted & WAKE_BT) && !radio.repair &&
            now_ms() >= radio.freeze_until && !(rootd_control_pending() & WAKE_BT) &&
@@ -1283,6 +1343,10 @@ static bool front_mismatch_confirmed(const AllplayAdapter *a, const FrontPatch *
 
 static void front_guard_tick(void) {
     long long t = now_ms();
+    if (bt_state == BT_STARTING) {
+        front_power_tick(t);
+        return;
+    }
     if (bt_state != BT_ADVERTISING || radio.repair || t < radio.freeze_until ||
         rootd_iap2_receiver_state() >= RX_CONNECTING ||
         !rootd_front_probe_due(&front_guard, &adapter, t))

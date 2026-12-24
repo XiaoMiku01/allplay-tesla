@@ -1,8 +1,100 @@
 #include "rootd_front_guard.h"
 #include <assert.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <string.h>
+#include <unistd.h>
+
+// Run the real timeout/pipe readers against the service-mode exit seen on
+// the car. Neither helper may run on the test host.
+static const char *mode = "\"false\"\n", *power = "BT power=off\n";
+static const char *btd = "down\n", *attach = "down\n";
+static int power_status;
+
+int __wrap_open(const char *path, int flags, ...) {
+    assert((flags & O_ACCMODE) == O_RDONLY);
+    const char *state;
+    if (!strcmp(path, "/run/service/btd/supervise/stat")) state = btd;
+    else {
+        assert(!strcmp(path, "/run/service/btattach/supervise/stat"));
+        state = attach;
+    }
+    if (!state) return -1;
+    int fds[2];
+    assert(pipe(fds) == 0);
+    assert(write(fds[1], state, strlen(state)) == (ssize_t)strlen(state));
+    close(fds[1]);
+    return fds[0];
+}
+
+int __wrap_execl(const char *path, const char *arg0, ...) {
+    assert(!strcmp(path, "/usr/bin/timeout") && !strcmp(arg0, "timeout"));
+    va_list args;
+    va_start(args, arg0);
+    assert(!strcmp(va_arg(args, const char *), "2"));
+    const char *program = va_arg(args, const char *);
+    const char *arg = va_arg(args, const char *);
+    bool lv = !strcmp(program, "/usr/local/bin/lv");
+    if (lv) {
+        assert(!strcmp(arg, "GUI_serviceMode"));
+        assert(!strcmp(va_arg(args, const char *), "1"));
+    } else {
+        assert(!strcmp(program, "/usr/bin/bt-power") && !strcmp(arg, "state"));
+    }
+    assert(va_arg(args, const char *) == NULL);
+    va_end(args);
+    const char *result = lv ? mode : power;
+    assert(write(STDOUT_FILENO, result, strlen(result)) == (ssize_t)strlen(result));
+    _exit(lv ? 0 : power_status);
+}
+
+static void check_power_loss(void) {
+    mode = "\"true\"\n";
+    assert(!rootd_front_uart_power_off());
+    mode = "\"<invalid>\"\n";
+    assert(!rootd_front_uart_power_off());
+    mode = "\"false\"\n";
+    assert(rootd_front_uart_power_off());
+    btd = "run\n";
+    assert(!rootd_front_uart_power_off());
+    btd = "down\n";
+    attach = "down, want up\n";
+    assert(!rootd_front_uart_power_off());
+    attach = NULL;
+    assert(!rootd_front_uart_power_off());
+    attach = "down\n";
+    power = "BT power=on\n";
+    assert(!rootd_front_uart_power_off());
+    power = "BT power=off\nunexpected\n";
+    assert(!rootd_front_uart_power_off());
+    power = "BT power=off\n";
+    power_status = 1;
+    assert(!rootd_front_uart_power_off());
+    power_status = 0;
+
+    FrontPowerGuard g = {0};
+    assert(!rootd_front_power_begin(&g, 0, rootd_front_uart_power_off()));
+    assert(!rootd_front_power_begin(&g, 4999, true));
+    assert(!rootd_front_power_begin(&g, 5000, false)); // native recovery or cancellation
+    assert(!rootd_front_power_begin(&g, 10000, true));
+    assert(!rootd_front_power_begin(&g, 30000, true)); // stale evidence
+    assert(rootd_front_power_begin(&g, 35000, true));
+    assert(g.attempts == 1 && !rootd_front_power_due(&g, 154999));
+    assert(!rootd_front_power_begin(&g, 155000, true));
+    assert(rootd_front_power_begin(&g, 160000, true));
+    assert(g.attempts == 2 && !rootd_front_power_due(&g, 900000));
+    assert(!rootd_front_power_begin(&g, 900000, true));
+
+    g = (FrontPowerGuard){0};
+    assert(!rootd_front_power_begin(&g, 0, true));
+    assert(!rootd_front_power_begin(&g, 1000, false)); // cancellation between probes
+    assert(!rootd_front_power_begin(&g, 5000, true));
+    assert(rootd_front_power_begin(&g, 10000, true));
+    assert(g.attempts == 1);
+}
 
 int main(void) {
+    check_power_loss();
     assert(rootd_front_stationary("\"P\"", "\"0.000\""));
     assert(rootd_front_stationary("\"P\"", "\"0\""));
     assert(!rootd_front_stationary("\"D\"", "\"0.000\""));
