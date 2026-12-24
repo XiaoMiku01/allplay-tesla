@@ -99,14 +99,14 @@ static bool hci_index(const char *name, uint16_t *index) {
 
 // Read one consistent property set per owner without activating stopped stacks.
 static DBusMessage *get_all(DBusConnection *bus, const char *dest, const char *path,
-                            const char *iface, DBusMessageIter *props) {
+                            const char *iface, DBusMessageIter *props, int timeout) {
     DBusMessage *m = dbus_message_new_method_call(dest, path, DBUS_INTERFACE_PROPERTIES, "GetAll");
     if (!m) return NULL;
     if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID)) {
         dbus_message_unref(m);
         return NULL;
     }
-    DBusMessage *reply = call(bus, m, 500, NULL);
+    DBusMessage *reply = call(bus, m, timeout, NULL);
     if (!reply) return NULL;
     DBusMessageIter args;
     if (!dbus_message_has_signature(reply, "a{sv}") || !dbus_message_iter_init(reply, &args)) {
@@ -139,6 +139,36 @@ static bool field(DBusMessageIter props, const char *key, int type, void *out) {
 static bool flag_is(DBusMessageIter props, const char *key, bool expected) {
     dbus_bool_t value;
     return field(props, key, DBUS_TYPE_BOOLEAN, &value) && !!value == expected;
+}
+
+// Keep each version on a single line. Drop invalid, oversized and address-
+// shaped values instead of printing arbitrary service data in a USB log.
+static void version_label(DBusMessageIter props, const char *key, char *out, size_t capacity) {
+    const char *value;
+    if (!field(props, key, DBUS_TYPE_STRING, &value) || !*value) return;
+    size_t n = strnlen(value, capacity);
+    char address[18];
+    if (n >= capacity || allplay_normalize_address(value, address) ||
+        strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._+()-") != n ||
+        strspn(value, " ") == n) return;
+    for (size_t i = 0; i < n; ++i) out[i] = value[i] == ' ' ? '_' : value[i];
+    out[n] = 0;
+}
+
+AdapterVersions rootd_adapter_versions(DBusConnection *bus, AdapterRole role) {
+    AdapterVersions result = {0};
+    if (!bus || (role != ADAPTER_FRONT && role != ADAPTER_REAR)) return result;
+    bool rear = role == ADAPTER_REAR;
+    DBusMessageIter props;
+    DBusMessage *reply = get_all(bus, rear ? STACK "Rear" : STACK,
+                                 rear ? "/BluetoothStackRear" : "/BluetoothStack", STACK, &props, 150);
+    if (reply) {
+        result.available = true;
+        version_label(props, "adapterHardwareVersion", result.hardware, sizeof result.hardware);
+        version_label(props, "adapterSoftwareVersion", result.software, sizeof result.software);
+        dbus_message_unref(reply);
+    }
+    return result;
 }
 
 static bool same_address(DBusMessageIter props, const char *key, const AllplayAdapter *a) {
@@ -177,7 +207,7 @@ static DBusMessage *native_front(DBusConnection *bus, const AllplayAdapter *a,
         !hci_index(a->path + strlen("/org/bluez/"), &index) || index != a->index)
         return NULL;
     DBusMessageIter props;
-    DBusMessage *reply = get_all(bus, STACK, "/BluetoothStack", STACK, &props);
+    DBusMessage *reply = get_all(bus, STACK, "/BluetoothStack", STACK, &props, 500);
     if (!reply) return NULL;
     const char *hw;
     if (same_address(props, "adapterAddress", a) &&
@@ -215,7 +245,7 @@ bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *a, uint
     DBusMessage *native = native_front(bus, a, false, &value);
     if (!native) return false;
     DBusMessageIter props;
-    DBusMessage *reply = get_all(bus, BLUEZ, a->path, ADAPTER, &props);
+    DBusMessage *reply = get_all(bus, BLUEZ, a->path, ADAPTER, &props, 500);
     bool live = reply && dbus_message_has_sender(reply, a->owner) &&
                 same_address(props, "Address", a) && flag_is(props, "Powered", true) &&
                 same_front_owner(bus, native);

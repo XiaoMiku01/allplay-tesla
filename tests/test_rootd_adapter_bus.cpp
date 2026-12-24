@@ -1,8 +1,15 @@
 // A private BlueZ service exercises the policy read/modify/write sequence.
 // No management socket, controller or system bus is used.
 #include "rootd_adapter.h"
+#include "rootd_bluetooth_log.h"
 #include "rootd_reconnect.h"
 #include "test_rootd_bluez.h"
+extern "C" {
+#include "radio_snapshot.h"
+#include "usb_bluetooth.h"
+}
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <vector>
 
 namespace {
@@ -11,6 +18,7 @@ constexpr auto media = "0000110a-0000-1000-8000-00805f9b34fb";
 constexpr auto vendor = "12345678-9012-3456-7890-abcdef012345";
 constexpr auto upperCarPlay = "EC884348-CD41-40A2-9727-575D50BF1FD3";
 constexpr auto nativeStack = "com.tesla.BluetoothStack";
+constexpr auto rearStack = "com.tesla.BluetoothStackRear";
 
 struct Dict : DBusMessageIter {
     DBusMessageIter &parent;
@@ -69,7 +77,12 @@ struct AdapterBus : Bluez {
         DBusMessageIter args;
         dbus_message_iter_init_append(reply, &args);
         Dict props(args, DBUS_TYPE_ARRAY, "{sv}");
-        if (!std::strcmp(iface, nativeStack)) {
+        if (!std::strcmp(iface, nativeStack) && dbus_message_has_destination(m, rearStack)) {
+            CHECK(dbus_message_has_path(m, "/BluetoothStackRear"));
+            props.prop("adapterSoftwareVersion", "s", "Rear 6.02+test");
+            props.prop("adapterHardwareVersion", "s", "331");
+            props.prop("adapterName", "s", "private-name");
+        } else if (!std::strcmp(iface, nativeStack)) {
             CHECK(dbus_message_has_path(m, "/BluetoothStack") && dbus_message_has_destination(m, nativeStack));
             props.prop("adapterAddress", "s", nativeMac);
             if (sw) props.prop("adapterSoftwareVersion", "s", sw);
@@ -225,12 +238,60 @@ struct AdapterBus : Bluez {
         });
     }
 
+    void testBluetoothLog() {
+        char temp[] = "/tmp/allplay-bt-log-XXXXXX";
+        CHECK(mkdtemp(temp));
+        const std::string path = std::string(temp) + BLUETOOTH_SNAPSHOT_PATH;
+        int dir = open(temp, O_RDONLY | O_DIRECTORY | O_CLOEXEC), held = -1;
+        CHECK(dir >= 0 && !mkdirat(dir, "run", 0700));
+        FrontGuard guard{};
+        guard.observed = adapter;
+        guard.last = FRONT_FW_MISMATCH;
+        guard.patch = {{0x12, 0x200, 0x4d41}, 0x12, 0x400b0200, 0x200, 0xfb9, 0xfb9};
+        guard.attempts = 1;
+        auto snapshot = [&] {
+            serveAdapter([&] {
+                CHECK(rootd_bluetooth_log(&held, path.c_str(), caller, &adapter, true, &guard));
+            });
+            usb_bluetooth(dir, dir);
+            int fd = openat(dir, "bluetooth.log", O_RDONLY | O_CLOEXEC);
+            char text[2048];
+            ssize_t n = read(fd, text, sizeof text);
+            CHECK(fd >= 0 && n > 0 && n < sizeof text && !close(fd));
+            std::string log(text, n);
+            CHECK(log.find(nativeMac) == std::string::npos);
+            CHECK(log.find("private-name") == std::string::npos);
+            return log;
+        };
+        std::string log = snapshot();
+        CHECK(log.find("selected=front controller=hci12 advertising=yes attempts=1 fallback=no") != std::string::npos);
+        CHECK(log.find("front service=available hardware=4025 software=5.77 patch=mismatch") != std::string::npos);
+        CHECK(log.find("product=0x00000012 soc=0x400B0200 rom=0x0200 lmp=0x0FB9 running=0x0FB9 expected=0x4D41") != std::string::npos);
+        CHECK(log.find("rear service=unavailable hardware=unknown software=unknown") != std::string::npos);
+        CHECK(dbus_bus_request_name(bus, rearStack, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
+              DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+        // Never mix a previous owner's patch with a new HCI registration.
+        guard.observed.owner[0] = 0;
+        hw = "02-00-00-AB-CD-01";
+        sw = "5.78\nphone=private-name";
+        log = snapshot();
+        CHECK(log.find("front service=available hardware=unknown software=unknown patch=unknown") != std::string::npos);
+        CHECK(log.find("running=unknown") != std::string::npos);
+        CHECK(log.find("rear service=available hardware=331 software=Rear_6.02+test") != std::string::npos);
+        sw = "5.77";
+        hw = "4025";
+        CHECK(radio_publish(&held, path.c_str(), nullptr, 0, getegid()));
+        CHECK(!unlinkat(dir, "bluetooth.log", 0) && !unlinkat(dir, "run", AT_REMOVEDIR));
+        CHECK(!close(dir) && !rmdir(temp));
+    }
+
     void testFront() {
         front(0, false); // rear
         adapter.role = ADAPTER_FRONT;
         front(0, false); // stack not running
         CHECK(dbus_bus_request_name(bus, nativeStack, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
               DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+        testBluetoothLog();
         front(0x0fb9, true);
         for (auto *busy : {&phone, &mediaActive, &scanning, &connected}) {
             *busy = true;

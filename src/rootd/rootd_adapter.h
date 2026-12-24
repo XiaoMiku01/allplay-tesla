@@ -24,6 +24,12 @@ int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *av
                        AllplayAdapter *out);
 // 1 = same controller, 0 = absent/replaced, -1 = temporarily unavailable.
 int rootd_adapter_live(DBusConnection *bus, const AllplayAdapter *adapter);
+typedef struct {
+    char hardware[64], software[64];
+    bool available;
+} AdapterVersions;
+// Only the two version labels are exported. Independent of BlueZ selection.
+AdapterVersions rootd_adapter_versions(DBusConnection *bus, AdapterRole role);
 typedef enum { FRONT_FW_UNKNOWN, FRONT_FW_MISMATCH, FRONT_FW_WARM } FrontFirmware;
 // Return the native LMP subversion only for a live, powered front adapter.
 // This value is not the controller's RAM patch ID. Failure clears *lmp.

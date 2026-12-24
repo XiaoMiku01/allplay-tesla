@@ -127,9 +127,16 @@ allplay-tesla/
 | `manifest.json` | CPU 型号和架构、内核、固件版本、地区、平台、变体、构建时间、发布范围、Qt 版本，以及 `/etc/customer-version`、`customerVersion.txt` 和 `version.txt` 的原文 |
 | 二进制文件和 `SHA256SUMS` | `QtCar`、`libQtCarGUI`、`libQtCarUIFramework`、`libQtCore` 和 `libc.so.6` 的实际文件。清单中有源路径、大小和 SHA-256 |
 | `logs/*.log` | `/tmp/allplay-tesla/` 顶层当前日志，包括 `restart_media.log`、`rootd.log`、`rootd-inject.log`、`supervisor.log`，以及 `/run/allplay-usb.log` |
+| `logs/bluetooth.log` | 前后排 HCI、驱动、USB 厂商号、产品号和设备修订号，原厂服务报告的硬件和软件版本，AllPlay 当前选卡、广播状态及前排补丁和回退信息 |
 | `logs/qtcar.log` | 整份 `/var/log/qtcar/current`，不收集轮转归档 |
 
 在 `allplay-debug/` 下运行 `sha256sum -c SHA256SUMS` 可校验已导出的二进制文件。固件资料缺失时仍会保存可用项，`complete` 为 `false`，约 60 秒后重试。日志由独立线程每 5 秒同步，源文件新增内容时只追加差异，轮转或截断后替换。日志独立于 `complete` 状态。
+
+`bluetooth.log` 保存最新快照，内容不变时不重写。静态导出程序按前后排标记从 sysfs 提取驱动和 USB 型号，非 USB 控制器的 USB 字段通常为 `unknown`。rootd 约每 30 秒读取两侧原厂服务的 `adapterHardwareVersion` 和 `adapterSoftwareVersion`，选卡或补丁状态变化时提前刷新。服务状态和版本变化也会写入 `rootd.log`，可按 `allplay-rootd: Bluetooth` 筛选。
+
+前排 `running`、`lmp` 和芯片信息来自守护程序对当前控制器的最近一次有效检测，`expected` 来自车机自带的补丁。诊断不唤醒蓝牙、不额外发起 HCI 查询或搜索，也不导出设备名称、地址和配对密钥。rootd 通过带写锁的 `/run/allplay-rootd.bluetooth` 发布快照，进程退出或旧版缺少快照时显示 `allplay runtime=unavailable`。单个字段缺失显示 `unknown`。
+
+本地用 `ctest --test-dir <构建目录> -R 'usb-worker|rootd-adapter-bus'` 检查前后排版本、服务延迟启动、快照失效、控制器替换和 USB 日志更新。
 
 ### 蓝牙
 

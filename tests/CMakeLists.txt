@@ -166,7 +166,7 @@ target_link_libraries(vehicle_inputs_test PUBLIC allplay_core PkgConfig::DBUS
 add_executable(test-vehicle-inputs test_vehicle_inputs.cpp)
 target_link_libraries(test-vehicle-inputs PRIVATE vehicle_inputs_test)
 add_executable(test-rootd-adapter-bus test_rootd_adapter_bus.cpp)
-target_link_libraries(test-rootd-adapter-bus PRIVATE rootd-adapter Threads::Threads)
+target_link_libraries(test-rootd-adapter-bus PRIVATE rootd-adapter usb-export Threads::Threads)
 add_executable(test-rootd-profile test_rootd_profile.cpp "${rootd}/rootd_profile.c"
     "${rootd}/rootd_pairing.c" "${rootd}/rootd_reconnect.c")
 target_link_libraries(test-rootd-profile PRIVATE rootd-devices Threads::Threads)

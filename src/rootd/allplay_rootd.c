@@ -18,7 +18,9 @@
 // when the first true did not actually start beaconing.
 #define _GNU_SOURCE
 #include "carplay_log.h"
+#include "radio_snapshot.h"
 #include "rootd_adapter.h"
+#include "rootd_bluetooth_log.h"
 #include "rootd_front_guard.h"
 #include "rootd_front_patch.h"
 #include "rootd_front_store.h"
@@ -82,6 +84,8 @@
 // Main-thread selection. The dispatcher takes its own immutable copy.
 static AllplayAdapter adapter;
 static FrontGuard front_guard;
+static int bluetooth_log_fd = -1;
+static long long next_bluetooth_log;
 static AdapterRole required_adapter;
 static RootdRadios radios = {.hci = HCI_UNKNOWN};
 static gid_t viewer_group;
@@ -365,6 +369,7 @@ static int adapter_live(void) {
 }
 
 static void forget_adapter(void) {
+    next_bluetooth_log = 0;
     rootd_front_forget(&front_guard);
     clear_handoff();
     allplay_publish_address(ADAPTER_ADDRESS_PATH, NULL, viewer_group);
@@ -377,10 +382,6 @@ static void forget_adapter(void) {
 
 static const char *adapter_label(AdapterRole role) {
     return role == ADAPTER_REAR ? "rear" : role == ADAPTER_FRONT ? "front" : "unassigned";
-}
-
-static const char *patch_label(FrontFirmware status) {
-    return status == FRONT_FW_WARM ? "warm" : status == FRONT_FW_MISMATCH ? "mismatch" : "unknown";
 }
 
 // One-shot check alongside a running daemon. Never publish snapshots, power
@@ -406,7 +407,7 @@ static int check_bluetooth(bool check_patch) {
         bool known = allplay_read_address(ADAPTER_ADDRESS_PATH, selected);
         printf("controller=hci%u role=front allplay_selected=%s\n", candidate.index,
                !known ? "unknown" : !strcmp(selected, candidate.address) ? "yes" : "no");
-        printf("front=%s", patch_label(status));
+        printf("front=%s", rootd_patch_label(status));
         if (patch.expected.patch) printf(" expected=0x%04X", patch.expected.patch);
         if (patch.lmp) printf(" lmp_subversion=0x%04X", patch.lmp);
         if (patch.product)
@@ -881,6 +882,7 @@ static bool bluetooth_enable(void) {
     // The following switch reconciliation binds iAP2 to the current AP.
     if (!rootd_bluetooth_running() || !enable_scan() || adapter_live() != 1) goto failed;
     bt_state = BT_ADVERTISING;
+    next_bluetooth_log = 0;
     failed_adapter[0] = 0;
     last_bt_tick = now_ms();
     logmsg("CarPlay Bluetooth advertising enabled on hci%u", adapter.index);
@@ -1192,9 +1194,11 @@ static void front_guard_tick(void) {
     FrontPatch patch = {0};
     FrontFirmware fw = ensure_bus() ? rootd_front_probe(bus, &adapter, &patch) : FRONT_FW_UNKNOWN;
     if (!front_guard.observed.path[0] || fw != front_guard.last ||
-        !rootd_front_same_patch(&front_guard.patch, &patch))
+        !rootd_front_same_patch(&front_guard.patch, &patch)) {
+        next_bluetooth_log = 0;
         logmsg("front Bluetooth: hci%u firmware %s (LMP 0x%04X, RAM 0x%04X, expected 0x%04X)",
-               adapter.index, patch_label(fw), patch.lmp, patch.patch, patch.expected.patch);
+               adapter.index, rootd_patch_label(fw), patch.lmp, patch.patch, patch.expected.patch);
+    }
     FrontAction action = rootd_front_sample(&front_guard, &adapter, t, fw, &patch);
     if (action == FRONT_WAIT || !front_repair_allowed())
         return;
@@ -2020,9 +2024,20 @@ static int serve(void) {
             rootd_phones_sync(ensure_bus() ? bus : NULL, DEVICES_PATH, viewer_group,
                               action ? &cmd : NULL, adapter.path[0] ? &adapter : NULL);
         }
+        // No USB or diagnostic work in the pairing or controller startup paths.
+        // The monitor reads a locked /run snapshot independently of the daemon.
+        if (running && now_ms() >= next_bluetooth_log && !rootd_discovery_active() &&
+            !rootd_control_pending() && !radio.repair && now_ms() >= radio.freeze_until) {
+            bool advertising = bt_state == BT_ADVERTISING && actual_bt == 1;
+            if (!rootd_bluetooth_log(&bluetooth_log_fd, BLUETOOTH_SNAPSHOT_PATH, bus,
+                                      &adapter, advertising, &front_guard))
+                logmsg("cannot publish Bluetooth diagnostics");
+            next_bluetooth_log = now_ms() + 30000;
+        }
     }
 
     rootd_reconnect_ready(false);
+    radio_publish(&bluetooth_log_fd, BLUETOOTH_SNAPSHOT_PATH, NULL, 0, getegid());
     share_requested = false;
     sync_sharing(NULL);
     rootd_mfi_stop();
