@@ -4,6 +4,7 @@
 #include "vehicle_link.h"
 #include "layout_policy.h"
 #include "driver_alerts.h"
+#include "update_prompt.h"
 #include <QtCore/QBasicTimer>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QElapsedTimer>
@@ -106,6 +107,10 @@ class LayoutController final : public QObject {
     DisplayView *contentView = nullptr;
     QPointer<QObject> camera;
     QList<QPointer<QObject>> blockers;
+    UpdatePromptSuppression updateSuppression;
+    QPointer<QObject> updatePrompt;
+    bool inspectPopups = false;
+    qint64 nextUpdateCheck = 0;
     bool watchingCamera = false, cameraVisible = false;
     long long cameraLastActive = 0;
     // Native maximize hides the status row in Park. Both gears use only
@@ -214,6 +219,43 @@ class LayoutController final : public QObject {
         std::fputs("AllPlay: restored missing launcher entry\n", stderr);
     }
 
+    void checkUpdatePrompt() {
+        const auto now = clock.elapsed();
+        if (now < nextUpdateCheck || !center ||
+            center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        nextUpdateCheck = now + 250;
+        // popupWillShow can run in PopupView's base constructor. Identify
+        // the scheduler on the next Qt turn, before pruning inactive layers.
+        // Keep it across temporary displacement by another native popup.
+        if (inspectPopups) {
+            inspectPopups = false;
+            for (const auto &entry : blockers)
+                if (entry && update_prompt::matches(entry->metaObject()->className()))
+                    updatePrompt = entry;
+        }
+        const bool enabled = update_prompt::shouldSuppress([](const char *key) {
+            const QVariant value = readQtCarValue(key);
+            return value.userType() == qMetaTypeId<bool>() ? int(value.toBool()) : -1;
+        });
+        // QtCar checks this flag before creating the automatic reminder.
+        QPointer<QObject> guard(this);
+        updateSuppression.sync(enabled);
+        if (!guard || !center || !updatePrompt) return;
+
+        // A scheduler can already be open or be requested directly.
+        auto *popup = updatePrompt.data();
+        auto *view = nativeView(updatePrompt);
+        if (!view->parentView() || !reinterpret_cast<PopupView *>(popup)->isPopupActive()) return;
+        if (!blockers.contains(popup)) blockers.append(popup);
+        if (!enabled ||
+            !view->getSubViewByUIMarkupName(QString::fromLatin1("InstallNowButton"), true) ||
+            !view->getSubViewByUIMarkupName(QString::fromLatin1("ScheduleButton"), true) ||
+            popup->metaObject()->indexOfSlot("dismiss()") < 0) return;
+        updatePrompt = nullptr;
+        if (QMetaObject::invokeMethod(popup, "dismiss", Qt::DirectConnection))
+            std::fputs("AllPlay: dismissed software update scheduler\n", stderr);
+    }
+
     bool bind() {
         // LoadPlugin precedes addAppView. Wait for the registered instance,
         // without attempting to discover or register the app again.
@@ -226,6 +268,17 @@ class LayoutController final : public QObject {
             std::fputs("AllPlay: native layout unavailable\n", stderr);
             deleteLater();
             return false;
+        }
+        // An update may already be on screen when AllPlayView loads.
+        auto *existing = reinterpret_cast<QObject *>(theCenterDisplay->getSubViewByUIMarkupName(
+            QString::fromLatin1("SoftwareUpdateSchedulerPopup"), true));
+        if (existing && update_prompt::matches(existing->metaObject()->className()))
+            updatePrompt = existing;
+        for (const char *key : {UpdatePromptSuppression::key, update_prompt::scheduled,
+                                update_prompt::mandatory}) {
+            auto *value = findQtCarValue(key);
+            if (value && value->inherits("BoolDataValue"))
+                observe(value, "boolValueChanged(BoolDataValue*)", 9, Qt::AutoConnection);
         }
         request = XInternAtom(d, ALLPLAY_REQUEST_ATOM, False);
         layout = XInternAtom(d, ALLPLAY_LAYOUT_ATOM, False);
@@ -530,8 +583,11 @@ class LayoutController final : public QObject {
                 watchingCamera = true;
                 policy.cameraShown(state(), clock.elapsed());
                 refreshSoon();
-            } else if (popup && !blockers.contains(popup)) {
-                blockers.append(popup);
+            } else if (popup) {
+                if (!blockers.contains(popup)) blockers.append(popup);
+                inspectPopups = true;
+                nextUpdateCheck = 0;
+                refreshSoon();
             }
         } else if (id == 1 && sender() == camera.data()) {
             dismissCamera();
@@ -551,8 +607,12 @@ class LayoutController final : public QObject {
             refreshSoon();
         } else if (id == 8) {
             if (presented) refreshSoon();
+        } else if (id == 9) {
+            updateSuppression.flagChanged(sender());
+            nextUpdateCheck = 0;
+            refreshSoon();
         }
-        return id - 9;
+        return id - 10;
     }
 
     QList<unsigned> takeRequests() {
@@ -645,7 +705,11 @@ class LayoutController final : public QObject {
         if (applying) return;
         if (!window || QCoreApplication::closingDown()) { deleteLater(); return; }
         if (!d && !bind()) return;
-        if (!center || !theAppViewManager || !theCenterDisplay) { deleteLater(); return; }
+        QPointer<QObject> guard(this);
+        applying = true;
+        checkUpdatePrompt();
+        if (!guard) return;
+        if (!window || !center || !theAppViewManager || !theCenterDisplay) { deleteLater(); return; }
         for (int i = blockers.size()-1; i >= 0; --i) {
             auto *popup = reinterpret_cast<PopupView *>(blockers.at(i).data());
             if (!popup || !popup->isPopupActive()) blockers.removeAt(i);
@@ -668,8 +732,6 @@ class LayoutController final : public QObject {
         auto actions = takeRequests();
         if (preferencesChanged) readPreferences();
         if (actions.isEmpty()) actions.append(0);
-        QPointer<QObject> guard(this);
-        applying = true;
         for (unsigned requestCode : actions) {
             apply(requestCode);
             if (!guard) return;
@@ -753,7 +815,10 @@ public:
         startTimer(100);
     }
     ~LayoutController() override {
-        if (!QCoreApplication::closingDown()) restoreCards();
+        if (!QCoreApplication::closingDown()) {
+            updateSuppression.sync(false);
+            restoreCards();
+        }
         delete requestNotifier;
         if (d) {
             touch.cancel();

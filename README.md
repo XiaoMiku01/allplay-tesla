@@ -142,7 +142,7 @@ cmake --install build/release --prefix dist/allplay-tesla
 
 ### 屏蔽 OTA 更新
 
-开关位于「AllPlay 设置 → 高级功能」，默认关闭，开启后可能影响车辆安全更新。
+AllPlay 后台服务每次启动时默认开启，可在「AllPlay 设置 → 高级功能」中关闭。开启后也会屏蔽「立即安装／预约」弹窗，不会取消已有预约。屏蔽 OTA 可能影响车辆安全更新。
 
 ## 常见问题
 

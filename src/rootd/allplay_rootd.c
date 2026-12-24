@@ -1991,6 +1991,14 @@ static void qtcar_tick(void) {
     }
 }
 
+static void set_va_block(bool enabled) {
+    if (!rootd_domain_set(enabled))
+        logmsg("va-block %s failed: %s", enabled ? "on" : "off", strerror(errno));
+    else
+        logmsg("va-block %s", enabled ? "on" : "off");
+    publish_switches(actual_bt, pending_switches());
+}
+
 // The reader keeps consuming receiver heartbeats while ConnMan is busy.
 // Only this thread changes radio state or publishes a confirmed switch value.
 static void apply_switches(void) {
@@ -2005,13 +2013,7 @@ static void apply_switches(void) {
         next_switch_check = 0;
     }
     int block = rootd_control_take_va_block();
-    if (block >= 0) {
-        if (!rootd_domain_set(block != 0))
-            logmsg("va-block %s failed: %s", block ? "on" : "off", strerror(errno));
-        else
-            logmsg("va-block %s", block ? "on" : "off");
-        publish_switches(actual_bt, pending_switches());
-    }
+    if (block >= 0) set_va_block(block != 0);
     int bt = rootd_control_take(true);
     if (bt >= 0) {
         if (bt && front_guard.fallback) {
@@ -2086,8 +2088,7 @@ static int serve(void) {
     carplay_limit_log(CARPLAY_LOG_LIMIT);
     sync_sharing(NULL); // Recover only our rules after an unclean exit.
 
-    // A bind mount can outlive an abruptly terminated daemon. Each new
-    // session starts with the factory hosts file, never a saved request.
+    // Clean up a mount left by a crash even if startup later fails.
     if (!rootd_domain_set(false))
         logmsg("va-block startup cleanup: %s", strerror(errno));
 
@@ -2149,6 +2150,9 @@ static int serve(void) {
     withdraw_hotspot();
     forget_adapter();
     rootd_state_previous(&actual_bt, &actual_hotspot);
+    // Apply the default once, after startup can no longer fail early.
+    // An explicit off request lasts for the rest of this session.
+    set_va_block(true);
     if (rootd_wifi_tcu() == 0 && !rootd_ap_recover())
         logmsg("onboard AP ownership or cleanup uncertain, deferring setup");
     observe_suspend();

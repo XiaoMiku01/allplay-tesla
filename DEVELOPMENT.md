@@ -292,6 +292,18 @@ Spinach 实车的 INPUT 链末尾依次拒绝 UDP、TCP 和其余协议。在这
 
 在测试构建目录执行 `ctest -R 'rootd-(sim-share|control|state|firewall)' --output-on-failure` 可验证规则范围、故障回滚和状态协议。设置页测试见 [test_carplay_view.py](tests/test_carplay_view.py)，使用模拟热点信息。
 
+### 屏蔽 OTA 更新和安装预约弹窗
+
+[rootd](src/rootd/allplay_rootd.c) 启动时先清理异常退出遗留的挂载。控制服务就绪并读取上次的蓝牙、热点状态后，尝试开启一次 `va-block`，临时覆盖 `va.tesla.cn` 的本机解析，立即发布实际挂载状态。失败时记录日志并继续启动。手动关闭后，重新打开界面或唤醒车辆不会再次开启。后台服务退出时撤销挂载，下次启动时恢复默认开启。
+
+更新包已下载时，车机仍可自行弹出安装预约窗口。[AllPlayView](src/plugin/layout_controller.cpp) 绑定中控屏后复用 [rootd 的状态快照](src/rootd/rootd_state.c)，无需连接手机或保持 AllPlay 在前台。只有 `/run/allplay-rootd.state` 的 `va_block` 为 1，且 QtCar 确认未预约、允许关闭时才屏蔽。快照缺失、格式错误、v1/v2 无此字段或车机状态未知时保留原厂行为。
+
+在 CN 2026.26.200.11 上，`SoftwareUpdateManager::checkNeedToConfirmNewUpdate()` 在驻车自动提醒前检查 `GUI_suppressSoftwareUpdatePopup`。插件通过原厂布尔值接口设置此标记，监听标记重置及预约、强制状态变化，并在现有 Qt 定时器中约每 250 毫秒复核开关。关闭开关或卸载视图时只还原本视图改动过的标记。不会改写更新可用状态、安装计划或自动更新偏好。
+
+绑定时补查 `SoftwareUpdateSchedulerPopup`。新弹窗的 `popupWillShow` 可能在基类构造期间发出，需等下一轮 Qt 事件再判断。对于已经打开或直接唤起的窗口，只对当前活动、类型恰为 `SoftwareUpdatePopup` 且同时包含 `InstallNowButton` 和 `ScheduleButton` 的窗口调用原生 `dismiss()`。此路径可能短暂显示窗口。安装倒计时、失败提示和自动预约提醒使用其他类型。适配其他固件时需复核 `software_update.uiml`、标记类型和关闭槽。
+
+运行 `ctest --test-dir build/tests -R '^(update-prompt|rootd-(state|domain|control)|allplay-layout|plugin-entry)$' --output-on-failure` 检查开关和识别条件。`tests/test_allplay_native.sh --qtcar` 用隔离模型检查原厂标记的设置与还原。实车验收时，在有待安装更新且未预约的车辆上对比开关前后多次驻车的表现。开启时应无自动预约弹窗，关闭后可再次手动打开。无需点击安装或预约。
+
 ### 防火墙
 
 CarPlay 和 DLNA 的本地通信规则仅添加到当前热点接口对应的专用链中，按实际子网和本机地址限定范围，出站还限定接收器 UID。接口变化、关闭开关或正常退出时，守护进程撤销本进程添加的规则。
