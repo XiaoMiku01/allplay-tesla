@@ -24,6 +24,7 @@ public:
     enum DismissBehavior : int { Standard = 7 };
     void addLauncherToBars(QSharedPointer<AppLauncherInfo>);
     void maximizeAppWindow(const QString &, bool);
+    bool isControlsPanelOpen();
 };
 class AppView;
 class AppViewManagerCoriander {
@@ -108,7 +109,8 @@ class LayoutController final : public QObject {
     QPointer<QObject> camera;
     QList<QPointer<QObject>> blockers;
     UpdatePromptSuppression updateSuppression;
-    QPointer<QObject> updatePrompt;
+    QPointer<QObject> updatePrompt, updateButton;
+    bool updateButtonHidden = false;
     bool inspectPopups = false;
     qint64 nextUpdateCheck = 0;
     bool watchingCamera = false, cameraVisible = false;
@@ -219,6 +221,47 @@ class LayoutController final : public QObject {
         std::fputs("AllPlay: restored missing launcher entry\n", stderr);
     }
 
+    QObject *findUpdateButton() {
+        // StatusBarView names the button after its controller. Verify the
+        // icon source as well so a similarly named view cannot be hidden.
+        auto *view = theCenterDisplay->getSubViewByUIMarkupName(
+            QString::fromLatin1("ScheduleStatusBarItem"), true);
+        auto *button = reinterpret_cast<QObject *>(view);
+        if (!button || !button->inherits("ButtonView")) return nullptr;
+        auto *source = findQtCarValue(update_prompt::statusIcon);
+        if (!source || !source->inherits("IntDataValue")) return nullptr;
+        for (auto *child : button->children()) {
+            if (!child->inherits("StatusIcon")) continue;
+            auto *icon = reinterpret_cast<DisplayView *>(child);
+            if (icon->parentView() == view &&
+                icon->valueSource() == reinterpret_cast<DataValue *>(source))
+                return button;
+        }
+        return nullptr;
+    }
+
+    void syncUpdateButton(int icon, bool hide) {
+        if (!updateButton) {
+            updateButtonHidden = false;
+            if (!hide) return;
+            updateButton = findUpdateButton();
+            if (!updateButton) return;
+            observe(updateButton, "visibleFlagChanged(DisplayView*)", 9);
+        }
+        auto *button = nativeView(updateButton);
+        if (hide) {
+            // Check the local visibility bit even while the bar is offscreen.
+            if (!button->isVisible(button)) return;
+            updateButtonHidden = true;
+            button->show(false);
+        } else if (updateButtonHidden) {
+            updateButtonHidden = false;
+            // Mirror the host's current visibility rule, not the old icon.
+            if (icon > 0 && !theCenterDisplay->isControlsPanelOpen() &&
+                !button->isVisible(button)) button->show(true);
+        }
+    }
+
     void checkUpdatePrompt() {
         const auto now = clock.elapsed();
         if (now < nextUpdateCheck || !center ||
@@ -233,13 +276,16 @@ class LayoutController final : public QObject {
                 if (entry && update_prompt::matches(entry->metaObject()->className()))
                     updatePrompt = entry;
         }
-        const bool enabled = update_prompt::shouldSuppress([](const char *key) {
+        const int icon = integerValue(update_prompt::statusIcon);
+        const auto suppress = update_prompt::suppression(icon, [](const char *key) {
             const QVariant value = readQtCarValue(key);
             return value.userType() == qMetaTypeId<bool>() ? int(value.toBool()) : -1;
         });
         // QtCar checks this flag before creating the automatic reminder.
         QPointer<QObject> guard(this);
-        updateSuppression.sync(enabled);
+        updateSuppression.sync(suppress.prompt);
+        if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        syncUpdateButton(icon, suppress.status);
         if (!guard || !center || !updatePrompt) return;
 
         // A scheduler can already be open or be requested directly.
@@ -247,7 +293,7 @@ class LayoutController final : public QObject {
         auto *view = nativeView(updatePrompt);
         if (!view->parentView() || !reinterpret_cast<PopupView *>(popup)->isPopupActive()) return;
         if (!blockers.contains(popup)) blockers.append(popup);
-        if (!enabled ||
+        if (!suppress.prompt ||
             !view->getSubViewByUIMarkupName(QString::fromLatin1("InstallNowButton"), true) ||
             !view->getSubViewByUIMarkupName(QString::fromLatin1("ScheduleButton"), true) ||
             popup->metaObject()->indexOfSlot("dismiss()") < 0) return;
@@ -275,11 +321,15 @@ class LayoutController final : public QObject {
         if (existing && update_prompt::matches(existing->metaObject()->className()))
             updatePrompt = existing;
         for (const char *key : {UpdatePromptSuppression::key, update_prompt::scheduled,
-                                update_prompt::mandatory}) {
+                                update_prompt::mandatory, update_prompt::mapUpdate,
+                                update_prompt::gameUpdate}) {
             auto *value = findQtCarValue(key);
             if (value && value->inherits("BoolDataValue"))
                 observe(value, "boolValueChanged(BoolDataValue*)", 9, Qt::AutoConnection);
         }
+        auto *icon = findQtCarValue(update_prompt::statusIcon);
+        if (icon && icon->inherits("IntDataValue"))
+            observe(icon, "intValueChanged(IntDataValue*)", 9, Qt::AutoConnection);
         request = XInternAtom(d, ALLPLAY_REQUEST_ATOM, False);
         layout = XInternAtom(d, ALLPLAY_LAYOUT_ATOM, False);
         lastLayout = XInternAtom(d, ALLPLAY_LAST_LAYOUT_ATOM, False);
@@ -817,6 +867,10 @@ public:
     ~LayoutController() override {
         if (!QCoreApplication::closingDown()) {
             updateSuppression.sync(false);
+            if (updateButton && center && center.data() == reinterpret_cast<QObject *>(theCenterDisplay)) {
+                QObject::disconnect(updateButton, nullptr, this, nullptr);
+                syncUpdateButton(integerValue(update_prompt::statusIcon), false);
+            }
             restoreCards();
         }
         delete requestNotifier;

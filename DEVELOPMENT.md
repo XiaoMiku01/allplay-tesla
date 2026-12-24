@@ -302,6 +302,10 @@ Spinach 实车的 INPUT 链末尾依次拒绝 UDP、TCP 和其余协议。在这
 
 绑定时补查 `SoftwareUpdateSchedulerPopup`。新弹窗的 `popupWillShow` 可能在基类构造期间发出，需等下一轮 Qt 事件再判断。对于已经打开或直接唤起的窗口，只对当前活动、类型恰为 `SoftwareUpdatePopup` 且同时包含 `InstallNowButton` 和 `ScheduleButton` 的窗口调用原生 `dismiss()`。此路径可能短暂显示窗口。安装倒计时、失败提示和自动预约提醒使用其他类型。适配其他固件时需复核 `software_update.uiml`、标记类型和关闭槽。
 
+顶栏的 `ScheduleStatusBarItem` 用同一个 `ButtonView` 显示闹钟和下载箭头。插件按视图名查找按钮，并核对其 `StatusIcon` 子视图绑定的 `SCHEDULE_statusIcon` 数据源。仅在屏蔽生效、更新可关闭时隐藏按钮及其点击区域。图标 1、2 分别为未预约和已预约的闹钟。图标 3、4 为下载和等待 Wi-Fi，仅在地图和游戏更新标志均为假时隐藏。预约管理界面、安装倒计时及控制面板内的更新入口保持原样。
+
+监听图标索引和按钮本身的可见性变化，使用 `QPointer` 跟踪按钮重建。解除屏蔽或卸载插件时，仅对自己隐藏的按钮按原厂规则恢复显示，要求当前图标索引大于零且控制面板未打开。隔离验证时在原厂 `StatusBarView` 注册 `ScheduleStatusBarItem`，切换更新状态和屏蔽开关，用 `DisplayDevice::viewAtPoint` 检查按钮中心的触摸命中。还需验证更新结束后解除屏蔽不会留下空白按钮。
+
 运行 `ctest --test-dir build/tests -R '^(update-prompt|rootd-(state|domain|control)|allplay-layout|plugin-entry)$' --output-on-failure` 检查开关和识别条件。`tests/test_allplay_native.sh --qtcar` 用隔离模型检查原厂标记的设置与还原。实车验收时，在有待安装更新且未预约的车辆上对比开关前后多次驻车的表现。开启时应无自动预约弹窗，关闭后可再次手动打开。无需点击安装或预约。
 
 ### 防火墙
