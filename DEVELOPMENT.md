@@ -204,7 +204,24 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 自动选择会避开刚初始化失败的控制器，依次优先考虑已连接的 iAP 手机、实体控制器、已有 iAP 配对。虚拟 TCU 即使报告支持 BR/EDR，也可能无法搜索。两块控制器条件相当且都没有可用的 iAP 配对时，优先选择已上电、原厂地址匹配的前排。启动守护进程时可用 `ALLPLAY_BT_ADAPTER=front` 或 `rear` 固定到指定一侧，地址无法核实时不切换到另一侧。已确认前排恢复失败后的回退规则见上文。取消该变量或设为 `auto` 后重启守护进程即可恢复自动选择。
 
-设置页仅在已识别且空闲的控制器上提供「配对新手机」。前排调用 `/BluetoothStack`，后排调用 `com.tesla.BluetoothStackRear` 的 `/BluetoothStackRear`。搜索和配对绑定到同一控制器和 D-Bus 服务进程，用户选中后再核对手机身份。实车前排 `deviceIds` 为 12 位十六进制，后排为带分隔符的 17 字符地址。匹配 BlueZ 设备时统一格式，调用原厂方法时保留原始 ID。多个不同 ID 对应同一地址时拒绝配对。仅后排调用 `setIncomingConnectionMode("phone", true)` 以允许手机主动连接。两侧的配对记录独立，切换后可能要在目标控制器上重新配对，原有记录无需清除。
+设置页仅在已识别且空闲的控制器上提供「配对新手机」。前排调用 `/BluetoothStack`，后排调用 `com.tesla.BluetoothStackRear` 的 `/BluetoothStackRear`。搜索和配对绑定到同一控制器和 D-Bus 服务进程，用户选中后再核对手机身份。原厂 `deviceIds` 支持 12 位十六进制和带分隔符的 17 字符地址。匹配 BlueZ 设备时统一格式，调用原厂方法时保留原始 ID。多个不同 ID 对应同一地址时拒绝配对。后排和原厂 `bluez-bcm`、`bluez-qca` 前排通过各自的原厂栈请求 `setIncomingConnectionMode("phone", true)`。两侧的配对记录独立，切换后可能要在目标控制器上重新配对，原有记录无需清除。
+
+#### 前排直连 QCA
+
+同为 Spinach，前排也可能使用 QCA 串口。以车机的 `bt-type`、控制器归属和串口设备为准。直连使用 `/dev/ttyBT`、`gnnvNN.bin` 和同代 `gnbtfwNN.tlv`。TCU 使用 `/dev/ttyBtTcu` 和 `gnnvNN_tcu.bin`。两类 NVM 分开匹配。
+
+- `qca` 对应原厂 Synergy。确认直连硬件时保留原厂栈，不切换、断电或迁移配对库。自动选择仍可使用可用的后排。BlueZ 无服务且前后排均无控制器标记时，`--check-bluetooth` 返回 1。查询被拒、超时或服务缺失但标记仍在时返回 3。未找到可用的前排时，`--check-front-firmware` 返回 2。诊断区分固件文件的 `expected` 和实时控制器的 `running`，无法直接读取时保留 `unknown`。
+- 原厂已提供 `bluez-qca` 前排控制器时，沿用下文 BCM 的原厂配对代理和双重确认，显示 `stack=bluez-qca pairing=native`。仅在前排标记、服务、硬件、固件和控制器匹配时读 QCA 版本。连续不匹配也只记录状态，不触发 TCU 的重启、回退或暂停搜索。该路径已通过本地模拟，仍待原厂启用此分支的实车验证。
+- 一台 Spinach 实车的直连 QCA7605 V2 使用 Synergy，启动日志报告 RAM `0x4D41`、NVM `0x0009`。临时选择脚本被 XPin 拒绝，原厂服务进入 `stack-lgit`，未出现前排 HCI。自动恢复后核实原始配对库、串口参数和服务状态。在 P 挡、零车速、无通话和媒体连接时，手机停在蓝牙设置页，原厂前排搜索 12 秒，约第 6 秒发现一台 iPhone。未发起配对。该结果只验证 Synergy 搜索，尚未验证 AllPlay 的 iAP2 和投屏。
+
+#### 原厂前排 BlueZ BCM
+
+Spinach 导出记录中的 BCM4349B1 由原厂 `btattach` 和 `btd stack-bluez` 管理。手机主动配对的四次记录均在 BlueZ 建立绑定后出现同一设备被阻止、Wireless iAP 授权失败和断开。日志还显示默认代理曾从原厂切到 AllPlay。记录不足以证明具体是哪条原厂规则触发清理，也未覆盖新版原厂主动配对。
+
+- 依据 `bt-type` 返回的 `bluez-bcm` 和前排控制器归属启用，沿用原有自动选卡。无需固定车机版本、车型、硬件版本字符串或 HCI 编号。原厂前排直接提供 BlueZ，不切栈，不执行 QCA 版本查询或补丁恢复。`--check-bluetooth` 显示 `stack=bluez-bcm pairing=native`，`--check-front-firmware` 返回 2 并标明 `not_applicable`。
+- AllPlay 仅注册 CarPlay 和 iAP 服务，保留原厂默认配对代理。请求手机接入模式前核对原厂前排和 BlueZ 的控制器地址。原厂明确拒绝时尊重该决定，只在成功请求且身份仍匹配时撤销模式。不会解除设备阻止状态、删除配对或暂停原厂服务。
+- 在 AllPlay 设置里选择「配对新手机」，由原厂 `/BluetoothStack` 搜索并对用户选中的原始 ID 调用一次 `pairDevice`。等待原厂 `devicePaired` 和 BlueZ 的 `Paired`、`Bonded`、未阻止状态一致。首次确认后至少等待 1.5 秒，在停止搜索后复查。绑定撤销、设备消失或服务更换时结束本轮，不重复发起配对。
+- 本地用隔离 D-Bus 模拟控制器重编号、原厂服务重启、延迟确认和短暂绑定后被清理。实车共存仍需在停车时验证。手机停在蓝牙设置页，由车机发起配对并按原厂提示确认。检查 `logs/bluetooth.log`、`logs/rootd.log`、原厂配对记录、iAP2、投屏、通话和媒体重连。已有配对可先直接验证重连，无需预先清空配对库。
 
 #### 实车验证
 

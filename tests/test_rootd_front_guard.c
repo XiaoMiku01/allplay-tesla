@@ -20,6 +20,21 @@ int main(void) {
     assert(rootd_front_target(&g, ADAPTER_REAR) == ADAPTER_REAR);
     assert(!rootd_front_probe_due(&g, &a, 0));
     a.role = ADAPTER_FRONT;
+    a.native_bcm = true;
+    assert(!rootd_front_probe_due(&g, &a, 0));
+    a.native_bcm = false;
+    // A UART mismatch is diagnostic even when a previous TCU used both retries.
+    a.direct_qca = true;
+    FrontGuard uart = {0};
+    assert(rootd_front_sample(&uart, &a, 0, FRONT_FW_MISMATCH, &patch) == FRONT_WAIT);
+    assert(rootd_front_sample(&uart, &a, 5000, FRONT_FW_MISMATCH, &patch) == FRONT_WAIT);
+    assert(uart.last == FRONT_FW_MISMATCH && !uart.attempts);
+    assert(!rootd_front_begin(&uart, FRONT_REPAIR, 5000));
+    uart.attempts = 2;
+    assert(rootd_front_sample(&uart, &a, 10000, FRONT_FW_MISMATCH, &patch) == FRONT_WAIT);
+    assert(!rootd_front_begin(&uart, FRONT_FALLBACK, 10000));
+    assert(!uart.fallback);
+    a.direct_qca = false;
     assert(rootd_front_probe_due(&g, &a, 0));
     assert(rootd_front_sample(&g, &a, 0, FRONT_FW_MISMATCH, &patch) == FRONT_WAIT);
     assert(!rootd_front_probe_due(&g, &a, 4999));

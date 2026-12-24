@@ -12,3 +12,6 @@ typedef struct {
 // Read versions only. A mismatch does not imply the chip is unpatched.
 FrontFirmware rootd_front_probe(DBusConnection *bus, const AllplayAdapter *a, FrontPatch *report);
 bool rootd_front_tcu_ready(FrontImage *image);
+bool rootd_front_uart_ready(FrontImage *image);
+// Stock, direct UART with no BlueZ handoff. Independent of image availability.
+bool rootd_front_uart_synergy(void);

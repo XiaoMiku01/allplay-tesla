@@ -1,4 +1,4 @@
-// Read-only QCA version probe for the native front TCU H4 transport.
+// Read-only QCA version probe for the native front TCU and direct UART transports.
 // Event and TLV layouts follow Linux drivers/bluetooth/btqca.{c,h}.
 #include "rootd_front_patch.h"
 
@@ -18,6 +18,21 @@ bool rootd_front_tcu_ready(FrontImage *image) {
            !lstat("/dev/ttyBtTcu", &st) && S_ISLNK(st.st_mode) &&
            !stat("/dev/ttyBtTcu", &st) && S_ISCHR(st.st_mode) &&
            rootd_front_image("/lib/firmware", image);
+}
+
+static bool direct_uart(void) {
+    struct stat st;
+    return !access("/sys/bus/platform/devices/BTQC6595:00", F_OK) &&
+           !lstat("/dev/ttyBT", &st) && S_ISLNK(st.st_mode) &&
+           !stat("/dev/ttyBT", &st) && S_ISCHR(st.st_mode);
+}
+
+bool rootd_front_uart_ready(FrontImage *image) {
+    return direct_uart() && rootd_front_uart_image("/lib/firmware", image);
+}
+
+bool rootd_front_uart_synergy(void) {
+    return direct_uart() && rootd_adapter_stack_is("qca");
 }
 
 static bool same_uart(int fd, const AllplayAdapter *a) {
@@ -98,8 +113,9 @@ static FrontFirmware classify(const FrontPatch *p) {
 
 FrontFirmware rootd_front_probe(DBusConnection *bus, const AllplayAdapter *a, FrontPatch *p) {
     *p = (FrontPatch){0};
-    if (!a || a->role != ADAPTER_FRONT || !rootd_adapter_front_marker(a) ||
-        !rootd_front_tcu_ready(&p->expected) ||
+    if (!a || a->role != ADAPTER_FRONT || a->native_bcm || !rootd_adapter_front_marker(a) ||
+        !(a->direct_qca ? rootd_front_uart_ready(&p->expected) : rootd_front_tcu_ready(&p->expected)) ||
+        !rootd_adapter_stack_is(a->direct_qca ? "bluez-qca" : "bluez-tcu") ||
         !rootd_adapter_front_info(bus, a, &p->lmp)) return FRONT_FW_UNKNOWN;
     int fd = socket(AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, BTPROTO_HCI);
     if (fd < 0) return FRONT_FW_UNKNOWN;

@@ -48,7 +48,7 @@ static bool valid_id(uint16_t value) {
     return value != 0 && value != UINT16_MAX;
 }
 
-static bool scan(const char *root, const char *dir, Candidate *chosen) {
+static bool scan(const char *root, const char *dir, const char *nvm_suffix, Candidate *chosen) {
     DIR *d = opendir(dir);
     if (!d) return false;
     bool ok = false;
@@ -59,11 +59,11 @@ static bool scan(const char *root, const char *dir, Candidate *chosen) {
             ok = errno == 0;
             break;
         }
-        // Require an unversioned TCU alias. Files for other boards and
+        // Require the transport's unversioned alias. Files for other boards and
         // historical _v* images can coexist in the same directory.
         const char *name = entry->d_name;
         if (strncmp(name, "gnnv", 4) || strspn(name + 4, "0123456789") != 2 ||
-            strcmp(name + 6, "_tcu.bin")) continue;
+            strcmp(name + 6, nvm_suffix)) continue;
         Candidate next;
         memcpy(next.generation, name + 4, 2);
         char patch[] = "gnbtfw00.tlv";
@@ -80,22 +80,30 @@ static bool scan(const char *root, const char *dir, Candidate *chosen) {
     return ok;
 }
 
-bool rootd_front_image(const char *firmware_dir, FrontImage *out) {
+static bool read_image(const char *firmware_dir, const char *nvm_suffix, FrontImage *out) {
     if (!out) return false;
     *out = (FrontImage){0};
     Candidate chosen = {0};
     char root[PATH_MAX], qca[PATH_MAX];
     if (!firmware_dir || !*firmware_dir || !realpath(firmware_dir, root) ||
-        !scan(root, root, &chosen)) return false;
+        !scan(root, root, nvm_suffix, &chosen)) return false;
     int n = snprintf(qca, sizeof qca, "%s/qca", root);
     if (n < 0 || (size_t)n >= sizeof qca) return false;
     struct stat st;
     if (lstat(qca, &st) == 0) {
-        if (!S_ISDIR(st.st_mode) || !scan(root, qca, &chosen)) return false;
+        if (!S_ISDIR(st.st_mode) || !scan(root, qca, nvm_suffix, &chosen)) return false;
     } else if (errno != ENOENT) return false;
     if (!chosen.generation[0]) return false;
     FrontImage image = {le16(chosen.patch + 16), le16(chosen.patch + 18), le16(chosen.patch + 20)};
     if (!valid_id(image.product) || !valid_id(image.rom) || !valid_id(image.patch)) return false;
     *out = image;
     return true;
+}
+
+bool rootd_front_image(const char *firmware_dir, FrontImage *out) {
+    return read_image(firmware_dir, "_tcu.bin", out);
+}
+
+bool rootd_front_uart_image(const char *firmware_dir, FrontImage *out) {
+    return read_image(firmware_dir, ".bin", out);
 }

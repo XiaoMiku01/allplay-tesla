@@ -47,6 +47,7 @@ struct Discovery : Bluez {
     Phone phones[2] = {{"02:00:00:00:00:01", "02_00_00_00_00_01", "Lab phone"},
                        {"02:00:00:00:00:02", "02_00_00_00_00_02", "Second phone"}};
     bool discovering = false, denyStart = false, denyPair = false;
+    bool nativePending = false, denyStatus = false, bondPending = false;
     unsigned starts = 0, stops = 0, pairs = 0;
     std::string selected;
     char directory[48] = "/tmp/allplay-discovery-XXXXXX";
@@ -94,7 +95,7 @@ struct Discovery : Bluez {
             props.property("Class", "u", dbus_uint32_t(0x7a020c));
             props.property("Blocked", "b", dbus_bool_t(phone.blocked));
             props.property("Paired", "b", dbus_bool_t(phone.paired));
-            props.property("Bonded", "b", dbus_bool_t(phone.paired));
+            props.property("Bonded", "b", dbus_bool_t(phone.paired && !bondPending));
             props.property("Connected", "b", dbus_bool_t(FALSE));
             props.property("Name", "s", phone.name);
             props.property("Adapter", "o", adapter.path);
@@ -155,7 +156,8 @@ struct Discovery : Bluez {
                 return !denyPair;
             }
             if (dbus_message_has_member(m, "devicePaired")) {
-                dbus_bool_t paired = phone->paired;
+                if (denyStatus) return false;
+                dbus_bool_t paired = phone->paired && !nativePending;
                 CHECK(dbus_message_iter_append_basic(&args, DBUS_TYPE_BOOLEAN, &paired));
             } else {
                 const char *value = nullptr;
@@ -241,7 +243,79 @@ struct Discovery : Bluez {
         snapshot(true, &phones[0]);
         CHECK(!pairs);
     }
+
+    void pairNative(bool directQca, bool separated) {
+        adapter.native_bcm = !directQca;
+        adapter.direct_qca = directQca;
+        stackAddress = adapter.address;
+        auto &phone = phones[0];
+        if (separated) phone.nativeId = phone.address;
+        scan();
+        tick(PAIR_SELECT, phone.id);
+        CHECK(pairs == 1 && selected == phone.nativeId);
+        phone.paired = true;
+    }
 };
+
+void testNativeDiscovery(bool directQca) {
+    {
+        Discovery d(ADAPTER_FRONT);
+        d.adapter.native_bcm = !directQca;
+        d.adapter.direct_qca = directQca;
+        d.scan();
+        auto &phone = d.phones[0];
+        phone.blocked = false; // btd allows this new phone during discovery.
+        d.tick();
+        d.snapshot(true, &phone);
+        phone.blocked = true; // Revocation before the click is final.
+        d.tick(PAIR_SELECT, phone.id);
+        CHECK(!d.pairs && !rootd_discovery_active());
+    }
+    for (bool separated : {false, true}) {
+        Discovery d(ADAPTER_FRONT);
+        d.pairNative(directQca, separated);
+        auto &phone = d.phones[0];
+        d.tick(PAIR_NONE, nullptr, 500); // Initial block belongs to btd.
+        d.snapshot(false, &phone);
+        phone.blocked = false;
+        d.bondPending = true;
+        d.tick(PAIR_NONE, nullptr, 500);
+        d.snapshot(false, &phone);
+        d.bondPending = false;
+        d.nativePending = true;
+        d.tick(PAIR_SELECT, phone.id, 1000); // Native state lags BlueZ.
+        d.snapshot(false, &phone);
+        d.nativePending = false;
+        d.tick(PAIR_NONE, nullptr, 500);
+        d.tick(PAIR_NONE, nullptr, 1000);
+        d.snapshot(false, &phone); // Wait for a second stable observation.
+        d.tick(PAIR_NONE, nullptr, 500);
+        CHECK(!rootd_discovery_active() && access(d.path.c_str(), F_OK) != 0);
+        CHECK(d.stops == 1 && d.pairs == 1);
+    }
+    enum Fault { Removed, Revoked, Blocked, ChangedAddress, ChangedId, Denied, TimedOut };
+    for (auto fault : {Removed, Revoked, Blocked, ChangedAddress, ChangedId, Denied, TimedOut}) {
+        Discovery d(ADAPTER_FRONT);
+        d.pairNative(directQca, true);
+        auto &phone = d.phones[0];
+        phone.blocked = false;
+        d.nativePending = fault == TimedOut;
+        d.tick(PAIR_NONE, nullptr, 500);
+        d.snapshot(false, &phone); // BlueZ reports a bond before btd settles.
+        switch (fault) {
+            case Removed: phone.present = false; break;
+            case Revoked: d.nativePending = true; break;
+            case Blocked: phone.blocked = true; break;
+            case ChangedAddress: d.addressOverride = d.phones[1].nativeId; break;
+            case ChangedId: phone.nativeId = "0200000000a1"; break;
+            case Denied: d.denyStatus = true; break;
+            case TimedOut: break;
+        }
+        d.tick(PAIR_NONE, nullptr, fault == TimedOut ? 35000 : 1000);
+        CHECK(!rootd_discovery_active() && d.stops == 1 && d.pairs == 1);
+        d.snapshot(false);
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -268,6 +342,7 @@ int main(int argc, char **argv) {
         CHECK(!rootd_discovery_active() && access(d.path.c_str(), F_OK) != 0);
         CHECK(d.stops == 1 && d.pairs == 1);
     }
+    for (bool directQca : {false, true}) testNativeDiscovery(directQca);
     {
         Discovery d;
         d.phones[1].present = true; // Already known and blocked before discovery.

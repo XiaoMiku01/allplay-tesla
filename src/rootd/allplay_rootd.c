@@ -386,6 +386,11 @@ static const char *adapter_label(AdapterRole role) {
 
 // One-shot check alongside a running daemon. Never publish snapshots, power
 // a controller, register an agent, or start the USB helper from this path.
+static const char *native_stack_label(const AllplayAdapter *a) {
+    if (!allplay_native_pairing(a)) return "";
+    return a->direct_qca ? " stack=bluez-qca pairing=native" : " stack=bluez-bcm pairing=native";
+}
+
 static int check_bluetooth(bool check_patch) {
     if (!dbus_threads_init_default() || !ensure_bus()) return check_patch ? 2 : 3;
     AllplayAdapter candidate;
@@ -395,19 +400,36 @@ static int check_bluetooth(bool check_patch) {
     FrontPatch patch = {0};
     FrontFirmware status = FRONT_FW_UNKNOWN;
     if (check_patch && result == 1) status = rootd_front_probe(bus, &candidate, &patch);
+    bool synergy = result == 0 && (check_patch || required_adapter != ADAPTER_REAR) &&
+                   rootd_front_uart_synergy();
+    if (synergy) {
+        AdapterVersions v = rootd_adapter_versions(bus, ADAPTER_FRONT);
+        printf("front=unknown stack=qca transport=uart service=%s hardware=%s software=%s "
+               "reason=no-front-bluez",
+               v.available ? "available" : "unavailable",
+               *v.hardware ? v.hardware : "unknown", *v.software ? v.software : "unknown");
+        if (rootd_front_uart_ready(&patch.expected))
+            printf(" expected=0x%04X", patch.expected.patch);
+        puts(" running=unknown");
+    }
     dbus_connection_close(bus);
     dbus_connection_unref(bus);
     bus = NULL;
     if (check_patch) {
         if (result != 1) {
-            puts("front=unknown reason=no-confirmed-front-controller");
+            if (!synergy) puts("front=unknown reason=no-confirmed-front-controller");
             return 2;
         }
         char selected[18];
         bool known = allplay_read_address(ADAPTER_ADDRESS_PATH, selected);
         printf("controller=hci%u role=front allplay_selected=%s\n", candidate.index,
                !known ? "unknown" : !strcmp(selected, candidate.address) ? "yes" : "no");
+        if (candidate.native_bcm) {
+            puts("front=not_applicable stack=bluez-bcm reason=not-qca-tcu");
+            return 2;
+        }
         printf("front=%s", rootd_patch_label(status));
+        if (candidate.direct_qca) printf(" stack=bluez-qca transport=uart");
         if (patch.expected.patch) printf(" expected=0x%04X", patch.expected.patch);
         if (patch.lmp) printf(" lmp_subversion=0x%04X", patch.lmp);
         if (patch.product)
@@ -417,7 +439,8 @@ static int check_bluetooth(bool check_patch) {
         return status == FRONT_FW_WARM ? 0 : status == FRONT_FW_MISMATCH ? 1 : 2;
     }
     if (result == 1) {
-        printf("hci%u (%s, BR/EDR)\n", candidate.index, adapter_label(candidate.role));
+        printf("hci%u (%s, BR/EDR)%s\n", candidate.index, adapter_label(candidate.role),
+               native_stack_label(&candidate));
         return 0;
     }
     logmsg("%s", result == 0 ? "no matching BlueZ BR/EDR adapter" : "Bluetooth inventory unavailable");
@@ -498,17 +521,6 @@ static bool front_bt_supported(void) {
 static bool front_bt_marker_present(void) {
     struct stat st;
     return stat(FRONT_BT_MARKER, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
-}
-
-static bool front_bt_type_is(const char *expected) {
-    FILE *f = popen("/usr/bin/bt-type 2>/dev/null", "r");
-    if (!f) return false;
-    char line[32] = {0};
-    bool got = fgets(line, sizeof line, f) != NULL;
-    int status = pclose(f);
-    line[strcspn(line, "\r\n")] = 0;
-    return got && status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-           !strcmp(line, expected);
 }
 
 static bool front_bt_xpin_allow(void) {
@@ -687,9 +699,9 @@ static bool front_bt_activate(void) {
         logmsg("front Bluetooth: XPin exception unavailable, retrying after verification");
     if (!front_bt_apparmor()) return false;
     if (!front_bt_mount()) return false;
-    if (!front_bt_type_is("bluez-tcu")) {
+    if (!rootd_adapter_stack_is("bluez-tcu")) {
         front_bt_xpin_disable();
-        if (!front_bt_type_is("bluez-tcu")) {
+        if (!rootd_adapter_stack_is("bluez-tcu")) {
             logmsg("front Bluetooth: bt-type still reports the Synergy stack");
             front_bt_unmount();
             return false;
@@ -742,7 +754,8 @@ static bool front_native_idle(void) {
 // A killed daemon may leave the original inode parked. Resume the
 // transaction only if there is no second database at the active name.
 static void front_bt_recover_store(void) {
-    if (required_adapter == ADAPTER_REAR ||
+    if (required_adapter == ADAPTER_REAR || access("/sys/bus/platform/devices/TCU0001:00", F_OK) ||
+        !(rootd_adapter_stack_is("qca-tcu") || rootd_adapter_stack_is("bluez-tcu")) ||
         rootd_front_store_inspect(FRONT_BT_STORE) != FRONT_STORE_PARKED) return;
     if (front_bt_marker_present() && !front_bt_settled()) {
         logmsg("front Bluetooth: pairing store recovery waiting for a stable controller");
@@ -767,8 +780,13 @@ static bool front_bt_maybe_switch(void) {
         front_bt_ready = false;
     }
     if (t < front_bt_retry_at) return false;
+    if (rootd_front_uart_synergy()) {
+        logmsg("front Bluetooth: direct QCA UART uses Synergy, waiting for a native BlueZ controller");
+        front_bt_retry_at = t + 30000;
+        return false;
+    }
     FrontImage image;
-    if (!front_bt_supported() || !front_bt_type_is("qca-tcu") || !rootd_front_tcu_ready(&image)) {
+    if (!front_bt_supported() || !rootd_adapter_stack_is("qca-tcu") || !rootd_front_tcu_ready(&image)) {
         logmsg("front Bluetooth: QCA TCU transport or firmware pair not confirmed, deferring");
         front_bt_retry_at = t + 30000;
         return false;
@@ -810,7 +828,8 @@ static bool select_adapter(void) {
     if (!allplay_same_adapter(&next, &adapter)) {
         forget_adapter();
         adapter = next;
-        logmsg("selected hci%u (%s, BR/EDR)", adapter.index, adapter_label(adapter.role));
+        logmsg("selected hci%u (%s, BR/EDR)%s", adapter.index, adapter_label(adapter.role),
+               native_stack_label(&adapter));
     }
     radios.hci = adapter.index;
     radios.role = adapter.role;
@@ -1172,7 +1191,7 @@ static bool front_receiver_idle(void) {
 }
 
 static bool front_repair_allowed(void) {
-    return running && (radio.wanted & WAKE_BT) && !radio.repair &&
+    return !allplay_native_pairing(&adapter) && running && (radio.wanted & WAKE_BT) && !radio.repair &&
            now_ms() >= radio.freeze_until && !(rootd_control_pending() & WAKE_BT) &&
            front_receiver_idle() && !rootd_discovery_active() &&
            bt_state == BT_ADVERTISING && rootd_bluetooth_running() &&
@@ -1225,7 +1244,8 @@ static void front_guard_tick(void) {
     if (!running || !rootd_front_parked() || !ensure_bus() ||
         !front_mismatch_confirmed(&current, &patch) ||
         !rootd_adapter_front_idle(bus, &current) || !running ||
-        rootd_control_pending() || !front_receiver_idle() || !front_bt_mounted()) {
+        rootd_control_pending() || !front_receiver_idle() || !front_bt_mounted() ||
+        !rootd_adapter_stack_is("bluez-tcu")) {
         last_bt_tick = now_ms();
         next_switch_check = 0;
         return;
@@ -1254,7 +1274,7 @@ static void front_guard_tick(void) {
     if (wake_status)
         front_bt_service("start", "qtcar-bluetooth");
     if (front_guard.fallback) {
-        if (wake_status || front_bt_mounted() || !front_bt_type_is("qca-tcu"))
+        if (wake_status || front_bt_mounted() || !rootd_adapter_stack_is("qca-tcu"))
             logmsg("front Bluetooth: Synergy restoration unconfirmed, leaving front alone");
         logmsg("front Bluetooth: restricting CarPlay to the rear controller");
     }
@@ -2005,7 +2025,7 @@ static int serve(void) {
                              rootd_iap2_receiver_state() < RX_CONNECTING && rootd_bluetooth_running();
             bool active = rootd_discovery_active();
             if (!active && requested && pair.action == PAIR_DISCOVER &&
-                front_guard.last == FRONT_FW_MISMATCH &&
+                !allplay_native_pairing(&adapter) && front_guard.last == FRONT_FW_MISMATCH &&
                 allplay_same_adapter(&adapter, &front_guard.observed) && front_bt_mounted())
                 available = false;
             if (available && requested && pair.action == PAIR_DISCOVER)

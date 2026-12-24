@@ -67,7 +67,7 @@ AdapterRole rootd_front_target(const FrontGuard *g, AdapterRole requested) {
 }
 
 bool rootd_front_probe_due(const FrontGuard *g, const AllplayAdapter *a, long long now) {
-    return !g->fallback && a->role == ADAPTER_FRONT &&
+    return !g->fallback && a->role == ADAPTER_FRONT && !a->native_bcm &&
            (now >= g->next_probe || !allplay_same_adapter(a, &g->observed));
 }
 
@@ -90,7 +90,8 @@ FrontAction rootd_front_sample(FrontGuard *g, const AllplayAdapter *a, long long
     g->last = fw;
     g->last_sample = now;
     g->next_probe = now + (fw == FRONT_FW_WARM ? 10000 : 5000);
-    if (fw == FRONT_FW_UNKNOWN) return FRONT_WAIT;
+    // Only the TCU handover owns the sleep/wake sequence and its retry budget.
+    if (a->direct_qca || fw == FRONT_FW_UNKNOWN) return FRONT_WAIT;
     if (fw == FRONT_FW_WARM) {
         if (!consecutive) g->warm_since = now;
         if (now - g->warm_since >= 60000) {
@@ -107,7 +108,7 @@ FrontAction rootd_front_sample(FrontGuard *g, const AllplayAdapter *a, long long
 }
 
 bool rootd_front_begin(FrontGuard *g, FrontAction action, long long now) {
-    if (g->fallback) return false;
+    if (g->fallback || allplay_native_pairing(&g->observed)) return false;
     if (action == FRONT_REPAIR && g->attempts < 2 && now >= g->retry_after) {
         ++g->attempts;
         g->retry_after = now + 120000;

@@ -15,6 +15,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define BLUEZ "org.bluez"
@@ -345,6 +346,9 @@ static bool identify_role(const AdapterHints *hints, AllplayAdapter *a) {
         if ((*marker && strcmp(marker, name)) || (*address && strcmp(address, a->address)))
             return false;
         a->role = rear ? ADAPTER_REAR : ADAPTER_FRONT;
+        if (front && hints->front_bcm && hints->front_direct_qca) return false;
+        a->native_bcm = front && hints->front_bcm;
+        a->direct_qca = front && hints->front_direct_qca;
     }
     return true;
 }
@@ -520,6 +524,25 @@ static RadioKind probe_controller(const AllplayAdapter *a) {
     return RADIO_CLASSIC;
 }
 
+static bool current_stack(char line[32]) {
+    FILE *f = popen("/usr/bin/bt-type 2>/dev/null", "r");
+    if (!f) return false;
+    size_t n = fread(line, 1, 32, f);
+    bool complete = feof(f) && !ferror(f);
+    int status = pclose(f);
+    if (!complete || n == 32 || status == -1 || !WIFEXITED(status) || WEXITSTATUS(status))
+        return false;
+    if (n && line[n - 1] == '\n') --n;
+    if (n && line[n - 1] == '\r') --n;
+    line[n] = 0;
+    return n && strspn(line, "abcdefghijklmnopqrstuvwxyz0123456789-") == n;
+}
+
+bool rootd_adapter_stack_is(const char *expected) {
+    char line[32];
+    return current_stack(line) && !strcmp(line, expected);
+}
+
 int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *avoid_address,
                        AllplayAdapter *out) {
     *out = (AllplayAdapter){0};
@@ -529,10 +552,23 @@ int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *av
     role_marker("/var/run/btd-rear/bt-rear", hints.rear);
     stack_address(bus, STACK, "/BluetoothStack", hints.front_address);
     stack_address(bus, STACK "Rear", "/BluetoothStackRear", hints.rear_address);
+    // Use the vehicle's active stack and seat identity, never an HCI number,
+    // dotted hardware revision, board name or software release.
+    char type[32] = {0};
+    if (required != ADAPTER_REAR && (hints.front[0] || hints.front_address[0]) && current_stack(type)) {
+        hints.front_bcm = !strcmp(type, "bluez-bcm");
+        hints.front_direct_qca = !strcmp(type, "bluez-qca");
+    }
     DBusMessage *request = dbus_message_new_method_call(BLUEZ, "/",
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
-    DBusMessage *objects = call(bus, request, 1500, NULL);
-    if (!objects) return -1;
+    // A single Synergy adapter can be running with no BlueZ daemon. Only
+    // an explicit missing owner is absence. A timeout or denial is unknown.
+    DBusError error = DBUS_ERROR_INIT;
+    DBusMessage *objects = call(bus, request, 1500, &error);
+    bool absent = dbus_error_has_name(&error, DBUS_ERROR_SERVICE_UNKNOWN) ||
+                  dbus_error_has_name(&error, DBUS_ERROR_NAME_HAS_NO_OWNER);
+    dbus_error_free(&error);
+    if (!objects) return absent && !hints.front[0] && !hints.rear[0] ? 0 : -1;
     int result = rootd_adapter_choose(objects, &hints, probe_controller, required, avoid_address, out);
     dbus_message_unref(objects);
     return result;

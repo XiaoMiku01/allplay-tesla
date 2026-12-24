@@ -17,7 +17,7 @@
 
 typedef struct {
     char id[DEVICE_ID_SIZE];  // Device1 path suffix, uppercase with underscores
-    bool excluded, initially_blocked;
+    bool excluded, blocked;
 } Seen;
 
 static struct {
@@ -30,6 +30,8 @@ static struct {
     size_t count;
     PairedDevices shown;  // Separate from the connect/forget snapshot.
     char selected[DEVICE_ID_SIZE];
+    char selected_native[DEVICE_ID_SIZE]; // Original btd ID on a native front stack.
+    long long confirm_after;
 } scan;
 
 bool rootd_discovery_active(void) {
@@ -163,7 +165,7 @@ static Seen *remember(const char *id, bool first, bool blocked) {
     Seen *s = &scan.seen[scan.count++];
     strcpy(s->id, id);
     s->excluded = first;
-    s->initially_blocked = blocked;
+    s->blocked = blocked;
     return s;
 }
 
@@ -205,8 +207,15 @@ static void observe(DBusMessageIter props, const char *id, bool first, Inventory
     // BlueZ 200.11 creates even a freshly discovered phone with Blocked=true.
     // The native stack owns that policy. Never offer an existing object, a
     // later explicit block, an incoming connection or an existing bond.
-    if (strcmp(id, scan.selected) && (blocked < 0 || blocked != seen->initially_blocked ||
-        paired != 0 || bonded != 0 || connected != 0)) seen->excluded = true;
+    // btd may approve a newly discovered phone before the user selects
+    // it. Never restore an excluded row or reverse a subsequent block.
+    if (allplay_native_pairing(&scan.adapter) && blocked == 0) seen->blocked = false;
+    if (strcmp(id, scan.selected)) {
+        if (blocked < 0 || blocked != seen->blocked || paired != 0 || bonded != 0 || connected != 0)
+            seen->excluded = true;
+    } else if (scan.selected_native[0] && blocked == 1 && !seen->blocked) {
+        seen->excluded = true;
+    }
     if (seen->excluded || list->count == DEVICE_LIMIT) return;
     Phone *row = &list->phones[list->count++];
     strcpy(row->device.id, id);
@@ -243,7 +252,7 @@ static bool inventory(DBusConnection *bus, bool first, Inventory *list) {
         }
     }
     dbus_message_unref(reply);
-    if (scan.selected[0]) return true;
+    if (scan.selected[0] && !scan.selected_native[0]) return true;
     DBusMessageIter ids, id;
     reply = get(bus, true, "deviceIds", &ids);
     if (!reply) return false;
@@ -277,9 +286,8 @@ static bool inventory(DBusConnection *bus, bool first, Inventory *list) {
     return ok;
 }
 
-static bool verify_phone(DBusConnection *bus, const Phone *phone) {
-    // No method arguments are taken directly from an untrusted display name.
-    const char *id = phone->native, *s;
+static bool native_address_matches(DBusConnection *bus, const char *id) {
+    const char *s;
     DBusMessage *reply = native(bus, "deviceAddress", id, "s");
     if (!reply) return false;
     char address[18], expected[18];
@@ -287,18 +295,28 @@ static bool verify_phone(DBusConnection *bus, const Phone *phone) {
               allplay_normalize_address(s, address) && allplay_normalize_address(id, expected) &&
               !strcmp(address, expected);
     dbus_message_unref(reply);
-    if (!ok) return false;
-    reply = native(bus, "deviceType", id, "s");
-    if (!reply) return false;
-    ok = dbus_message_get_args(reply, NULL, DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID) && !strcmp(s, "phone");
-    dbus_message_unref(reply);
-    if (!ok) return false;
-    reply = native(bus, "devicePaired", id, "b");
-    if (!reply) return false;
-    dbus_bool_t paired;
-    ok = dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &paired, DBUS_TYPE_INVALID) && !paired;
-    dbus_message_unref(reply);
     return ok;
+}
+
+// Distinguish an explicit "not paired yet" from a rejected or invalid query.
+static int native_paired(DBusConnection *bus, const char *id) {
+    DBusMessage *reply = native(bus, "devicePaired", id, "b");
+    if (!reply) return -1;
+    dbus_bool_t paired;
+    bool ok = dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &paired, DBUS_TYPE_INVALID);
+    dbus_message_unref(reply);
+    return ok ? !!paired : -1;
+}
+
+static bool verify_phone(DBusConnection *bus, const Phone *phone) {
+    // No method arguments are taken directly from an untrusted display name.
+    const char *id = phone->native, *s;
+    if (!native_address_matches(bus, id)) return false;
+    DBusMessage *reply = native(bus, "deviceType", id, "s");
+    if (!reply) return false;
+    bool ok = dbus_message_get_args(reply, NULL, DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID) && !strcmp(s, "phone");
+    dbus_message_unref(reply);
+    return ok && native_paired(bus, id) == 0;
 }
 
 static bool displayed(const char *id) {
@@ -368,8 +386,21 @@ void rootd_discovery_tick(DBusConnection *bus, const AllplayAdapter *adapter,
 
     if (scan.selected[0]) {
         for (size_t i = 0; i < list.count; ++i) {
-            if (strcmp(scan.selected, list.phones[i].device.id)) continue;
-            if (list.phones[i].paired) {
+            const Phone *phone = &list.phones[i];
+            if (strcmp(scan.selected, phone->device.id)) continue;
+            if (scan.selected_native[0]) {
+                // A BlueZ bond can be transient while btd reconciles its own
+                // phone list. Recheck both after discovery has stopped.
+                if (!phone->eligible || strcmp(scan.selected_native, phone->native) ||
+                    !native_address_matches(bus, scan.selected_native)) goto failed;
+                int paired = phone->paired ? native_paired(bus, scan.selected_native) : 0;
+                if (paired < 0 || (!paired && scan.confirm_after)) goto failed;
+                if (!paired) return;
+                if (!scan.confirm_after) scan.confirm_after = now + 1500;
+                if (scan.searching || now < scan.confirm_after) return;
+                if (!current(bus)) goto failed;
+            }
+            if (phone->paired) {
                 fputs(LOG "confirmed bond on selected phone\n", stderr);
                 finish(bus, path, group, false);
             }
@@ -393,6 +424,8 @@ void rootd_discovery_tick(DBusConnection *bus, const AllplayAdapter *adapter,
         if (!choice || !verify_phone(bus, choice) || !current(bus) ||
             !action(bus, "pairDevice", choice->native)) goto failed;
         strcpy(scan.selected, choice->device.id);
+        if (allplay_native_pairing(&scan.adapter))
+            strcpy(scan.selected_native, choice->native);
         scan.stop_due = now + 2000;
         if (scan.stop_due > scan.deadline) scan.stop_due = scan.deadline;
         scan.deadline = now + 35000;

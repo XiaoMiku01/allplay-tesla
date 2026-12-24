@@ -9,7 +9,10 @@ extern "C" {
 typedef struct {
     char front[9], rear[9];
     char front_address[18], rear_address[18];
+    bool front_bcm, front_direct_qca;
 } AdapterHints;
+
+bool rootd_adapter_stack_is(const char *expected);
 
 typedef enum { RADIO_UNKNOWN = -1, RADIO_UNUSABLE, RADIO_CLASSIC, RADIO_VIRTUAL } RadioKind;
 typedef RadioKind (*AdapterProbe)(const AllplayAdapter *adapter);

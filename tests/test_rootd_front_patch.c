@@ -21,12 +21,14 @@ static struct {
     uint8_t local[15], version[21];
     unsigned length, uart_reads, change_address_at;
     bool no_tcu, no_uart, no_image, no_owner, no_marker, change_marker, usb;
+    const char *stack;
     int peer;
 } mock;
 
 static void reset(void) {
     memset(&mock, 0, sizeof mock);
     mock.peer = -1;
+    mock.stack = adapter.direct_qca ? "bluez-qca" : "bluez-tcu";
     mock.image = (FrontImage){.product = 0x12, .rom = 0x0200, .patch = 0x4d41};
     mock.lmp = 0x0fb9;
     const uint8_t local[] = {4, 0x0e, 12, 1, 1, 0x10, 0, 9, 0, 0, 9, 29, 0, 0xb9, 0x0f};
@@ -37,24 +39,35 @@ static void reset(void) {
     mock.length = sizeof cold;
 }
 
+bool rootd_adapter_stack_is(const char *expected) {
+    return mock.stack && !strcmp(mock.stack, expected);
+}
+
 int __wrap_access(const char *path, int mode) {
-    assert(!strcmp(path, "/sys/bus/platform/devices/TCU0001:00") && mode == F_OK);
+    assert(!strcmp(path, adapter.direct_qca ? "/sys/bus/platform/devices/BTQC6595:00" : "/sys/bus/platform/devices/TCU0001:00") && mode == F_OK);
     return mock.no_tcu ? -1 : 0;
 }
 
 int __wrap_lstat(const char *path, struct stat *s) {
-    assert(!strcmp(path, "/dev/ttyBtTcu"));
+    assert(!strcmp(path, adapter.direct_qca ? "/dev/ttyBT" : "/dev/ttyBtTcu"));
     s->st_mode = S_IFLNK;
     return 0;
 }
 
 int __wrap_stat(const char *path, struct stat *s) {
-    assert(!strcmp(path, "/dev/ttyBtTcu"));
+    assert(!strcmp(path, adapter.direct_qca ? "/dev/ttyBT" : "/dev/ttyBtTcu"));
     s->st_mode = mock.no_uart ? S_IFREG : S_IFCHR;
     return 0;
 }
 
+bool rootd_front_uart_image(const char *dir, FrontImage *out) {
+    assert(adapter.direct_qca && !strcmp(dir, "/lib/firmware"));
+    *out = mock.image;
+    return !mock.no_image;
+}
+
 bool rootd_front_image(const char *dir, FrontImage *out) {
+    assert(!adapter.direct_qca);
     assert(!strcmp(dir, "/lib/firmware"));
     *out = mock.image;
     return !mock.no_image;
@@ -179,6 +192,21 @@ int main(void) {
 
     reset(); adapter.role = ADAPTER_REAR; expect(FRONT_FW_UNKNOWN, 0);
     adapter.role = ADAPTER_FRONT;
+    reset(); adapter.native_bcm = true; expect(FRONT_FW_UNKNOWN, 0);
+    adapter.native_bcm = false;
+    adapter.direct_qca = true;
+    reset(); expect(FRONT_FW_MISMATCH, 2);
+    assert(!rootd_front_uart_synergy());
+    reset(); mock.stack = "qca"; assert(rootd_front_uart_synergy());
+    expect(FRONT_FW_UNKNOWN, 0);
+    mock.no_image = true; assert(rootd_front_uart_synergy());
+    mock.no_uart = true; assert(!rootd_front_uart_synergy());
+    reset(); mock.stack = "bluez-tcu"; expect(FRONT_FW_UNKNOWN, 0);
+    reset(); mock.stack = NULL; expect(FRONT_FW_UNKNOWN, 0);
+    reset(); bt_put_le16(mock.image.patch, mock.version + 10); expect(FRONT_FW_WARM, 2);
+    reset(); mock.no_image = true; expect(FRONT_FW_UNKNOWN, 0);
+    adapter.direct_qca = false;
+    reset(); mock.stack = "bluez-qca"; expect(FRONT_FW_UNKNOWN, 0);
     reset(); mock.no_tcu = true; expect(FRONT_FW_UNKNOWN, 0);
     reset(); mock.no_uart = true; expect(FRONT_FW_UNKNOWN, 0);
     reset(); mock.no_image = true; expect(FRONT_FW_UNKNOWN, 0);

@@ -47,13 +47,22 @@ bool rootd_bluetooth_log(int *held, const char *path, DBusConnection *bus,
 
     // A new HCI can reuse the previous controller's index. Only show a
     // validated result from the guard for this exact front registration.
-    bool observed = a->role == ADAPTER_FRONT && a->path[0] &&
+    bool bcm = a->role == ADAPTER_FRONT && a->native_bcm;
+    bool uart = a->role == ADAPTER_FRONT && a->direct_qca;
+    bool synergy = a->role != ADAPTER_FRONT && rootd_front_uart_synergy();
+    bool observed = !bcm && a->role == ADAPTER_FRONT && a->path[0] &&
                     allplay_same_adapter(a, &guard->observed);
     FrontFirmware status = observed ? guard->last : FRONT_FW_UNKNOWN;
     FrontPatch p = status == FRONT_FW_UNKNOWN ? (FrontPatch){0} : guard->patch;
-    if (!p.expected.patch) rootd_front_tcu_ready(&p.expected);
+    if (!bcm && !p.expected.patch) {
+        if (uart || synergy) rootd_front_uart_ready(&p.expected);
+        else rootd_front_tcu_ready(&p.expected);
+    }
     versions(out, bus, ADAPTER_FRONT);
-    fprintf(out, " patch=%s", rootd_patch_label(status));
+    if (synergy) fputs(" stack=qca transport=uart", out);
+    if (uart) fputs(" stack=bluez-qca pairing=native", out);
+    if (bcm) fputs(" stack=bluez-bcm pairing=native patch=not_applicable", out);
+    else fprintf(out, " patch=%s", rootd_patch_label(status));
     hex_field(out, "product", p.product, 8);
     hex_field(out, "soc", p.soc, 8);
     hex_field(out, "rom", p.rom, 4);

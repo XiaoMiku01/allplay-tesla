@@ -102,6 +102,8 @@ int expect(const AdapterHints &hints, std::initializer_list<Radio> radios,
     }
     assert("hci" + std::to_string(out.index) == want->name);
     assert(out.path == std::string("/org/bluez/") + want->name);
+    assert(out.native_bcm == (role == ADAPTER_FRONT && hints.front_bcm));
+    assert(out.direct_qca == (role == ADAPTER_FRONT && hints.front_direct_qca));
     assert(!std::strcmp(out.address, want->mac) && out.role == role && !std::strcmp(out.owner, owner));
     return result;
 }
@@ -120,7 +122,7 @@ std::vector<Reply> replies;
 size_t nextReply;
 
 void exerciseUuid(bool enabled, AdapterUuidResult expected, std::initializer_list<Reply> script) {
-    AllplayAdapter adapter{0x1234, "/org/bluez/hci4660", "02:11:22:33:44:55", ADAPTER_FRONT, {}};
+    AllplayAdapter adapter{0x1234, "/org/bluez/hci4660", "02:11:22:33:44:55", ADAPTER_FRONT, {}, false, false};
     replies = script;
     nextReply = 0;
     assert(rootd_adapter_set_uuid(&adapter, CARPLAY_UUID, enabled) == expected);
@@ -231,13 +233,30 @@ extern "C" ssize_t __wrap_write(int fd, const void *data, size_t size) {
 
 int main() {
     testUuid();
-    AdapterHints hints{"hci1", "hci12", {}, {}};
+    AdapterHints hints{"hci1", "hci12", {}, {}, false, false};
     const Radio front{"hci1", frontMac}, rear{"hci12", rearMac}, other{"hci0", otherMac};
     expect(hints, {front, rear}, &rear, ADAPTER_REAR);
-    expect({"hci12", "hci1", {}, {}}, {rear, front}, &front, ADAPTER_REAR);
-    assert(expect({"hci12", "hci12", {}, {}}, {rear}) == -1); // Conflicting role markers.
+    expect({"hci12", "hci1", {}, {}, false, false}, {rear, front}, &front, ADAPTER_REAR);
+    assert(expect({"hci12", "hci12", {}, {}, false, false}, {rear}) == -1); // Conflicting role markers.
     expect(hints, {other, front}, &front, ADAPTER_FRONT);
     expect({}, {other}, &other);
+    AdapterHints bcm{"hci0", "hci12", {}, {}, true, false};
+    std::strcpy(bcm.front_address, frontMac);
+    const Radio onboard{"hci0", frontMac};
+    expect(bcm, {onboard}, &onboard, ADAPTER_FRONT);
+    expect(bcm, {onboard}, &onboard, ADAPTER_FRONT, nullptr, ADAPTER_FRONT);
+    assert(expect(bcm, {onboard, rear}, nullptr, ADAPTER_UNKNOWN, nullptr, ADAPTER_REAR) == -1);
+    std::strcpy(bcm.rear_address, rearMac);
+    expect(bcm, {onboard, rear}, &rear, ADAPTER_REAR, nullptr, ADAPTER_REAR);
+    assert(expect(bcm, {other}) == -1); // Marker and native identity disagree.
+    std::strcpy(bcm.front, "hci1");
+    expect(bcm, {front}, &front, ADAPTER_FRONT);
+    auto qca = bcm;
+    qca.front_direct_qca = true;
+    assert(expect(qca, {front}) == -1);
+    qca.front_bcm = false;
+    expect(qca, {front}, &front, ADAPTER_FRONT);
+    expect(qca, {front, rear}, &rear, ADAPTER_REAR, nullptr, ADAPTER_REAR);
     AdapterHints byAddress{};
     std::strcpy(byAddress.front_address, frontMac);
     std::strcpy(byAddress.rear_address, rearMac);
@@ -260,7 +279,7 @@ int main() {
     expect(hints, {live}, &front, ADAPTER_FRONT, frontMac);
 
     const Radio tcu{"hci7", frontMac, Paired}, le{"hci17", otherMac, Connected};
-    const AdapterHints tunnel{"hci7", "hci12", {}, {}};
+    const AdapterHints tunnel{"hci7", "hci12", {}, {}, false, false};
     expect(tunnel, {tcu, rear, le}, &rear, ADAPTER_REAR);
     expect(tunnel, {tcu, le}, &tcu, ADAPTER_FRONT);
     expect(tunnel, {{"hci7", frontMac, Connected}, rear}, &tcu, ADAPTER_FRONT);

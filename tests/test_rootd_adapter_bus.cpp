@@ -278,6 +278,20 @@ struct AdapterBus : Bluez {
         CHECK(log.find("front service=available hardware=unknown software=unknown patch=unknown") != std::string::npos);
         CHECK(log.find("running=unknown") != std::string::npos);
         CHECK(log.find("rear service=available hardware=331 software=Rear_6.02+test") != std::string::npos);
+        adapter.native_bcm = true;
+        hw = "002.002.014";
+        sw = "5.77";
+        log = snapshot();
+        CHECK(log.find("hardware=002.002.014 software=5.77 stack=bluez-bcm pairing=native patch=not_applicable") != std::string::npos);
+        CHECK(log.find("running=unknown expected=unknown") != std::string::npos);
+        adapter.native_bcm = false;
+        adapter.direct_qca = true;
+        hw = "SOC_VER_QCA7605_V2";
+        sw = "2102";
+        log = snapshot();
+        CHECK(log.find("hardware=SOC_VER_QCA7605_V2 software=2102 stack=bluez-qca pairing=native patch=unknown") != std::string::npos);
+        CHECK(log.find("running=unknown") != std::string::npos);
+        adapter.direct_qca = false;
         sw = "5.77";
         hw = "4025";
         CHECK(radio_publish(&held, path.c_str(), nullptr, 0, getegid()));
@@ -371,6 +385,14 @@ struct AdapterBus : Bluez {
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
     AdapterBus b;
+    // A Synergy-only system has no seat markers and no org.bluez owner.
+    // Let the private bus return the missing-service error itself.
+    CHECK(dbus_bus_release_name(b.bus, bluez, nullptr) == DBUS_RELEASE_NAME_REPLY_RELEASED);
+    CHECK(!dbus_bus_name_has_owner(b.caller, bluez, nullptr));
+    b.find(0);
+    CHECK(dbus_bus_request_name(b.bus, bluez, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
+          DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+    // An existing owner refusing enumeration must never look like absence.
     b.find(-1, AdapterBus::Fault::ReadDenied);
     b.find(-1, AdapterBus::Fault::BadReply);
     b.find(0);
