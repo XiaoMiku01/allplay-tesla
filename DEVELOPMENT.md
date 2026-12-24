@@ -296,13 +296,17 @@ Spinach 实车的 INPUT 链末尾依次拒绝 UDP、TCP 和其余协议。在这
 
 [rootd](src/rootd/allplay_rootd.c) 启动时先清理异常退出遗留的挂载。控制服务就绪并读取上次的蓝牙、热点状态后，尝试开启一次 `va-block`，临时覆盖 `va.tesla.cn` 的本机解析，立即发布实际挂载状态。失败时记录日志并继续启动。手动关闭后，重新打开界面或唤醒车辆不会再次开启。后台服务退出时撤销挂载，下次启动时恢复默认开启。
 
-更新包已下载时，车机仍可自行弹出安装预约窗口。[AllPlayView](src/plugin/layout_controller.cpp) 绑定中控屏后复用 [rootd 的状态快照](src/rootd/rootd_state.c)，无需连接手机或保持 AllPlay 在前台。只有 `/run/allplay-rootd.state` 的 `va_block` 为 1，且 QtCar 确认未预约、允许关闭时才屏蔽。快照缺失、格式错误、v1/v2 无此字段或车机状态未知时保留原厂行为。
+更新包已下载时，车机仍可自行弹出安装预约窗口。[AllPlayView](src/plugin/layout_controller.cpp) 绑定中控屏后读取 [rootd 的状态快照](src/rootd/rootd_state.c)，无需连接手机或保持 AllPlay 在前台。只有 `/run/allplay-rootd.state` 的 `va_block` 为 1，且 QtCar 确认未预约、允许关闭时才屏蔽弹窗。
+
+如果插件无法读取快照，就通过 X11 的 `_ALLPLAY_OTA_V1` 读取 [carplay-view](src/view/carplay_view.c) 转发的开关状态。显示进程每 400 毫秒重新读取快照，只在确认开启时提供带时间戳的开启状态。插件核对窗口是否仍持有触摸选择权，并忽略超过 2 秒的时间戳。直接读取到关闭或不可用时优先使用快照，不采纳转发值。这个通道只影响界面，不向后台发送开关命令。
 
 在 CN 2026.26.200.11 上，`SoftwareUpdateManager::checkNeedToConfirmNewUpdate()` 在驻车自动提醒前检查 `GUI_suppressSoftwareUpdatePopup`。插件通过原厂布尔值接口设置此标记，监听标记重置及预约、强制状态变化，并在现有 Qt 定时器中约每 250 毫秒复核开关。关闭开关或卸载视图时只还原本视图改动过的标记。不会改写更新可用状态、安装计划或自动更新偏好。
 
 绑定时补查 `SoftwareUpdateSchedulerPopup`。新弹窗的 `popupWillShow` 可能在基类构造期间发出，需等下一轮 Qt 事件再判断。对于已经打开或直接唤起的窗口，只对当前活动、类型恰为 `SoftwareUpdatePopup` 且同时包含 `InstallNowButton` 和 `ScheduleButton` 的窗口调用原生 `dismiss()`。此路径可能短暂显示窗口。安装倒计时、失败提示和自动预约提醒使用其他类型。适配其他固件时需复核 `software_update.uiml`、标记类型和关闭槽。
 
-顶栏的 `ScheduleStatusBarItem` 用同一个 `ButtonView` 显示闹钟和下载箭头。插件按视图名查找按钮，并核对其 `StatusIcon` 子视图绑定的 `SCHEDULE_statusIcon` 数据源。仅在屏蔽生效、更新可关闭时隐藏按钮及其点击区域。图标 1、2 分别为未预约和已预约的闹钟。图标 3、4 为下载和等待 Wi-Fi，仅在地图和游戏更新标志均为假时隐藏。预约管理界面、安装倒计时及控制面板内的更新入口保持原样。
+顶栏的 `ScheduleStatusBarItem` 用同一个 `ButtonView` 显示闹钟和下载箭头。插件优先在当前顶栏的 `StatusBarNearLayout` 按名称定位直属按钮，也能按 `StatusIcon` 绑定的 `SCHEDULE_statusIcon` 数据源查找。图标 1、2 分别为未预约和已预约的闹钟。若强制状态暂时未知，只有 `GUI_softwareUpdateAvailable` 明确为真才隐藏闹钟，仍保留弹窗。图标 3、4 为下载和等待 Wi-Fi，仅在更新可关闭且地图和游戏更新标志均为假时隐藏。强制更新、预约管理界面、安装倒计时及控制面板内的更新入口保持原样。
+
+升级时一起替换 `carplay-view` 和 `libAllPlayView.so`，确认车机界面已加载新插件。查看 `/tmp/allplay-tesla/supervisor.log` 中的 `[AllPlayOTA]`。显示进程启动时记录 `viewer ready`，插件回报变化时记录开关来源、图标编号、强制状态、按钮可见性和弹窗屏蔽决策。可以用 `source=rootd` 和 `source=viewer` 区分直接读取和转发，`button=missing` 表示未找到目标按钮。隔离验证时保留顶栏的两层容器，分别让插件和显示进程读取模拟状态，再只让显示进程读取，确认两种路径都能隐藏和恢复按钮。
 
 监听图标索引和按钮本身的可见性变化，使用 `QPointer` 跟踪按钮重建。解除屏蔽或卸载插件时，仅对自己隐藏的按钮按原厂规则恢复显示，要求当前图标索引大于零且控制面板未打开。隔离验证时在原厂 `StatusBarView` 注册 `ScheduleStatusBarItem`，切换更新状态和屏蔽开关，用 `DisplayDevice::viewAtPoint` 检查按钮中心的触摸命中。还需验证更新结束后解除屏蔽不会留下空白按钮。
 

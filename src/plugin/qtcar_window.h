@@ -23,6 +23,7 @@ public:
     DisplayView *getNextSibling();
     DisplayView *getPreviousSibling();
     bool isVisible(DisplayView *);
+    bool isChildOf(DisplayView *) const;
     DataValue *valueSource();
     bool isInFrontOf(const DisplayView *) const;
     void raise(DisplayView *);
