@@ -19,6 +19,8 @@
 #define _GNU_SOURCE
 #include "carplay_log.h"
 #include "rootd_adapter.h"
+#include "rootd_front_guard.h"
+#include "rootd_front_store.h"
 #include "rootd_bluetooth.h"
 #include "rootd_iap2.h"
 #include "rootd_pairing.h"
@@ -54,6 +56,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -77,6 +80,7 @@
 
 // Main-thread selection. The dispatcher takes its own immutable copy.
 static AllplayAdapter adapter;
+static FrontGuard front_guard;
 static AdapterRole required_adapter;
 static RootdRadios radios = {.hci = HCI_UNKNOWN};
 static gid_t viewer_group;
@@ -182,6 +186,7 @@ static void withdraw_hotspot(void) {
 }
 
 static bool bluetooth_disable(void);
+static int read_boolean(const char *dest, const char *path, const char *iface, const char *name);
 static bool read_property(const char *dest, const char *path, const char *iface,
                           const char *name, int type, void *out);
 
@@ -359,6 +364,7 @@ static int adapter_live(void) {
 }
 
 static void forget_adapter(void) {
+    rootd_front_forget(&front_guard);
     clear_handoff();
     allplay_publish_address(ADAPTER_ADDRESS_PATH, NULL, viewer_group);
     rootd_phones_close(DEVICES_PATH);
@@ -388,6 +394,388 @@ static int check_bluetooth(void) {
     }
     logmsg("%s", result == 0 ? "no matching BlueZ BR/EDR adapter" : "Bluetooth inventory unavailable");
     return result == 0 ? 1 : 3;
+}
+
+// ---------------------------------------------------------------------------
+// Front TCU Bluetooth bootstrap
+//
+// The 2026.26.200.11 TCU boots the Synergy stack. Its firmware also contains
+// a bluez-tcu branch which attaches an HCI over /dev/ttyBtTcu, but
+// /usr/bin/bt-type never selects that branch. Switching avoids changing the
+// system image:
+//   * bind-mount a small bt-type override which reports bluez-tcu
+//   * give that file an XPin exception (or temporarily disable XPin)
+//   * put only the helpers that read bt-type or open the TCU serial port in
+//     AppArmor complain mode
+//   * restart the front btd and its QtCar client
+//
+// Do not replace the AppArmor profiles of btd, bluetoothd, btd-helper or
+// obexd: an empty complain profile removes their D-Bus permissions, and btd
+// then fails its system-bus connection. The change is runtime-only; a reboot
+// restores Synergy (and rootd applies the switch again when needed).
+// ---------------------------------------------------------------------------
+#define FRONT_BT_TYPE "/run/allplay/bt-type"
+#define FRONT_BT_TYPE_TARGET "/usr/bin/bt-type"
+#define FRONT_BT_XPIN_LIST "/run/allplay/front-bt.xpin"
+#define FRONT_BT_PROFILE "/run/allplay/front-bt.complain.profile"
+#define FRONT_BT_ENFORCE "/sys/kernel/security/xpin/enforce"
+#define FRONT_BT_MARKER "/var/run/btd/bt-front"
+#define FRONT_BT_STORE "/var/lib/btd"
+
+static const char *const front_bt_apparmor_profiles[] = {
+    "/usr/bin/btattach",
+    "/usr/bin/bt-power-tcu",
+    "/usr/bin/bttcuctl",
+    "/usr/bin/bt-reset",
+};
+
+static bool front_bt_ready;
+static unsigned front_bt_handover_failures;
+static long long front_bt_switched_at;
+static long long front_bt_retry_at;
+
+static bool front_bt_write(const char *path, const char *text, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (const char *p = text; *p;) {
+        ssize_t n = write(fd, p, strlen(p));
+        if (n > 0) {
+            p += n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            ok = false;
+            break;
+        }
+    }
+    if (fchmod(fd, mode) < 0) ok = false;
+    if (close(fd) < 0) ok = false;
+    return ok;
+}
+
+static bool front_bt_supported(void) {
+    static const char *const paths[] = {
+        "/sys/bus/platform/devices/TCU0001:00",
+        "/usr/bin/bt-type", "/usr/bin/btattach", "/etc/sv/btd/run",
+        "/etc/sv/qtcar-bluetooth/run", "/etc/sandbox.d/vars/btd.bluez.tcu.vars",
+        "/etc/sandbox.d/vars/btattach.tcu.vars",
+    };
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; ++i)
+        if (access(paths[i], F_OK)) return false;
+    return true;
+}
+
+static bool front_bt_marker_present(void) {
+    struct stat st;
+    return stat(FRONT_BT_MARKER, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static bool front_bt_type_bluez(void) {
+    FILE *f = popen("/usr/bin/bt-type 2>/dev/null", "r");
+    if (!f) return false;
+    char line[32] = {0};
+    bool got = fgets(line, sizeof line, f) != NULL;
+    int status = pclose(f);
+    line[strcspn(line, "\r\n")] = 0;
+    return got && status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+           !strcmp(line, "bluez-tcu");
+}
+
+static bool front_bt_xpin_allow(void) {
+    int cfd = open(XPIN_CONTROL, O_RDONLY | O_CLOEXEC);
+    if (cfd < 0) {
+        if (errno == ENOENT) return true; // No XPin on this kernel.
+        logmsg("front Bluetooth: open %s: %s", XPIN_CONTROL, strerror(errno));
+        return false;
+    }
+    if (!front_bt_write(FRONT_BT_XPIN_LIST,
+                        "## XPin Exceptions List\n" FRONT_BT_TYPE "\n", 0600)) {
+        logmsg("front Bluetooth: write %s: %s", FRONT_BT_XPIN_LIST, strerror(errno));
+        close(cfd);
+        return false;
+    }
+    int lfd = open(FRONT_BT_XPIN_LIST, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (lfd < 0) {
+        logmsg("front Bluetooth: open %s: %s", FRONT_BT_XPIN_LIST, strerror(errno));
+        close(cfd);
+        return false;
+    }
+    unsigned int fd = (unsigned int)lfd;
+    int rc = ioctl(cfd, XPIN_IOC_ADD_EXCEPTIONS, &fd);
+    if (rc < 0) logmsg("front Bluetooth XPin exception import: %s", strerror(errno));
+    close(lfd);
+    close(cfd);
+    return rc == 0;
+}
+
+static bool front_bt_xpin_disable(void) {
+    int fd = open(FRONT_BT_ENFORCE, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT)
+            logmsg("front Bluetooth: open %s: %s", FRONT_BT_ENFORCE, strerror(errno));
+        return false;
+    }
+    ssize_t n = write(fd, "0\n", 2);
+    if (n < 0) logmsg("front Bluetooth: disable XPin: %s", strerror(errno));
+    close(fd);
+    if (n == 2) logmsg("front Bluetooth: XPin enforcement disabled temporarily");
+    return n == 2;
+}
+
+static bool front_bt_complain(const char *name) {
+    FILE *out = fopen(FRONT_BT_PROFILE, "w");
+    if (!out) {
+        logmsg("front Bluetooth: write %s: %s", FRONT_BT_PROFILE, strerror(errno));
+        return false;
+    }
+    int written = fprintf(out, "profile %s flags=(complain) {\n}\n", name);
+    int closed = fclose(out);
+    if (written <= 0 || closed != 0) return false;
+    pid_t child = fork();
+    if (child < 0) {
+        logmsg("front Bluetooth: fork apparmor_parser: %s", strerror(errno));
+        return false;
+    }
+    if (child == 0) {
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        execl("/sbin/apparmor_parser", "apparmor_parser", "-r", "-T", "-K",
+              FRONT_BT_PROFILE, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) {
+            logmsg("front Bluetooth: waitpid apparmor_parser: %s", strerror(errno));
+            return false;
+        }
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        logmsg("front Bluetooth: apparmor_parser failed for %s (status 0x%x)", name, status);
+        return false;
+    }
+    return true;
+}
+
+static bool front_bt_apparmor(void) {
+    if (access("/sys/kernel/security/apparmor", F_OK) != 0) return true;
+    for (size_t i = 0; i < sizeof front_bt_apparmor_profiles / sizeof *front_bt_apparmor_profiles; ++i)
+        if (!front_bt_complain(front_bt_apparmor_profiles[i])) return false;
+    logmsg("front Bluetooth: helper AppArmor profiles set to complain");
+    return true;
+}
+
+static bool front_bt_mounted(void) {
+    struct stat source, target;
+    return stat(FRONT_BT_TYPE, &source) == 0 && stat(FRONT_BT_TYPE_TARGET, &target) == 0 &&
+           source.st_dev == target.st_dev && source.st_ino == target.st_ino;
+}
+
+static bool front_bt_mount(void) {
+    if (front_bt_mounted()) return true;
+    if (mount(FRONT_BT_TYPE, FRONT_BT_TYPE_TARGET, NULL, MS_BIND, NULL) < 0) {
+        logmsg("front Bluetooth: bind mount %s: %s", FRONT_BT_TYPE_TARGET, strerror(errno));
+        return false;
+    }
+    if (!front_bt_mounted()) {
+        logmsg("front Bluetooth: bind mount verification failed");
+        umount2(FRONT_BT_TYPE_TARGET, MNT_DETACH);
+        return false;
+    }
+    return true;
+}
+
+static void front_bt_unmount(void) {
+    if (front_bt_mounted() && umount2(FRONT_BT_TYPE_TARGET, MNT_DETACH) < 0)
+        logmsg("front Bluetooth: unmount %s: %s", FRONT_BT_TYPE_TARGET, strerror(errno));
+}
+
+static int front_bt_service(const char *verb, const char *service) {
+    pid_t child = fork();
+    if (child < 0) {
+        logmsg("front Bluetooth: fork sv: %s", strerror(errno));
+        return -1;
+    }
+    if (child == 0) {
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        if (service)
+            execl("/sbin/sv", "sv", "-w", "10", verb, service, (char *)NULL);
+        else
+            execl("/usr/bin/timeout", "timeout", "25", "/usr/bin/bt-power", verb, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool front_bt_wait(long long until) {
+    while (now_ms() < until) {
+        if (!running) return false;
+        if (front_bt_marker_present()) return true;
+        usleep(100000);
+    }
+    return front_bt_marker_present();
+}
+
+static bool front_native_flag_clear(const char *name) {
+    static const char stack[] = "com.tesla.BluetoothStack";
+    return read_boolean(stack, "/BluetoothStack", stack, name) == 0;
+}
+
+static bool front_bt_settled(void) {
+    // sv confirms that the supervisor started, before QtCar connects to
+    // btd. Require several consecutive healthy observations after restart.
+    unsigned stable = 0;
+    long long until = now_ms() + 10000;
+    while (running && now_ms() < until) {
+        usleep(500000);
+        if (front_bt_marker_present() && front_native_flag_clear("adapterAbnormal")) {
+            if (++stable == 8) return true;
+        } else {
+            stable = 0;
+        }
+    }
+    return false;
+}
+
+static bool front_bt_activate(bool protect_store) {
+    if (mkdir("/run/allplay", 0755) < 0 && errno != EEXIST) {
+        logmsg("front Bluetooth: create /run/allplay: %s", strerror(errno));
+        return false;
+    }
+    if (!front_bt_write(FRONT_BT_TYPE, "#!/bin/sh\necho bluez-tcu\n", 0755)) {
+        logmsg("front Bluetooth: write %s: %s", FRONT_BT_TYPE, strerror(errno));
+        return false;
+    }
+    if (!front_bt_xpin_allow())
+        logmsg("front Bluetooth: XPin exception unavailable, retrying after verification");
+    if (!front_bt_apparmor()) return false;
+    if (!front_bt_mount()) return false;
+    if (!front_bt_type_bluez()) {
+        front_bt_xpin_disable();
+        if (!front_bt_type_bluez()) {
+            logmsg("front Bluetooth: bt-type still reports the Synergy stack");
+            front_bt_unmount();
+            return false;
+        }
+    }
+
+    logmsg("front Bluetooth: switching front TCU to firmware bluez-tcu");
+    // Stop the XML writer before deciding which format is on disk. The
+    // native LGIT migration removes Synergy records even when it imports
+    // zero devices. Keep the original inode out of that migration only
+    // during this handover, including the QtCar client restart.
+    if (protect_store) {
+        if (front_bt_service("stop", "btd") || !running ||
+            !rootd_front_store_park(FRONT_BT_STORE)) {
+            logmsg("front Bluetooth: unsafe pairing store transition, cancelling");
+            goto rollback;
+        }
+    }
+    if (front_bt_service(protect_store ? "start" : "restart", "btd") != 0) {
+        logmsg("front Bluetooth: btd start returned non-zero");
+        if (protect_store) goto rollback;
+    }
+    // Match the legacy switch: allow the new btd and bluetoothd to publish
+    // their D-Bus objects before restarting QtCar's Bluetooth client.
+    for (int i = 0; i < 50 && running; ++i) usleep(100000);
+    if (!running || !front_bt_wait(now_ms() + 10000)) goto rollback;
+    if (front_bt_service("restart", "qtcar-bluetooth") != 0) {
+        logmsg("front Bluetooth: sv restart qtcar-bluetooth returned non-zero");
+        if (protect_store) goto rollback;
+    }
+    if (protect_store) {
+        if (!front_bt_settled()) goto rollback;
+        if (!rootd_front_store_restore(FRONT_BT_STORE))
+            logmsg("front Bluetooth: pairing store conflict, preserving both files");
+    }
+    logmsg("front Bluetooth: firmware bluez-tcu attached a controller");
+    return true;
+
+rollback:
+    logmsg("front Bluetooth: controller handover failed, restoring Synergy");
+    front_bt_unmount();
+    if (protect_store && !rootd_front_store_restore(FRONT_BT_STORE))
+        logmsg("front Bluetooth: check pairing store before retrying, no file overwritten");
+    front_bt_service("restart", "btd");
+    front_bt_service("restart", "qtcar-bluetooth");
+    return false;
+}
+
+static bool front_native_idle(void) {
+    return front_native_flag_clear("adapterAbnormal") && front_native_flag_clear("phoneConnected") &&
+           front_native_flag_clear("mediaplayerConnected");
+}
+
+// A killed daemon may leave the original inode parked. Resume the
+// transaction only if there is no second database at the active name.
+static void front_bt_recover_store(void) {
+    if (required_adapter == ADAPTER_REAR || !rootd_front_target() ||
+        rootd_front_store_inspect(FRONT_BT_STORE) != FRONT_STORE_PARKED) return;
+    if (front_bt_marker_present() && !front_bt_settled()) {
+        logmsg("front Bluetooth: pairing store recovery waiting for a stable controller");
+        return;
+    }
+    if (!rootd_front_store_restore(FRONT_BT_STORE))
+        logmsg("front Bluetooth: interrupted pairing store restore conflicted, preserving files");
+}
+
+// Called only after a selection attempt found no usable BlueZ controller.
+// A connected rear controller therefore keeps priority; ALLPLAY_BT_ADAPTER=front
+// forces the front seat through this path.
+static bool front_bt_maybe_switch(void) {
+    if (required_adapter == ADAPTER_REAR) return false;
+    long long t = now_ms();
+    if (front_bt_marker_present()) {
+        front_bt_ready = true;
+        return true;
+    }
+    if (front_bt_ready) {
+        if (t - front_bt_switched_at < 30000) return false;
+        logmsg("front Bluetooth: no controller after switch, retrying");
+        front_bt_ready = false;
+    }
+    if (t < front_bt_retry_at) return false;
+    if (!front_bt_supported()) {
+        logmsg("front Bluetooth: firmware bluez-tcu path is missing");
+        front_bt_retry_at = t + 30000;
+        return false;
+    }
+    bool protect_store = rootd_front_target();
+    if (protect_store) {
+        if (front_bt_handover_failures >= 2) {
+            bt_state = BT_OFF;
+            return false;
+        }
+        FrontStore state = rootd_front_store_inspect(FRONT_BT_STORE);
+        if (!rootd_front_tcu_ready() || state == FRONT_STORE_ERROR || state == FRONT_STORE_LGIT ||
+            !front_native_idle() || !rootd_front_parked() || !running ||
+            (rootd_control_pending() & WAKE_BT)) {
+            logmsg("front Bluetooth: handover deferred, need known store, idle stack and parked vehicle");
+            front_bt_retry_at = now_ms() + 30000;
+            return false;
+        }
+    }
+    if (!front_bt_activate(protect_store)) {
+        if (protect_store && ++front_bt_handover_failures == 2) {
+            logmsg("front Bluetooth: handover paused until next explicit enable");
+            radio_request(WAKE_BT, false);
+            bt_state = BT_OFF;
+        }
+        front_bt_retry_at = now_ms() + (protect_store ? 120000 : 30000);
+        return false;
+    }
+    front_bt_handover_failures = 0;
+    front_bt_ready = true;
+    front_bt_switched_at = now_ms();
+    return true;
 }
 
 static bool select_adapter(void) {
@@ -431,7 +819,10 @@ static bool bluetooth_enable(void) {
     }
     if (bt_state != BT_PREPARED) {
         bt_state = BT_STARTING;
-        if (!select_adapter()) {
+        bool selected = select_adapter();
+        if (!selected && radios.hci == HCI_MISSING && front_bt_maybe_switch())
+            selected = select_adapter();
+        if (!selected) {
             logmsg("%s, will retry", radios.hci == HCI_MISSING ?
                    "no matching BlueZ BR/EDR adapter" : "Bluetooth inventory unavailable");
             return false;
@@ -735,6 +1126,88 @@ static void bt_tick(void) {
     }
     // Reprobe the AP before retrying a failed configuration.
     if (next_iap2_refresh && t >= next_iap2_refresh) next_switch_check = 0;
+}
+
+// Only checked from the outer loop. bt_tick() can also run in the middle
+// of a hotspot request or resume, where no service work should be started.
+static bool front_receiver_idle(void) {
+    int rx = rootd_iap2_receiver_state();
+    return rx == RX_IDLE || rx == RX_STOPPED;
+}
+
+static bool front_repair_allowed(void) {
+    return running && (radio.wanted & WAKE_BT) && !radio.repair &&
+           now_ms() >= radio.freeze_until && !(rootd_control_pending() & WAKE_BT) &&
+           front_receiver_idle() && !rootd_discovery_active() &&
+           bt_state == BT_ADVERTISING && rootd_bluetooth_running() &&
+           front_bt_mounted() && front_bt_marker_present();
+}
+
+static void front_guard_tick(void) {
+    long long t = now_ms();
+    if (bt_state != BT_ADVERTISING || !rootd_front_probe_due(&front_guard, &adapter, t))
+        return;
+    FrontFirmware fw = FRONT_FW_UNKNOWN;
+    if (rootd_front_target() && rootd_front_tcu_ready() && ensure_bus())
+        fw = rootd_adapter_front_firmware(bus, &adapter);
+    if (fw != front_guard.last)
+        logmsg("front Bluetooth: hci%u firmware %s", adapter.index,
+               fw == FRONT_FW_WARM ? "warm (LMP 0x4D40)" :
+               fw == FRONT_FW_COLD ? "cold (LMP 0x0FB9)" : "not confirmed");
+    bool repair = rootd_front_sample(&front_guard, &adapter, t, fw);
+    if (!repair || !front_repair_allowed())
+        return;
+
+    // The receiver, phone, media player or an incoming discovery may have
+    // become busy between probes. A timeout is never authority to power down.
+    FrontStore state = rootd_front_store_inspect(FRONT_BT_STORE);
+    if ((state != FRONT_STORE_ABSENT && state != FRONT_STORE_SYNERGY) ||
+        !rootd_front_parked() ||
+        rootd_adapter_front_firmware(bus, &adapter) != FRONT_FW_COLD ||
+        !rootd_adapter_front_idle(bus, &adapter) || !front_repair_allowed()) {
+        front_guard.next_probe = now_ms() + 15000;
+        return;
+    }
+    AllplayAdapter current = adapter;
+    rootd_reconnect_ready(false);
+    bluetooth_disable();
+    bt_state = BT_STARTING;
+    actual_bt = 0;
+    publish_switches(0, pending_switches());
+    // Stopping the profile dispatcher can take time. Check again before
+    // touching a vehicle service and leave normal registration to bt_tick
+    // if a driver request, connection or gear change has intervened.
+    if (!running || !rootd_front_parked() || !ensure_bus() ||
+        rootd_adapter_front_firmware(bus, &current) != FRONT_FW_COLD ||
+        !rootd_adapter_front_idle(bus, &current) || !running ||
+        rootd_control_pending() || !front_receiver_idle()) {
+        last_bt_tick = now_ms();
+        next_switch_check = 0;
+        return;
+    }
+    rootd_front_attempt(&front_guard, now_ms());
+    logmsg("front Bluetooth: requesting OEM QCA initialization (attempt %u/2)",
+           front_guard.attempts);
+
+    // Stop the H4 attachment and tunnel together via the stock Bluetooth
+    // lifecycle. A btd restart alone leaves the UART owned by btattach.
+    // Always request wake, even after a partial sleep or termination.
+    if (!front_bt_service("sleep", NULL)) {
+        front_bt_unmount();
+        if (front_bt_mounted())
+            logmsg("front Bluetooth: could not return to OEM stack");
+    } else {
+        logmsg("front Bluetooth: OEM sleep incomplete, leaving stack selection alone");
+    }
+    if (front_bt_service("wake", NULL))
+        front_bt_service("start", "qtcar-bluetooth");
+    // Synergy loads the vehicle's own gnbtfw20.tlv and gnnv20_tcu.bin.
+    // The existing selection loop waits for the native adapter before
+    // handing it back to BlueZ. Success is measured only on the final HCI.
+    front_bt_ready = false;
+    front_bt_retry_at = now_ms() + 10000;
+    last_bt_tick = now_ms();
+    next_switch_check = 0;
 }
 
 static bool sap_toggle(bool enabled) {
@@ -1303,6 +1776,10 @@ static void apply_switches(void) {
     }
     int bt = rootd_control_take(true);
     if (bt >= 0) {
+        if (bt && front_bt_handover_failures >= 2) {
+            front_bt_handover_failures = 0;
+            front_bt_retry_at = 0;
+        }
         failed_adapter[0] = 0;
         radio_request(WAKE_BT, bt != 0);
         publish_switches(actual_bt, pending_switches() | 1u);
@@ -1428,6 +1905,7 @@ static int serve(void) {
     chmod(CONTROL_PATH, 0666);  // local clients: root and the tesla carplay-view
     logmsg("ready: %s", CONTROL_PATH);
     rootd_state_open();
+    front_bt_recover_store();
     unlink(PAIRING_PATH);
     withdraw_hotspot();
     forget_adapter();
@@ -1464,11 +1942,14 @@ static int serve(void) {
         bt_tick();
         PairCommand pair;
         bool requested = rootd_control_pair(&pair);
+        if (!requested && !rootd_discovery_active()) front_guard_tick();
         if (requested || rootd_discovery_active()) {
             bool available = bt_state == BT_ADVERTISING && actual_bt == 1 &&
                              !(pending_switches() & 1u) && !(radio.repair & WAKE_BT) &&
                              rootd_iap2_receiver_state() < RX_CONNECTING && rootd_bluetooth_running();
             bool active = rootd_discovery_active();
+            if (!active && requested && pair.action == PAIR_DISCOVER && front_guard.cold)
+                available = false;
             if (available && requested && pair.action == PAIR_DISCOVER)
                 rootd_reconnect_ready(false);
             rootd_discovery_tick(ensure_bus() ? bus : NULL, available ? &adapter : NULL,

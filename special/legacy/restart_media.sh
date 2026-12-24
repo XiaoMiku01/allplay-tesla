@@ -138,7 +138,7 @@ if [ -n "$rootd_pid" ]; then
     done
 fi
 rm -f /run/allplay-rootd.sock
-nohup ./allplay-rootd >>"$base/rootd.log" 2>&1 </dev/null &
+ALLPLAY_BT_ADAPTER=front nohup ./allplay-rootd >>"$base/rootd.log" 2>&1 </dev/null &
 rootd=$!
 echo "$rootd" >"$base/rootd.pid"
 n=0

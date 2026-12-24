@@ -111,6 +111,10 @@ add_test(NAME usb-worker COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/test_us
 
 allplay_test(rootd-adapter test_rootd_adapter.cpp)
 target_link_libraries(test-rootd-adapter PRIVATE rootd-adapter)
+allplay_test(rootd-front-guard test_rootd_front_guard.c)
+target_link_libraries(test-rootd-front-guard PRIVATE rootd-adapter)
+allplay_test(rootd-front-store test_rootd_front_store.c)
+target_link_libraries(test-rootd-front-store PRIVATE rootd-adapter)
 target_link_options(test-rootd-adapter PRIVATE -Wl,--wrap=socket -Wl,--wrap=bind -Wl,--wrap=write)
 allplay_test(rootd-wifi test_rootd_wifi.c "${rootd}/rootd_wifi.c")
 target_compile_definitions(test-rootd-wifi PRIVATE ROOTD_WIFI_TEST=1)

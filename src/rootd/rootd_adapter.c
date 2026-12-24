@@ -97,6 +97,148 @@ static bool hci_index(const char *name, uint16_t *index) {
     return true;
 }
 
+// Read one consistent property set per owner without activating stopped stacks.
+static DBusMessage *get_all(DBusConnection *bus, const char *dest, const char *path,
+                            const char *iface, DBusMessageIter *props) {
+    DBusMessage *m = dbus_message_new_method_call(dest, path, DBUS_INTERFACE_PROPERTIES, "GetAll");
+    if (!m) return NULL;
+    if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID)) {
+        dbus_message_unref(m);
+        return NULL;
+    }
+    DBusMessage *reply = call(bus, m, 500, NULL);
+    if (!reply) return NULL;
+    DBusMessageIter args;
+    if (!dbus_message_has_signature(reply, "a{sv}") || !dbus_message_iter_init(reply, &args)) {
+        dbus_message_unref(reply);
+        return NULL;
+    }
+    dbus_message_iter_recurse(&args, props);
+    return reply;
+}
+
+// Signature a{sv} was checked by the caller. Reject duplicate keys as ambiguous.
+static bool field(DBusMessageIter props, const char *key, int type, void *out) {
+    bool found = false;
+    for (; dbus_message_iter_get_arg_type(&props) == DBUS_TYPE_DICT_ENTRY;
+         dbus_message_iter_next(&props)) {
+        DBusMessageIter pair, value;
+        const char *name;
+        dbus_message_iter_recurse(&props, &pair);
+        dbus_message_iter_get_basic(&pair, &name);
+        if (strcmp(name, key)) continue;
+        dbus_message_iter_next(&pair);
+        dbus_message_iter_recurse(&pair, &value);
+        if (found || dbus_message_iter_get_arg_type(&value) != type) return false;
+        dbus_message_iter_get_basic(&value, out);
+        found = true;
+    }
+    return found;
+}
+
+static bool flag_is(DBusMessageIter props, const char *key, bool expected) {
+    dbus_bool_t value;
+    return field(props, key, DBUS_TYPE_BOOLEAN, &value) && !!value == expected;
+}
+
+static bool same_address(DBusMessageIter props, const char *key, const AllplayAdapter *a) {
+    const char *raw;
+    char mac[18];
+    return field(props, key, DBUS_TYPE_STRING, &raw) &&
+           allplay_normalize_address(raw, mac) && !strcmp(mac, a->address);
+}
+
+static FrontFirmware front_signature(DBusConnection *bus, const AllplayAdapter *a, bool idle) {
+    uint16_t index;
+    if (!bus || !a || a->role != ADAPTER_FRONT || a->owner[0] != ':' ||
+        strncmp(a->path, HCI_PREFIX, sizeof HCI_PREFIX - 1) ||
+        !hci_index(a->path + strlen("/org/bluez/"), &index) || index != a->index)
+        return FRONT_FW_UNKNOWN;
+    DBusMessageIter props;
+    DBusMessage *reply = get_all(bus, STACK, "/BluetoothStack", STACK, &props);
+    if (!reply) return FRONT_FW_UNKNOWN;
+    FrontFirmware firmware = FRONT_FW_UNKNOWN;
+    const char *sw, *hw;
+    if (same_address(props, "adapterAddress", a) &&
+        flag_is(props, "adapterAbnormal", false) &&
+        field(props, "adapterSoftwareVersion", DBUS_TYPE_STRING, &sw) && !strcmp(sw, "5.77") &&
+        field(props, "adapterHardwareVersion", DBUS_TYPE_STRING, &hw) &&
+        (!idle || (flag_is(props, "phoneConnected", false) &&
+                   flag_is(props, "mediaplayerConnected", false)))) {
+        // The native service reports the decimal LMP subversion, not the patch id.
+        if (!strcmp(hw, "4025")) firmware = FRONT_FW_COLD;
+        if (!strcmp(hw, "19776")) firmware = FRONT_FW_WARM;
+    }
+    dbus_message_unref(reply);
+    return firmware;
+}
+
+FrontFirmware rootd_adapter_front_firmware(DBusConnection *bus, const AllplayAdapter *a) {
+    FrontFirmware firmware = front_signature(bus, a, false);
+    if (firmware == FRONT_FW_UNKNOWN) return firmware;
+    DBusMessageIter props;
+    DBusMessage *reply = get_all(bus, BLUEZ, a->path, ADAPTER, &props);
+    if (!reply) return FRONT_FW_UNKNOWN;
+    bool live = dbus_message_has_sender(reply, a->owner) &&
+                same_address(props, "Address", a) && flag_is(props, "Powered", true);
+    dbus_message_unref(reply);
+    return live ? firmware : FRONT_FW_UNKNOWN;
+}
+
+// Do not filter by pairing, UUID or phone class here. Even a transient device
+// can have a live connection that would be lost during front recovery.
+static bool front_idle_inventory(DBusMessage *reply, const AllplayAdapter *a) {
+    if (!dbus_message_has_sender(reply, a->owner) ||
+        !dbus_message_has_signature(reply, "a{oa{sa{sv}}}")) return false;
+    bool found = false;
+    size_t len = strlen(a->path);
+    DBusMessageIter args, objects;
+    dbus_message_iter_init(reply, &args);
+    dbus_message_iter_recurse(&args, &objects);
+    for (; dbus_message_iter_get_arg_type(&objects) == DBUS_TYPE_DICT_ENTRY;
+         dbus_message_iter_next(&objects)) {
+        DBusMessageIter item, interfaces;
+        const char *path;
+        dbus_message_iter_recurse(&objects, &item);
+        dbus_message_iter_get_basic(&item, &path);
+        dbus_message_iter_next(&item);
+        dbus_message_iter_recurse(&item, &interfaces);
+        for (; dbus_message_iter_get_arg_type(&interfaces) == DBUS_TYPE_DICT_ENTRY;
+             dbus_message_iter_next(&interfaces)) {
+            DBusMessageIter iface, props;
+            const char *name;
+            dbus_message_iter_recurse(&interfaces, &iface);
+            dbus_message_iter_get_basic(&iface, &name);
+            dbus_message_iter_next(&iface);
+            dbus_message_iter_recurse(&iface, &props);
+            if (!strcmp(name, ADAPTER) && !strcmp(path, a->path)) {
+                if (found || !same_address(props, "Address", a) ||
+                    !flag_is(props, "Powered", true) || !flag_is(props, "Discovering", false))
+                    return false;
+                found = true;
+            } else if (!strcmp(name, BLUEZ ".Device1")) {
+                const char *parent;
+                bool child = !strncmp(path, a->path, len) && path[len] == '/';
+                if (!field(props, "Adapter", DBUS_TYPE_OBJECT_PATH, &parent) ||
+                    child != (!strcmp(parent, a->path)) ||
+                    (child && !flag_is(props, "Connected", false))) return false;
+            }
+        }
+    }
+    return found;
+}
+
+bool rootd_adapter_front_idle(DBusConnection *bus, const AllplayAdapter *a) {
+    if (front_signature(bus, a, true) == FRONT_FW_UNKNOWN) return false;
+    DBusMessage *request = dbus_message_new_method_call(BLUEZ, "/",
+        "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
+    DBusMessage *reply = call(bus, request, 800, NULL);
+    if (!reply) return false;
+    bool idle = front_idle_inventory(reply, a);
+    dbus_message_unref(reply);
+    return idle;
+}
+
 // 99-infoz-bluez-tty.rules writes a kernel name on add and truncates it on remove.
 static void role_marker(const char *path, char name[9]) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);

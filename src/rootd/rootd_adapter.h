@@ -24,6 +24,11 @@ int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *av
                        AllplayAdapter *out);
 // 1 = same controller, 0 = absent/replaced, -1 = temporarily unavailable.
 int rootd_adapter_live(DBusConnection *bus, const AllplayAdapter *adapter);
+// Only the two verified front TCU hardware signatures are recognized.
+typedef enum { FRONT_FW_UNKNOWN, FRONT_FW_COLD, FRONT_FW_WARM } FrontFirmware;
+FrontFirmware rootd_adapter_front_firmware(DBusConnection *bus, const AllplayAdapter *adapter);
+// Uncertain identity, missing properties and incomplete inventories are never idle.
+bool rootd_adapter_front_idle(DBusConnection *bus, const AllplayAdapter *adapter);
 typedef enum { ADAPTER_UUID_FAILED, ADAPTER_UUID_OK, ADAPTER_UUID_BUSY } AdapterUuidResult;
 // Replace the advertised UUID or ensure it is absent. BUSY leaves the
 // controller usable and the caller can retry without re-registering profiles.
