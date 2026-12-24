@@ -138,7 +138,7 @@ struct AdapterBus : Bluez {
     void find(int expected, Fault failure = Fault::None) {
         fault = failure;
         AllplayAdapter result = adapter;
-        serveAdapter([&] { CHECK(rootd_adapter_find(caller, nullptr, &result) == expected); });
+        serveAdapter([&] { CHECK(rootd_adapter_find(caller, ADAPTER_UNKNOWN, nullptr, &result) == expected); });
         CHECK(!result.address[0] && !result.path[0]);
     }
 

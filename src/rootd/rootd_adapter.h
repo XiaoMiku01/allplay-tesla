@@ -14,11 +14,14 @@ typedef struct {
 typedef enum { RADIO_UNKNOWN = -1, RADIO_UNUSABLE, RADIO_CLASSIC, RADIO_VIRTUAL } RadioKind;
 typedef RadioKind (*AdapterProbe)(const AllplayAdapter *adapter);
 
-// Both return 1 for a selection, 0 for a verified absence of usable BR/EDR
-// controllers and -1 if the inventory or a probe could not be verified.
+// ADAPTER_UNKNOWN selects automatically. A required seat must also match
+// the native stack address. Return 1 for a selection, 0 for no eligible
+// BR/EDR controller and -1 if the inventory or a probe could not be verified.
 int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints,
-                         AdapterProbe probe, const char *avoid_address, AllplayAdapter *out);
-int rootd_adapter_find(DBusConnection *bus, const char *avoid_address, AllplayAdapter *out);
+                         AdapterProbe probe, AdapterRole required, const char *avoid_address,
+                         AllplayAdapter *out);
+int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *avoid_address,
+                       AllplayAdapter *out);
 // 1 = same controller, 0 = absent/replaced, -1 = temporarily unavailable.
 int rootd_adapter_live(DBusConnection *bus, const AllplayAdapter *adapter);
 typedef enum { ADAPTER_UUID_FAILED, ADAPTER_UUID_OK, ADAPTER_UUID_BUSY } AdapterUuidResult;

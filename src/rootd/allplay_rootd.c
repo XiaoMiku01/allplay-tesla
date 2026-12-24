@@ -77,6 +77,7 @@
 
 // Main-thread selection. The dispatcher takes its own immutable copy.
 static AllplayAdapter adapter;
+static AdapterRole required_adapter;
 static RootdRadios radios = {.hci = HCI_UNKNOWN};
 static gid_t viewer_group;
 static uid_t viewer_uid;
@@ -367,9 +368,31 @@ static void forget_adapter(void) {
     memset(&changed, 0, sizeof changed);
 }
 
+static const char *adapter_label(AdapterRole role) {
+    return role == ADAPTER_REAR ? "rear" : role == ADAPTER_FRONT ? "front" : "unassigned";
+}
+
+// One-shot check alongside a running daemon. Never publish snapshots, power
+// a controller, register an agent, or start the USB helper from this path.
+static int check_bluetooth(void) {
+    if (!dbus_threads_init_default() || !ensure_bus()) return 3;
+    AllplayAdapter candidate;
+    int result = rootd_adapter_find(bus, required_adapter, NULL, &candidate);
+    if (result == 1 && rootd_adapter_live(bus, &candidate) != 1) result = -1;
+    dbus_connection_close(bus);
+    dbus_connection_unref(bus);
+    bus = NULL;
+    if (result == 1) {
+        printf("hci%u (%s, BR/EDR)\n", candidate.index, adapter_label(candidate.role));
+        return 0;
+    }
+    logmsg("%s", result == 0 ? "no matching BlueZ BR/EDR adapter" : "Bluetooth inventory unavailable");
+    return result == 0 ? 1 : 3;
+}
+
 static bool select_adapter(void) {
     AllplayAdapter next;
-    int result = rootd_adapter_find(ensure_bus() ? bus : NULL, failed_adapter, &next);
+    int result = rootd_adapter_find(ensure_bus() ? bus : NULL, required_adapter, failed_adapter, &next);
     if (result != 1) {
         if (adapter.path[0]) forget_adapter();
         radios.hci = result == 0 ? HCI_MISSING : HCI_UNKNOWN;
@@ -379,9 +402,7 @@ static bool select_adapter(void) {
     if (!allplay_same_adapter(&next, &adapter)) {
         forget_adapter();
         adapter = next;
-        logmsg("selected hci%u (%s, BR/EDR)", adapter.index,
-               adapter.role == ADAPTER_REAR ? "rear" :
-               adapter.role == ADAPTER_FRONT ? "front" : "unassigned");
+        logmsg("selected hci%u (%s, BR/EDR)", adapter.index, adapter_label(adapter.role));
     }
     radios.hci = adapter.index;
     radios.role = adapter.role;
@@ -389,7 +410,8 @@ static bool select_adapter(void) {
 }
 
 static void retry_adapter(void) {
-    logmsg("hci%u setup failed, will try another available controller", adapter.index);
+    logmsg("hci%u setup failed, will retry %s", adapter.index, required_adapter == ADAPTER_UNKNOWN ?
+           "with another controller if available" : "on the requested controller");
     strcpy(failed_adapter, adapter.address);
     bluetooth_disable();
     bt_state = BT_STARTING;
@@ -411,7 +433,7 @@ static bool bluetooth_enable(void) {
         bt_state = BT_STARTING;
         if (!select_adapter()) {
             logmsg("%s, will retry", radios.hci == HCI_MISSING ?
-                   "no usable BlueZ BR/EDR adapter" : "Bluetooth inventory unavailable");
+                   "no matching BlueZ BR/EDR adapter" : "Bluetooth inventory unavailable");
             return false;
         }
         if (!adapter_bool("Powered", true)) goto failed;
@@ -1525,17 +1547,29 @@ int main(int argc, char **argv) {
         return send_request(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--help")) {
         fputs("allplay-rootd: privileged AllPlay settings backend\n"
-              "  allplay-rootd\n"
+              "  [ALLPLAY_BT_ADAPTER=auto|front|rear] allplay-rootd [--check-bluetooth]\n"
               "  allplay-rootd --request bluetooth on|off\n"
               "  allplay-rootd --request hotspot on|off\n"
               "  allplay-rootd --request sim-share on|off  (root only)\n"
               "  allplay-rootd --request va-block on|off  (va.tesla.cn, root only)\n", stderr);
         return 0;
     }
-    if (argc != 1) {
-        fputs("usage: allplay-rootd [--request ...]\n", stderr);
+    bool check = argc == 2 && !strcmp(argv[1], "--check-bluetooth");
+    if (argc != 1 && !check) {
+        fputs("usage: allplay-rootd [--check-bluetooth | --request ...]\n", stderr);
         return 2;
     }
+    const char *seat = getenv("ALLPLAY_BT_ADAPTER");
+    if (seat && *seat && strcmp(seat, "auto")) {
+        if (!strcmp(seat, "front")) required_adapter = ADAPTER_FRONT;
+        else if (!strcmp(seat, "rear")) required_adapter = ADAPTER_REAR;
+        else {
+            logmsg("ALLPLAY_BT_ADAPTER must be auto, front or rear");
+            return 2;
+        }
+        logmsg("requiring %s BlueZ adapter matching the native stack", seat);
+    }
+    if (check) return check_bluetooth();
     start_usb_diagnostics();
     if (!dbus_threads_init_default()) return 1;
     signal(SIGPIPE, SIG_IGN);

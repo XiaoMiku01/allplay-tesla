@@ -1,5 +1,5 @@
-// The 200.11 rear service removes unsolicited devices. Use its outbound
-// pairing workflow, with an explicit user choice from a short-lived list.
+// Use the selected BlueZ controller's native outbound pairing workflow,
+// with an explicit user choice from a short-lived list.
 // Never set Device1.Blocked/Trusted, change an address list or remove bonds.
 #include "rootd_discovery.h"
 
@@ -8,8 +8,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#define REAR "com.tesla.BluetoothStackRear"
-#define REAR_PATH "/BluetoothStackRear"
 #define STACK "com.tesla.BluetoothStack"
 #define BLUEZ "org.bluez"
 #define ADAPTER BLUEZ ".Adapter1"
@@ -24,7 +22,8 @@ typedef struct {
 
 static struct {
     AllplayAdapter adapter;
-    char rear[DBUS_MAXIMUM_NAME_LENGTH+1];
+    const char *stack_name, *stack_path;
+    char stack_owner[DBUS_MAXIMUM_NAME_LENGTH+1];
     bool searching;
     long long deadline, start_until, stop_due, next_poll;
     Seen seen[DEVICE_LIMIT];
@@ -71,10 +70,10 @@ static bool owner_of(DBusConnection *bus, const char *service, char *out) {
     return ok;
 }
 
-static DBusMessage *get(DBusConnection *bus, bool rear, const char *key, DBusMessageIter *value) {
-    DBusMessage *reply = request(bus, rear ? scan.rear : scan.adapter.owner,
-        rear ? REAR_PATH : scan.adapter.path, DBUS_INTERFACE_PROPERTIES, "Get",
-        rear ? STACK : ADAPTER, key, "v");
+static DBusMessage *get(DBusConnection *bus, bool stack, const char *key, DBusMessageIter *value) {
+    DBusMessage *reply = request(bus, stack ? scan.stack_owner : scan.adapter.owner,
+        stack ? scan.stack_path : scan.adapter.path, DBUS_INTERFACE_PROPERTIES, "Get",
+        stack ? STACK : ADAPTER, key, "v");
     if (reply) {
         DBusMessageIter it;
         dbus_message_iter_init(reply, &it);
@@ -102,10 +101,10 @@ static int discovering(DBusConnection *bus) {
 static bool current(DBusConnection *bus) {
     char owner[DBUS_MAXIMUM_NAME_LENGTH+1];
     if (!bus || !owner_of(bus, BLUEZ, owner) || strcmp(owner, scan.adapter.owner) ||
-        !owner_of(bus, REAR, owner) || strcmp(owner, scan.rear)) return false;
-    for (int rear = 0; rear < 2; ++rear) {
+        !owner_of(bus, scan.stack_name, owner) || strcmp(owner, scan.stack_owner)) return false;
+    for (int stack = 0; stack < 2; ++stack) {
         DBusMessageIter value;
-        DBusMessage *reply = get(bus, rear, rear ? "adapterAddress" : "Address", &value);
+        DBusMessage *reply = get(bus, stack, stack ? "adapterAddress" : "Address", &value);
         if (!reply) return false;
         const char *s = NULL;
         char address[18];
@@ -119,7 +118,7 @@ static bool current(DBusConnection *bus) {
 }
 
 static DBusMessage *native(DBusConnection *bus, const char *method, const char *id, const char *sig) {
-    return request(bus, scan.rear, REAR_PATH, STACK, method, id, NULL, sig);
+    return request(bus, scan.stack_owner, scan.stack_path, STACK, method, id, NULL, sig);
 }
 
 static bool action(DBusConnection *bus, const char *method, const char *id) {
@@ -256,7 +255,8 @@ static bool inventory(DBusConnection *bus, bool first, Inventory *list) {
             const char *native_id;
             char mac[18];
             dbus_message_iter_get_basic(&id, &native_id);
-            if (strlen(native_id) != 17 || !allplay_normalize_address(native_id, mac)) continue;
+            // Front IDs can be 12 hex digits, rear IDs often include separators.
+            if (!allplay_normalize_address(native_id, mac)) continue;
             for (int i = 2; i < 17; i += 3) mac[i] = '_';
             // A device can still be cached by the native service after
             // BlueZ has dropped the object. It predates this search too.
@@ -266,7 +266,10 @@ static bool inventory(DBusConnection *bus, bool first, Inventory *list) {
             }
             for (size_t i = 0; i < list->count; ++i) {
                 Phone *phone = &list->phones[i];
-                if (!strcmp(mac, phone->device.id)) strcpy(phone->native, native_id);
+                if (strcmp(mac, phone->device.id)) continue;
+                // Never choose between two native IDs for the same BlueZ phone.
+                if (phone->native[0] && strcmp(phone->native, native_id)) phone->eligible = false;
+                else strcpy(phone->native, native_id);
             }
         }
     }
@@ -325,11 +328,19 @@ void rootd_discovery_tick(DBusConnection *bus, const AllplayAdapter *adapter,
     }
     Inventory list = {0};
     if (!active) {
-        if (cmd != PAIR_DISCOVER || !adapter || adapter->role != ADAPTER_REAR ||
-            adapter->owner[0] != ':' || !bus) return;
+        if (cmd != PAIR_DISCOVER || !adapter || adapter->owner[0] != ':' || !bus) return;
+        // Bind the native endpoint to this session. A front stack may exist
+        // without a BlueZ controller, so current() must match both addresses.
+        if (adapter->role == ADAPTER_FRONT) {
+            scan.stack_name = STACK;
+            scan.stack_path = "/BluetoothStack";
+        } else if (adapter->role == ADAPTER_REAR) {
+            scan.stack_name = STACK "Rear";
+            scan.stack_path = "/BluetoothStackRear";
+        } else return;
         scan.adapter = *adapter;
         strcpy(scan.shown.adapter, adapter->address);
-        if (!owner_of(bus, REAR, scan.rear) || !current(bus) || discovering(bus) != 0 ||
+        if (!owner_of(bus, scan.stack_name, scan.stack_owner) || !current(bus) || discovering(bus) != 0 ||
             !inventory(bus, true, &list) || !action(bus, "startDiscovery", NULL)) goto failed;
         scan.searching = true;
         scan.start_until = now + 3000;

@@ -8,6 +8,7 @@ namespace {
 constexpr auto rearName = "com.tesla.BluetoothStackRear";
 constexpr auto rearPath = "/BluetoothStackRear";
 constexpr auto stack = "com.tesla.BluetoothStack";
+constexpr auto frontPath = "/BluetoothStack";
 constexpr auto adapterIface = "org.bluez.Adapter1";
 constexpr auto objects = "org.freedesktop.DBus.ObjectManager";
 constexpr auto otherAddress = "02:00:00:AB:CD:02";
@@ -31,14 +32,18 @@ struct Container : DBusMessageIter {
 
 struct Phone {
     const char *address, *id, *name;
+    const char *nativeId = address;
     bool present = false, blocked = true, paired = false;
-    bool nativeCached = false; // The rear service may retain an ID without a BlueZ object.
+    bool nativeCached = false; // The native service may retain an ID without a BlueZ object.
 };
 
 struct Discovery : Bluez {
-    DBusConnection *rear = connectBus(), *caller = connectBus();
+    DBusConnection *front = connectBus(), *rear = connectBus(), *caller = connectBus();
+    const AdapterRole expected;
+    const char *stackPath;
     AllplayAdapter adapter = testAdapter;
-    const char *rearAddress = testAdapter.address;
+    const char *stackAddress = testAdapter.address;
+    const char *addressOverride = nullptr;
     Phone phones[2] = {{"02:00:00:00:00:01", "02_00_00_00_00_01", "Lab phone"},
                        {"02:00:00:00:00:02", "02_00_00_00_00_02", "Second phone"}};
     bool discovering = false, denyStart = false, denyPair = false;
@@ -48,10 +53,19 @@ struct Discovery : Bluez {
     std::string path;
     long long now = 10000;
 
-    Discovery() {
+    explicit Discovery(AdapterRole role = ADAPTER_REAR)
+        : expected(role), stackPath(role == ADAPTER_FRONT ? frontPath : rearPath) {
         CHECK(mkdtemp(directory));
         path = std::string(directory) + "/phones";
+        adapter.role = role;
+        if (role == ADAPTER_FRONT) {
+            stackAddress = "020000abcd01";
+            phones[0] = {"02:00:00:00:00:A1", "02_00_00_00_00_A1", "Lab phone", "0200000000a1"};
+            phones[1].nativeId = "020000000002";
+        }
         std::strcpy(adapter.owner, dbus_bus_get_unique_name(bus));
+        CHECK(dbus_bus_request_name(front, stack, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
+              DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
         CHECK(dbus_bus_request_name(rear, rearName, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
               DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
     }
@@ -62,6 +76,7 @@ struct Discovery : Bluez {
         unlink(path.c_str());
         CHECK(!rmdir(directory));
         closeBus(caller);
+        closeBus(front);
         closeBus(rear);
     }
 
@@ -97,7 +112,7 @@ struct Discovery : Bluez {
 
     void property(bool native, DBusMessage *m, DBusMessageIter &args) {
         const char *iface, *key;
-        CHECK(dbus_message_has_path(m, native ? rearPath : adapter.path));
+        CHECK(dbus_message_has_path(m, native ? stackPath : adapter.path));
         CHECK(dbus_message_has_signature(m, "ss") && dbus_message_get_args(m, nullptr,
               DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID));
         CHECK(!std::strcmp(iface, native ? stack : adapterIface));
@@ -105,19 +120,19 @@ struct Discovery : Bluez {
             Container value(args, DBUS_TYPE_VARIANT, "as");
             Container ids(value, DBUS_TYPE_ARRAY, "s");
             for (const auto &p : phones)
-                if (p.present || p.nativeCached) ids.put(DBUS_TYPE_STRING, p.address);
+                if (p.present || p.nativeCached) ids.put(DBUS_TYPE_STRING, p.nativeId);
         } else if (!native && !std::strcmp(key, "Discovering")) {
             Container value(args, DBUS_TYPE_VARIANT, "b");
             value.put(DBUS_TYPE_BOOLEAN, dbus_bool_t(discovering));
         } else {
             CHECK(!std::strcmp(key, native ? "adapterAddress" : "Address"));
             Container value(args, DBUS_TYPE_VARIANT, "s");
-            value.put(DBUS_TYPE_STRING, native ? rearAddress : adapter.address);
+            value.put(DBUS_TYPE_STRING, native ? stackAddress : adapter.address);
         }
     }
 
     bool nativeCall(DBusMessage *m, DBusMessageIter &args) {
-        CHECK(dbus_message_has_path(m, rearPath) && dbus_message_has_interface(m, stack));
+        CHECK(dbus_message_has_path(m, stackPath) && dbus_message_has_interface(m, stack));
         if (dbus_message_has_member(m, "startDiscovery")) {
             CHECK(dbus_message_has_signature(m, ""));
             ++starts;
@@ -132,7 +147,7 @@ struct Discovery : Bluez {
             CHECK(dbus_message_has_signature(m, "s") &&
                   dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID));
             const Phone *phone = nullptr;
-            for (const auto &p : phones) if (p.present && !std::strcmp(id, p.address)) phone = &p;
+            for (const auto &p : phones) if (p.present && !std::strcmp(id, p.nativeId)) phone = &p;
             CHECK(phone);
             if (dbus_message_has_member(m, "pairDevice")) {
                 ++pairs;
@@ -144,7 +159,8 @@ struct Discovery : Bluez {
                 CHECK(dbus_message_iter_append_basic(&args, DBUS_TYPE_BOOLEAN, &paired));
             } else {
                 const char *value = nullptr;
-                if (dbus_message_has_member(m, "deviceAddress")) value = phone->address;
+                if (dbus_message_has_member(m, "deviceAddress"))
+                    value = addressOverride ? addressOverride : phone->nativeId;
                 if (dbus_message_has_member(m, "deviceName")) value = phone->name;
                 if (dbus_message_has_member(m, "deviceType")) value = "phone";
                 CHECK(value && dbus_message_iter_append_basic(&args, DBUS_TYPE_STRING, &value));
@@ -155,12 +171,16 @@ struct Discovery : Bluez {
 
     void respond(DBusConnection *service, DBusMessage *m) {
         CHECK(dbus_message_has_sender(m, dbus_bus_get_unique_name(caller)));
+        // Both services are live. Even a property read from the wrong seat
+        // would mix their native device caches.
+        CHECK(service == bus || (expected == ADAPTER_FRONT && service == front) ||
+              (expected == ADAPTER_REAR && service == rear));
         auto *reply = dbus_message_new_method_return(m);
         CHECK(reply);
         DBusMessageIter args;
         dbus_message_iter_init_append(reply, &args);
         if (dbus_message_is_method_call(m, DBUS_INTERFACE_PROPERTIES, "Get")) {
-            property(service == rear, m, args);
+            property(service != bus, m, args);
         } else if (service == bus) {
             // No Device1.Set, Pair, RemoveDevice, or trust changes are allowed.
             CHECK(dbus_message_has_path(m, "/") && dbus_message_has_signature(m, "") &&
@@ -184,7 +204,7 @@ struct Discovery : Bluez {
         std::atomic<bool> done{false};
         std::thread thread([&] {
             do {
-                for (auto *c : {bus, rear}) {
+                for (auto *c : {bus, front, rear}) {
                     CHECK(dbus_connection_read_write(c, 2));
                     while (auto *m = dbus_connection_pop_message(c)) {
                         if (dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_METHOD_CALL) respond(c, m);
@@ -226,8 +246,8 @@ struct Discovery : Bluez {
 
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
-    {
-        Discovery d;
+    for (auto role : {ADAPTER_FRONT, ADAPTER_REAR}) {
+        Discovery d(role);
         d.tick();
         CHECK(!d.starts && !d.pairs && !rootd_discovery_active());
         d.scan();
@@ -236,7 +256,7 @@ int main(int argc, char **argv) {
         CHECK(d.starts == 1 && !d.pairs);
         auto &phone = d.phones[0];
         d.tick(PAIR_SELECT, phone.id);
-        CHECK(d.pairs == 1 && d.selected == phone.address);
+        CHECK(d.pairs == 1 && d.selected == phone.nativeId);
         d.snapshot(false, &phone);
         d.tick(PAIR_SELECT, phone.id, 1);
         CHECK(d.pairs == 1);
@@ -255,8 +275,8 @@ int main(int argc, char **argv) {
         d.tick(PAIR_SELECT, d.phones[1].id);
         CHECK(!d.pairs);
     }
-    {
-        Discovery d;
+    for (auto role : {ADAPTER_FRONT, ADAPTER_REAR}) {
+        Discovery d(role);
         auto &phone = d.phones[1];
         phone.nativeCached = true;
         d.scan(); // Only the other phone first appeared after startDiscovery.
@@ -278,7 +298,35 @@ int main(int argc, char **argv) {
         d.snapshot(true, &phone);
         CHECK(!d.pairs);
         d.tick(PAIR_SELECT, phone.id);
-        CHECK(d.pairs == 1 && d.selected == phone.address);
+        CHECK(d.pairs == 1 && d.selected == phone.nativeId);
+    }
+    {
+        Discovery d(ADAPTER_FRONT);
+        d.scan();
+        d.addressOverride = d.phones[1].nativeId; // Native address changed after display.
+        d.tick(PAIR_SELECT, d.phones[0].id);
+        CHECK(!d.pairs && !rootd_discovery_active());
+        d.snapshot(false);
+    }
+    {
+        Discovery d(ADAPTER_FRONT);
+        d.tick(PAIR_DISCOVER);
+        auto &phone = d.phones[0];
+        phone.present = true;
+        for (const char *invalid : {"0200000000ag", "0200000000a1f", "020000000002"}) {
+            phone.nativeId = invalid;
+            d.tick();
+            d.snapshot(true);
+        }
+        phone.nativeId = "0200000000a1";
+        d.tick();
+        d.snapshot(true, &phone);
+        // Two native IDs now resolve to the same MAC. Revoke the stale click.
+        d.phones[1].nativeCached = true;
+        d.phones[1].nativeId = phone.address;
+        d.tick(PAIR_SELECT, phone.id);
+        CHECK(!d.pairs && !rootd_discovery_active());
+        d.snapshot(false);
     }
     {
         Discovery d;
@@ -337,8 +385,7 @@ int main(int argc, char **argv) {
         d.snapshot(false);
     }
     {
-        Discovery d;
-        d.adapter.role = ADAPTER_FRONT;
+        Discovery d(ADAPTER_UNKNOWN);
         d.tick(PAIR_DISCOVER);
         d.adapter.role = ADAPTER_REAR;
         d.adapter.owner[0] = 0;
@@ -346,28 +393,46 @@ int main(int argc, char **argv) {
         CHECK(!d.starts && !d.pairs && !rootd_discovery_active());
     }
     {
-        Discovery d;
+        Discovery d(ADAPTER_FRONT);
         d.scan();
-        CHECK(dbus_bus_release_name(d.rear, rearName, nullptr) == DBUS_RELEASE_NAME_REPLY_RELEASED);
-        closeBus(d.rear);
-        d.rear = connectBus();
-        CHECK(dbus_bus_request_name(d.rear, rearName, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
+        // The adapter role changed after the list was drawn. Only the front
+        // search may be stopped; the stale click cannot start a rear pairing.
+        d.adapter.role = ADAPTER_REAR;
+        d.tick(PAIR_SELECT, d.phones[0].id);
+        CHECK(!d.pairs && d.stops == 1 && !rootd_discovery_active());
+    }
+    {
+        Discovery d(ADAPTER_FRONT);
+        CHECK(dbus_bus_release_name(d.front, stack, nullptr) == DBUS_RELEASE_NAME_REPLY_RELEASED);
+        d.tick(PAIR_DISCOVER); // The rear service is not a fallback.
+        CHECK(!d.starts && !d.pairs && !rootd_discovery_active());
+        d.snapshot(false);
+    }
+    for (auto role : {ADAPTER_FRONT, ADAPTER_REAR}) {
+        Discovery d(role);
+        d.scan();
+        auto *&service = role == ADAPTER_FRONT ? d.front : d.rear;
+        const char *name = role == ADAPTER_FRONT ? stack : rearName;
+        CHECK(dbus_bus_release_name(service, name, nullptr) == DBUS_RELEASE_NAME_REPLY_RELEASED);
+        closeBus(service);
+        service = connectBus();
+        CHECK(dbus_bus_request_name(service, name, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
               DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
         d.tick(PAIR_SELECT, d.phones[0].id);
         CHECK(!d.stops && !d.pairs && !rootd_discovery_active());
         d.snapshot(false);
     }
-    {
-        Discovery d;
-        d.rearAddress = otherAddress;
+    for (auto role : {ADAPTER_FRONT, ADAPTER_REAR}) {
+        Discovery d(role);
+        d.stackAddress = otherAddress;
         d.tick(PAIR_DISCOVER);
         CHECK(!d.starts && !d.pairs);
         d.snapshot(false);
     }
-    {
-        Discovery d;
+    for (auto role : {ADAPTER_FRONT, ADAPTER_REAR}) {
+        Discovery d(role);
         d.scan();
-        d.rearAddress = otherAddress;
+        d.stackAddress = otherAddress;
         d.tick(PAIR_SELECT, d.phones[0].id);
         CHECK(!d.pairs && !d.stops && !rootd_discovery_active());
         d.snapshot(false);
@@ -410,5 +475,5 @@ int main(int argc, char **argv) {
         CHECK(d.pairs == 1 && d.stops == 1);
         d.snapshot(false);
     }
-    std::puts("PASS native phone discovery, explicit selection, policy, cancellation and expiry");
+    std::puts("PASS front/rear native discovery, isolation, explicit selection, cancellation and expiry");
 }

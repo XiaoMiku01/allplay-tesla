@@ -133,7 +133,35 @@ allplay-tesla/
 
 ### 蓝牙
 
-`allplay-rootd` 根据 BlueZ 和内核报告选择支持经典蓝牙的控制器，优先考虑可用的手机连接和配对。它把当前地址写入 `/run/allplay-rootd.adapter`。接收器在每次响应 AirPlay `/info` 时读取，快照无效时省略蓝牙标识。
+`allplay-rootd` 将原厂服务的 `adapterAddress`、udev 标记和 BlueZ 的 `Adapter1.Address` 对应起来，并向内核确认经典蓝牙（BR/EDR）已启用。HCI 编号可能变化。当前地址写入 `/run/allplay-rootd.adapter`，接收器在每次响应 AirPlay `/info` 时读取，快照无效时省略蓝牙标识。
+
+#### 前后排支持范围
+
+在 CN 2026.26.200.11 的 rootfs 中，`/usr/bin/is-tcu-available` 检查 `TCU0001:00`。有 TCU 时，`/usr/bin/bt-type` 选择 `qca-tcu` 或 `qca-elektra`，`/etc/sv/btd/run` 启动前排 `stack-synergy`。固件保留了 `bluez-tcu` 和 `btattach` 分支，这版选择脚本不会自动进入。带后屏和相应 USB 蓝牙硬件的车型由 `/etc/sv/btd-rear/run` 启动 `stack-bluez-rear`。
+
+原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。AllPlay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程。AllPlay 不切换原厂协议栈。
+
+#### 选择和配对
+
+自动选择会避开刚初始化失败的控制器，依次优先考虑已连接的 iAP 手机、实体控制器、已有 iAP 配对。虚拟 TCU 即使报告支持 BR/EDR，也可能无法搜索。两块控制器条件相当且都没有可用的 iAP 配对时，优先选择已上电、原厂地址匹配的前排。启动守护进程时可用 `ALLPLAY_BT_ADAPTER=front` 或 `rear` 固定到指定一侧，地址无法核实时不切换到另一侧。取消该变量或设为 `auto` 后重启守护进程即可恢复自动选择。
+
+设置页仅在已识别且空闲的控制器上提供「配对新手机」。前排调用 `/BluetoothStack`，后排调用 `com.tesla.BluetoothStackRear` 的 `/BluetoothStackRear`。搜索和配对绑定到同一控制器和 D-Bus 服务进程，用户选中后再核对手机身份。实车前排 `deviceIds` 为 12 位十六进制，后排为带分隔符的 17 字符地址。匹配 BlueZ 设备时统一格式，调用原厂方法时保留原始 ID。多个不同 ID 对应同一地址时拒绝配对。仅后排调用 `setIncomingConnectionMode("phone", true)` 以允许手机主动连接。两侧的配对记录独立，切换后可能要在目标控制器上重新配对，原有记录无需清除。
+
+#### 实车验证
+
+在 P 挡、车速为零时，用本次构建的 `allplay-rootd` 只读检查控制器。该命令可以与正在运行的守护进程并存，不启动服务、不发布状态、不发起搜索。退出码 0 表示有匹配的控制器，1 表示没有，2 表示参数错误，3 表示无法可靠核实。找到控制器后仍需验证 iAP2。
+
+```sh
+ALLPLAY_BT_ADAPTER=auto  ./allplay-rootd --check-bluetooth
+ALLPLAY_BT_ADAPTER=front ./allplay-rootd --check-bluetooth
+ALLPLAY_BT_ADAPTER=rear  ./allplay-rootd --check-bluetooth
+```
+
+CN 2026.26.200.11 的 TCU 实车上，前排运行 `stack-synergy tcu`，原厂搜索可用，且保留了与后排同一台 iPhone 的配对记录。BlueZ 只列出后排 `hci0`，上述三次检查依次返回 0、1、0。原厂服务拒绝执行旧脚本临时替换的 `bt-type`，会误入 `stack-lgit`。系统也拒绝了 `btattach` 对 TCU 串口的访问。此配置不适用旧的 `bluez-on` 流程，继续使用后排。
+
+1. 先只读核对两个 `btd` 进程的启动参数、`/var/run/btd/bt-front` 和 `/var/run/btd-rear/bt-rear`。比较两侧原厂地址与 BlueZ 控制器地址。仅有后排匹配时，检查日志中是否出现 `native front Bluetooth address has no matching BlueZ Adapter1`。
+2. 确认前排存在匹配的 BlueZ 控制器后，再单独指定前排。核对设置页的前排标识、实际搜索结果、手机确认、iAP2 连接和无线投屏。原厂电话配对成功只能证明普通蓝牙配对可用。
+3. 验证原车通话、后排耳机和原有手机重连。BlueZ 默认配对代理是全局的，需检查另一侧的原厂设备配对是否受到影响。
 
 ### 热点
 

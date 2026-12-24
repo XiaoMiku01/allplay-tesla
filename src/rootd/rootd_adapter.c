@@ -163,14 +163,14 @@ static int adapter_properties(DBusMessageIter interfaces, AllplayAdapter *a, boo
 }
 
 int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints, AdapterProbe probe,
-                         const char *avoid_address, AllplayAdapter *out) {
+                         AdapterRole required, const char *avoid_address, AllplayAdapter *out) {
     *out = (AllplayAdapter){0};
     if (!objects || dbus_message_get_type(objects) != DBUS_MESSAGE_TYPE_METHOD_RETURN ||
         !dbus_message_has_signature(objects, "a{oa{sa{sv}}}")) return -1;
     const char *owner = dbus_message_get_sender(objects);
     if (!owner || owner[0] != ':' || strlen(owner) >= sizeof out->owner) return -1;
     int best = -1;
-    bool uncertain = false;
+    bool uncertain = false, front_listed = false;
     DBusMessageIter args, array;
     dbus_message_iter_init(objects, &args);
     dbus_message_iter_recurse(&args, &array);
@@ -194,6 +194,13 @@ int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints, Adapte
         strcpy(a.path, path);
         strcpy(a.owner, owner);
         if (!identify_role(hints, &a)) { uncertain = true; continue; }
+        if (a.role == ADAPTER_FRONT) front_listed = true;
+        if (required != ADAPTER_UNKNOWN) {
+            if (a.role != required) continue;
+            // A stale udev marker alone must not direct a manual selection.
+            const char *address = required == ADAPTER_FRONT ? hints->front_address : hints->rear_address;
+            if (!*address) { uncertain = true; continue; }
+        }
         RadioKind kind = probe(&a);
         if (kind == RADIO_UNUSABLE) continue;
         PairedDevices phones;
@@ -208,16 +215,20 @@ int rootd_adapter_choose(DBusMessage *objects, const AdapterHints *hints, Adapte
             paired = true;
             if (flags & DEVICE_CONNECTED) connected = true;
         }
-        // Prefer a working phone link. Virtual TCU transports can report
-        // BR/EDR yet fail inquiry, so prefer a physical radio for new links.
+        // Keep existing phone links and the physical-radio preference (some
+        // virtual TCUs report BR/EDR but fail inquiry). For a new pairing on
+        // equivalent radios prefer a front stack confirmed by its address.
+        int seat = a.role == ADAPTER_REAR ? 2 : a.role == ADAPTER_FRONT ? 1 : 0;
+        if (!paired && powered && a.role == ADAPTER_FRONT && hints->front_address[0]) seat = 3;
         int rank = 64 * (!avoid_address || strcmp(avoid_address, a.address) != 0) +
-                   32 * connected + 16 * (kind == RADIO_CLASSIC) + 8 * paired +
-                   4 * (a.role == ADAPTER_REAR) + 2 * (a.role != ADAPTER_UNKNOWN) + powered;
+                   32 * connected + 16 * (kind == RADIO_CLASSIC) + 8 * paired + 2 * seat + powered;
         if (rank > best || (rank == best && a.index < out->index)) {
             *out = a;
             best = rank;
         }
     }
+    if (best >= 0 && !uncertain && hints->front_address[0] && !front_listed)
+        fputs("allplay-rootd: native front Bluetooth address has no matching BlueZ Adapter1\n", stderr);
     return best >= 0 ? 1 : uncertain ? -1 : 0;
 }
 
@@ -286,7 +297,8 @@ static RadioKind probe_controller(const AllplayAdapter *a) {
     return RADIO_CLASSIC;
 }
 
-int rootd_adapter_find(DBusConnection *bus, const char *avoid_address, AllplayAdapter *out) {
+int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *avoid_address,
+                       AllplayAdapter *out) {
     *out = (AllplayAdapter){0};
     if (!bus) return -1;
     AdapterHints hints = {0};
@@ -298,7 +310,7 @@ int rootd_adapter_find(DBusConnection *bus, const char *avoid_address, AllplayAd
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
     DBusMessage *objects = call(bus, request, 1500, NULL);
     if (!objects) return -1;
-    int result = rootd_adapter_choose(objects, &hints, probe_controller, avoid_address, out);
+    int result = rootd_adapter_choose(objects, &hints, probe_controller, required, avoid_address, out);
     dbus_message_unref(objects);
     return result;
 }
