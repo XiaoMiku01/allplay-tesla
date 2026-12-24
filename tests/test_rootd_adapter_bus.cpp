@@ -49,7 +49,7 @@ struct AdapterBus : Bluez {
     const char *nativeMac = testAdapter.address, *hw = "4025", *sw = "5.77";
     dbus_bool_t abnormal = false, powered = true, scanning = false;
     dbus_bool_t phone = false, mediaActive = false, connected = false;
-    bool missingConnection = false, missingAdapter = false;
+    bool missingConnection = false, missingAdapter = false, replaceNative = false;
 
     AdapterBus() { std::strcpy(adapter.owner, dbus_bus_get_unique_name(bus)); }
     ~AdapterBus() { closeBus(replacement); closeBus(caller); }
@@ -72,7 +72,7 @@ struct AdapterBus : Bluez {
         if (!std::strcmp(iface, nativeStack)) {
             CHECK(dbus_message_has_path(m, "/BluetoothStack") && dbus_message_has_destination(m, nativeStack));
             props.prop("adapterAddress", "s", nativeMac);
-            props.prop("adapterSoftwareVersion", "s", sw);
+            if (sw) props.prop("adapterSoftwareVersion", "s", sw);
             if (hw) props.prop("adapterHardwareVersion", "s", hw);
             props.prop("adapterAbnormal", "b", abnormal);
             props.prop("phoneConnected", "b", phone);
@@ -80,6 +80,11 @@ struct AdapterBus : Bluez {
         } else {
             CHECK(!std::strcmp(iface, "org.bluez.Adapter1") &&
                   dbus_message_has_path(m, adapter.path) && dbus_message_has_destination(m, bluez));
+            if (replaceNative) {
+                CHECK(dbus_bus_release_name(bus, nativeStack, nullptr) == DBUS_RELEASE_NAME_REPLY_RELEASED);
+                CHECK(dbus_bus_request_name(replacement, nativeStack, DBUS_NAME_FLAG_DO_NOT_QUEUE,
+                                           nullptr) == DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+            }
             adapterProps(props);
         }
         return reply;
@@ -211,57 +216,79 @@ struct AdapterBus : Bluez {
         serveAdapter([&] { CHECK(rootd_adapter_live(caller, &adapter) == expected); });
     }
 
-    void front(FrontFirmware expected, bool idle) {
+    void front(uint16_t expected, bool idle) {
         serveAdapter([&] {
-            CHECK(rootd_adapter_front_firmware(caller, &adapter) == expected);
+            uint16_t lmp = UINT16_MAX;
+            CHECK(rootd_adapter_front_info(caller, &adapter, &lmp) == (expected != 0));
+            CHECK(lmp == expected);
             CHECK(rootd_adapter_front_idle(caller, &adapter) == idle);
         });
     }
 
     void testFront() {
-        front(FRONT_FW_UNKNOWN, false); // rear
+        front(0, false); // rear
         adapter.role = ADAPTER_FRONT;
-        front(FRONT_FW_UNKNOWN, false); // stack not running
+        front(0, false); // stack not running
         CHECK(dbus_bus_request_name(bus, nativeStack, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
               DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
-        front(FRONT_FW_COLD, true);
+        front(0x0fb9, true);
         for (auto *busy : {&phone, &mediaActive, &scanning, &connected}) {
             *busy = true;
-            front(FRONT_FW_COLD, false);
+            front(0x0fb9, false);
             *busy = false;
         }
         missingConnection = true;
-        front(FRONT_FW_COLD, false);
+        front(0x0fb9, false);
         missingConnection = false;
         missingAdapter = true;
-        front(FRONT_FW_COLD, false);
+        front(0x0fb9, false);
         missingAdapter = false;
         for (auto invalid : {Fault::ReadDenied, Fault::BadReply}) {
             fault = invalid;
-            front(FRONT_FW_COLD, false);
+            front(0x0fb9, false);
         }
         fault = Fault::None;
         nativeMac = "02:00:00:AB:CD:03";
-        front(FRONT_FW_UNKNOWN, false);
+        front(0, false);
         nativeMac = testAdapter.address;
         address = "02:00:00:AB:CD:02";
-        front(FRONT_FW_UNKNOWN, false);
+        front(0, false);
         address = testAdapter.address;
         abnormal = true;
-        front(FRONT_FW_UNKNOWN, false);
+        front(0, false);
         abnormal = false;
         powered = false;
-        front(FRONT_FW_UNKNOWN, false);
+        front(0, false);
         powered = true;
         sw = "5.78";
-        front(FRONT_FW_UNKNOWN, false);
-        sw = "5.77";
-        hw = nullptr;
-        front(FRONT_FW_UNKNOWN, false);
-        hw = "4025x";
-        front(FRONT_FW_UNKNOWN, false);
+        front(0x0fb9, true);
+        sw = nullptr;
         hw = "19776";
-        front(FRONT_FW_WARM, true);
+        front(0x4d40, true);
+        hw = "0x5BAC";
+        front(0x5bac, true);
+        hw = "0Xfffe";
+        front(65534, true);
+        hw = "00010";
+        front(10, true);
+        hw = "1";
+        front(1, true);
+        hw = nullptr;
+        front(0, false);
+        for (auto bad : {"", " ", " 4025", "+4025", "-1", "4025x", "4025 ", "4d40", "0x",
+                         "0x0", "0x4D4G", "0xFFFF", "0x10000", "0", "65535", "65536",
+                         "18446744073709551617"}) {
+            hw = bad;
+            front(0, false);
+        }
+        hw = "50000";
+        ++adapter.index;
+        front(0, false);
+        --adapter.index;
+        replaceNative = true;
+        front(0, true); // Old native sample rejected, fresh idle check uses the new owner.
+        replaceNative = false;
+        front(50000, true);
     }
 
     void find(int expected, Fault failure = Fault::None) {
@@ -317,6 +344,6 @@ int main(int argc, char **argv) {
     b.testFront();
     b.policy(false, 0, Fault::ReplaceOwner);
     b.live(0); // The replacement returns the same address but has a different bus name.
-    b.front(FRONT_FW_UNKNOWN, false);
+    b.front(0, false);
     std::puts("PASS BlueZ controller identity and service allowlist preservation");
 }

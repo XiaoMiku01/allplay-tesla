@@ -3,38 +3,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-static bool line_is(const char *path, const char *value) {
-    char buf[64];
-    FILE *f = fopen(path, "re");
-    if (!f) return false;
-    bool ok = fgets(buf, sizeof buf, f) && !ferror(f);
-    fclose(f);
-    if (!ok) return false;
-    buf[strcspn(buf, "\r\n")] = 0;
-    return !strcmp(buf, value);
-}
-
-bool rootd_front_target(void) {
-    return line_is("/etc/customer-version", "2026.26.200.11") &&
-           line_is("/sys/class/dmi/id/product_name", "Poppyseed") &&
-           !access("/sys/bus/platform/devices/TCU0001:00", F_OK);
-}
-
-// A temporarily absent tunnel must defer the handover on this firmware,
-// never send it through the unguarded path for older controllers.
-bool rootd_front_tcu_ready(void) {
-    struct stat st;
-    return !lstat("/dev/ttyBtTcu", &st) && S_ISLNK(st.st_mode) &&
-           !stat("/dev/ttyBtTcu", &st) && S_ISCHR(st.st_mode) &&
-           !access("/lib/firmware/gnbtfw20.tlv", R_OK) &&
-           !access("/lib/firmware/gnnv20_tcu.bin", R_OK);
-}
 
 // Accept only a complete quoted zero from lv. Do not coerce missing,
 // truncated or non-numeric vehicle data into a safe-to-restart state.
@@ -84,39 +55,67 @@ bool rootd_front_parked(void) {
 }
 
 void rootd_front_forget(FrontGuard *g) {
-    *g = (FrontGuard){.attempts = g->attempts, .retry_after = g->retry_after};
+    *g = (FrontGuard){.attempts = g->attempts, .retry_after = g->retry_after,
+                      .fallback = g->fallback};
+}
+
+AdapterRole rootd_front_target(const FrontGuard *g, AdapterRole requested) {
+    // During OEM initialization the front HCI disappears. Selecting the
+    // rear then would skip the post-handover check of the front controller.
+    if (g->fallback) return ADAPTER_REAR;
+    return g->attempts ? ADAPTER_FRONT : requested;
 }
 
 bool rootd_front_probe_due(const FrontGuard *g, const AllplayAdapter *a, long long now) {
-    return a->role == ADAPTER_FRONT &&
+    return !g->fallback && a->role == ADAPTER_FRONT &&
            (now >= g->next_probe || !allplay_same_adapter(a, &g->observed));
 }
 
-bool rootd_front_sample(FrontGuard *g, const AllplayAdapter *a, long long now, FrontFirmware fw) {
-    if (!rootd_front_probe_due(g, a, now)) return false;
+bool rootd_front_same_patch(const FrontPatch *a, const FrontPatch *b) {
+    return a->expected.product == b->expected.product && a->expected.rom == b->expected.rom &&
+           a->expected.patch == b->expected.patch && a->product == b->product &&
+           a->soc == b->soc && a->rom == b->rom && a->patch == b->patch && a->lmp == b->lmp;
+}
+
+FrontAction rootd_front_sample(FrontGuard *g, const AllplayAdapter *a, long long now,
+                               FrontFirmware fw, const FrontPatch *patch) {
+    if (!rootd_front_probe_due(g, a, now)) return FRONT_WAIT;
     if (!allplay_same_adapter(a, &g->observed)) {
         rootd_front_forget(g);
         g->observed = *a;
     }
-    const bool consecutive = g->last == fw && now - g->last_sample <= 20000;
+    const bool consecutive = g->last == fw && now - g->last_sample <= 20000 &&
+                             rootd_front_same_patch(&g->patch, patch);
+    g->patch = *patch;
     g->last = fw;
     g->last_sample = now;
     g->next_probe = now + (fw == FRONT_FW_WARM ? 10000 : 5000);
-    if (fw == FRONT_FW_UNKNOWN) return false;
-    g->cold = fw == FRONT_FW_COLD;
-    if (!g->cold) {
+    if (fw == FRONT_FW_UNKNOWN) return FRONT_WAIT;
+    if (fw == FRONT_FW_WARM) {
         if (!consecutive) g->warm_since = now;
         if (now - g->warm_since >= 60000) {
             g->attempts = 0;
             g->retry_after = 0;
         }
-        return false;
+        return FRONT_WAIT;
     }
-    return consecutive && g->attempts < 2 && now >= g->retry_after;
+    // Require fresh evidence after the second attempt too. Neither a
+    // missing controller nor the passage of time proves that it failed.
+    if (!consecutive) return FRONT_WAIT;
+    if (g->attempts >= 2) return FRONT_FALLBACK;
+    return now >= g->retry_after ? FRONT_REPAIR : FRONT_WAIT;
 }
 
-void rootd_front_attempt(FrontGuard *g, long long now) {
-    ++g->attempts;
-    g->retry_after = now + 120000;
-    g->last = FRONT_FW_UNKNOWN;
+bool rootd_front_begin(FrontGuard *g, FrontAction action, long long now) {
+    if (g->fallback) return false;
+    if (action == FRONT_REPAIR && g->attempts < 2 && now >= g->retry_after) {
+        ++g->attempts;
+        g->retry_after = now + 120000;
+    } else if (action == FRONT_FALLBACK && g->attempts >= 2) {
+        g->fallback = true;
+    } else {
+        return false;
+    }
+    rootd_front_forget(g);
+    return true;
 }

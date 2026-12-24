@@ -24,9 +24,11 @@ int rootd_adapter_find(DBusConnection *bus, AdapterRole required, const char *av
                        AllplayAdapter *out);
 // 1 = same controller, 0 = absent/replaced, -1 = temporarily unavailable.
 int rootd_adapter_live(DBusConnection *bus, const AllplayAdapter *adapter);
-// Only the two verified front TCU hardware signatures are recognized.
-typedef enum { FRONT_FW_UNKNOWN, FRONT_FW_COLD, FRONT_FW_WARM } FrontFirmware;
-FrontFirmware rootd_adapter_front_firmware(DBusConnection *bus, const AllplayAdapter *adapter);
+typedef enum { FRONT_FW_UNKNOWN, FRONT_FW_MISMATCH, FRONT_FW_WARM } FrontFirmware;
+// Return the native LMP subversion only for a live, powered front adapter.
+// This value is not the controller's RAM patch ID. Failure clears *lmp.
+bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *adapter, uint16_t *lmp);
+bool rootd_adapter_front_marker(const AllplayAdapter *adapter);
 // Uncertain identity, missing properties and incomplete inventories are never idle.
 bool rootd_adapter_front_idle(DBusConnection *bus, const AllplayAdapter *adapter);
 typedef enum { ADAPTER_UUID_FAILED, ADAPTER_UUID_OK, ADAPTER_UUID_BUSY } AdapterUuidResult;

@@ -148,41 +148,81 @@ static bool same_address(DBusMessageIter props, const char *key, const AllplayAd
            allplay_normalize_address(raw, mac) && !strcmp(mac, a->address);
 }
 
-static FrontFirmware front_signature(DBusConnection *bus, const AllplayAdapter *a, bool idle) {
+static int nibble(char c);
+
+// A leading zero is decimal unless followed by x or X. Reject signs,
+// whitespace, trailing data, overflow and the two sentinel values.
+static bool parse_lmp(const char *text, uint16_t *lmp) {
+    unsigned value = 0, base = 10;
+    if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text += 2;
+        base = 16;
+    }
+    for (; *text; ++text) {
+        int digit = nibble(*text);
+        if (digit < 0 || (unsigned)digit >= base) return false;
+        value = value * base + digit;
+        if (value >= UINT16_MAX) return false;
+    }
+    if (!value) return false;
+    *lmp = (uint16_t)value;
+    return true;
+}
+
+static DBusMessage *native_front(DBusConnection *bus, const AllplayAdapter *a,
+                                 bool idle, uint16_t *lmp) {
     uint16_t index;
     if (!bus || !a || a->role != ADAPTER_FRONT || a->owner[0] != ':' ||
         strncmp(a->path, HCI_PREFIX, sizeof HCI_PREFIX - 1) ||
         !hci_index(a->path + strlen("/org/bluez/"), &index) || index != a->index)
-        return FRONT_FW_UNKNOWN;
+        return NULL;
     DBusMessageIter props;
     DBusMessage *reply = get_all(bus, STACK, "/BluetoothStack", STACK, &props);
-    if (!reply) return FRONT_FW_UNKNOWN;
-    FrontFirmware firmware = FRONT_FW_UNKNOWN;
-    const char *sw, *hw;
+    if (!reply) return NULL;
+    const char *hw;
     if (same_address(props, "adapterAddress", a) &&
         flag_is(props, "adapterAbnormal", false) &&
-        field(props, "adapterSoftwareVersion", DBUS_TYPE_STRING, &sw) && !strcmp(sw, "5.77") &&
-        field(props, "adapterHardwareVersion", DBUS_TYPE_STRING, &hw) &&
+        field(props, "adapterHardwareVersion", DBUS_TYPE_STRING, &hw) && parse_lmp(hw, lmp) &&
         (!idle || (flag_is(props, "phoneConnected", false) &&
-                   flag_is(props, "mediaplayerConnected", false)))) {
-        // The native service reports the decimal LMP subversion, not the patch id.
-        if (!strcmp(hw, "4025")) firmware = FRONT_FW_COLD;
-        if (!strcmp(hw, "19776")) firmware = FRONT_FW_WARM;
-    }
+                   flag_is(props, "mediaplayerConnected", false)))) return reply;
     dbus_message_unref(reply);
-    return firmware;
+    return NULL;
 }
 
-FrontFirmware rootd_adapter_front_firmware(DBusConnection *bus, const AllplayAdapter *a) {
-    FrontFirmware firmware = front_signature(bus, a, false);
-    if (firmware == FRONT_FW_UNKNOWN) return firmware;
+// Reject a stale native reply if the front stack changed during the BlueZ read.
+static bool same_front_owner(DBusConnection *bus, DBusMessage *native) {
+    const char *name = STACK, *owner;
+    DBusMessage *m = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                                  DBUS_INTERFACE_DBUS, "GetNameOwner");
+    if (!m) return false;
+    if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID)) {
+        dbus_message_unref(m);
+        return false;
+    }
+    DBusMessage *reply = call(bus, m, 500, NULL);
+    if (!reply) return false;
+    bool same = dbus_message_has_sender(reply, DBUS_SERVICE_DBUS) &&
+                dbus_message_get_args(reply, NULL, DBUS_TYPE_STRING, &owner, DBUS_TYPE_INVALID) &&
+                owner[0] == ':' && dbus_message_has_sender(native, owner);
+    dbus_message_unref(reply);
+    return same;
+}
+
+bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *a, uint16_t *lmp) {
+    if (!lmp) return false;
+    *lmp = 0;
+    uint16_t value;
+    DBusMessage *native = native_front(bus, a, false, &value);
+    if (!native) return false;
     DBusMessageIter props;
     DBusMessage *reply = get_all(bus, BLUEZ, a->path, ADAPTER, &props);
-    if (!reply) return FRONT_FW_UNKNOWN;
-    bool live = dbus_message_has_sender(reply, a->owner) &&
-                same_address(props, "Address", a) && flag_is(props, "Powered", true);
-    dbus_message_unref(reply);
-    return live ? firmware : FRONT_FW_UNKNOWN;
+    bool live = reply && dbus_message_has_sender(reply, a->owner) &&
+                same_address(props, "Address", a) && flag_is(props, "Powered", true) &&
+                same_front_owner(bus, native);
+    if (reply) dbus_message_unref(reply);
+    dbus_message_unref(native);
+    if (live) *lmp = value;
+    return live;
 }
 
 // Do not filter by pairing, UUID or phone class here. Even a transient device
@@ -229,13 +269,15 @@ static bool front_idle_inventory(DBusMessage *reply, const AllplayAdapter *a) {
 }
 
 bool rootd_adapter_front_idle(DBusConnection *bus, const AllplayAdapter *a) {
-    if (front_signature(bus, a, true) == FRONT_FW_UNKNOWN) return false;
+    uint16_t lmp;
+    DBusMessage *native = native_front(bus, a, true, &lmp);
+    if (!native) return false;
     DBusMessage *request = dbus_message_new_method_call(BLUEZ, "/",
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
     DBusMessage *reply = call(bus, request, 800, NULL);
-    if (!reply) return false;
-    bool idle = front_idle_inventory(reply, a);
-    dbus_message_unref(reply);
+    bool idle = reply && front_idle_inventory(reply, a) && same_front_owner(bus, native);
+    if (reply) dbus_message_unref(reply);
+    dbus_message_unref(native);
     return idle;
 }
 
@@ -251,6 +293,15 @@ static void role_marker(const char *path, char name[9]) {
     data[n] = 0;
     uint16_t index;
     if (n < 9 && hci_index(data, &index)) strcpy(name, data);
+}
+
+bool rootd_adapter_front_marker(const AllplayAdapter *a) {
+    if (!a || a->role != ADAPTER_FRONT) return false;
+    char front[9] = {0}, rear[9] = {0};
+    role_marker("/var/run/btd/bt-front", front);
+    role_marker("/var/run/btd-rear/bt-rear", rear);
+    uint16_t index;
+    return hci_index(front, &index) && index == a->index && strcmp(front, rear);
 }
 
 static bool identify_role(const AdapterHints *hints, AllplayAdapter *a) {

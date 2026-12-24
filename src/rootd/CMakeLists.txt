@@ -2,7 +2,8 @@ add_library(rootd-iap2 STATIC rootd_iap2.cpp)
 target_link_libraries(rootd-iap2 PUBLIC allplay_core)
 add_library(rootd-devices STATIC rootd_devices.c)
 target_link_libraries(rootd-devices PUBLIC adapter_address PkgConfig::DBUS)
-add_library(rootd-adapter STATIC rootd_adapter.c rootd_front_guard.c rootd_front_store.c)
+add_library(rootd-adapter STATIC rootd_adapter.c rootd_front_guard.c rootd_front_store.c
+    rootd_front_image.c rootd_front_patch.c)
 target_link_libraries(rootd-adapter PUBLIC rootd-devices PRIVATE EXPAT::EXPAT)
 add_library(rootd-bluetooth STATIC rootd_bluetooth.c rootd_profile.c rootd_pairing.c
     rootd_reconnect.c rootd_phones.c rootd_discovery.c)
