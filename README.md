@@ -170,6 +170,8 @@ cmake --install build/release --prefix dist/allplay-tesla
 
 ## 适配其他固件
 
+可在 [Issue #1](https://github.com/XiaoMiku01/allplay-tesla/issues/1) 中查找或分享各版本固件的偏移量和 Build ID。
+
 本项目依赖固件内部的对象布局和函数地址，这些数值随固件变化。仓库中的数值只对应 AMD 车型 CN 构建版 2026.26.200.11，插件加载时会核对宿主库的 Build ID，不匹配就拒绝创建界面。
 
 要用于其他固件，需要自行寻找并修改 [cmake](cmake/) 目录中的三个文件：
