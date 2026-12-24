@@ -139,7 +139,50 @@ allplay-tesla/
 
 在 CN 2026.26.200.11 的 rootfs 中，`/usr/bin/is-tcu-available` 检查 `TCU0001:00`。有 TCU 时，`/usr/bin/bt-type` 选择 `qca-tcu` 或 `qca-elektra`，`/etc/sv/btd/run` 启动前排 `stack-synergy`。固件保留了 `bluez-tcu` 和 `btattach` 分支，这版选择脚本不会自动进入。带后屏和相应 USB 蓝牙硬件的车型由 `/etc/sv/btd-rear/run` 启动 `stack-bluez-rear`。
 
-原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。AllPlay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程。AllPlay 不切换原厂协议栈。
+原厂前排可用 `com.tesla.BluetoothStack` 搜索和配对手机，但在其公开 D-Bus 接口中未找到注册自定义蓝牙服务或交付 RFCOMM 连接的接口。AllPlay 还需要 BlueZ 的 `ProfileManager1.RegisterProfile` 和 `Profile1.NewConnection` 来建立 iAP2 通道。只有原厂前排服务、没有对应 BlueZ 控制器时，前排无法用于当前的 CarPlay 流程，因此需要切换到固件的 `bluez-tcu` 分支。
+
+#### 前排 BlueZ 切换
+
+`restart_media.sh` 启动 `allplay-rootd` 时固定传入 `ALLPLAY_BT_ADAPTER=front`。即使后排已有连接，AllPlay 也只选择前排。打开 CarPlay 蓝牙后，如果没有匹配的前排 BlueZ 控制器，rootd 会尝试切换到固件自带的 `bluez-tcu` 分支。直接启动 rootd 时可以选择 `auto` 或 `rear`。
+
+1. 写 `/run/allplay/bt-type`，把 `/usr/bin/bt-type` bind mount 到它。先给替换文件添加 XPin exception；若 exception 导入失败或仍被 XPin 拒绝，再临时写 `/sys/kernel/security/xpin/enforce=0`。随后确认 `/usr/bin/bt-type` 确实返回 `bluez-tcu`，不会在脚本仍不可执行时重启 `btd`；旧脚本曾由此误入 `stack-lgit`。
+2. 仅把 `/usr/bin/btattach`、`/usr/bin/bt-power-tcu`、`/usr/bin/bttcuctl`、`/usr/bin/bt-reset` 的 AppArmor profile 加载为 complain。不要替换 `btd`、`bluetoothd`、`btd-helper` 或 `obexd` 的 profile：实车确认清空 `btd` profile 后它无法连接系统 D-Bus，日志会出现 `Not connected to DBus`。
+3. 在下文所列的 Poppyseed TCU 上，先停止前排 `btd` 并保护 Synergy 配对库，再启动 BlueZ。其他支持切换的配置直接重启 `btd`。等待 5 秒后检查 `/var/run/btd/bt-front`，再等最多 10 秒。控制器就绪后重启 `qtcar-bluetooth`，让原厂蓝牙客户端重新绑定。若控制器未出现，尝试恢复 Synergy。
+
+实车上前排为 `hci1`，在 `/sys` 中属于虚拟控制器，地址与原厂前排 `adapterAddress` 相同。切换过程中后排 `hci0` 和 `btd-rear` 持续运行。控制器编号可能改变，实际归属以标记文件和地址为准。切换不会写回 rootfs，重启车机后默认恢复 Synergy，rootd 会按需再次切换。仅关闭 CarPlay 蓝牙不会切回 Synergy。前排 BlueZ 使用独立配对库，首次使用可能需要重新配对。
+
+#### 前排能打开但搜不到手机（CN 2026.26.200.11）
+
+在 Poppyseed、TCU、前排 QCA 和 BlueZ 5.77 的组合上，控制器能完成经典蓝牙 Inquiry，仍可能一次也收不到设备。可以从项目根目录通过现有 SSH 连接做只读检查，将下方的主机名替换为车机的 SSH 别名。
+
+```sh
+ssh car 'bash -s' < tools/lab/front-bt-status.sh
+```
+
+工具按 `bt-front` 和两个 D-Bus 接口的控制器地址识别前排，单独报告 AllPlay 是否选择了它。工具不启动服务、不搜索、不读取配对库。下表中的补丁版本来自这台车的 QCA 实测，脚本只读 `adapterHardwareVersion`，不能直接确认补丁或射频状态。
+
+| 退出码 | 硬件版本（LMP 子版本） | 实测 QCA 补丁与表现 |
+| --- | --- | --- |
+| 0 | 19776（`0x4D40`） | `0x4D41`，前排连续两轮发现 iPhone |
+| 1 | 4025（`0x0FB9`） | `0x0FB9`，前排搜索完成但没有结果事件 |
+| 2 | 未确认 | 先检查平台、服务状态和前排控制器归属，不据此触发重启 |
+
+原厂 Synergy 加载 `gnbtfw20.tlv` 和 `gnnv20_tcu.bin` 后报告 RAM patch `0x4D41`、NVM `0x0009`。切到 `bluez-tcu` 后，`btattach` 只用 H4 挂接。QtCarBluetooth 初始化时发现 `bt_devices.xml` 会运行 `bt-migrate lgit-front`。实车上 Synergy 文件的根节点是 `bt_devices`，迁移脚本查找的是 `X_CYPRESS_COM_BluetoothAdapter/bt_devices/device`。**迁移报告 0 台不代表原文件为空**。原厂迁移脚本退出时会清理旧文件，迁移成功后 QtCarBluetooth 还会调用 `bt-reset`。
+
+实车上，执行 `bt-power cycle` 后控制器退回 `0x0FB9`。另一次原厂电源操作重叠，日志出现 `bt-power already running. Exit.`，未发生断电，补丁保留。此时同一条 TCU 隧道能回传搜索结果。第一次前排发现了作为可见对照的后排和 iPhone，恢复后排不可见后，第二次前排仍发现 iPhone。两轮 HCI 结果事件分别为 4 和 2，硬件错误均为 0。事件数不等于设备数。此验证只覆盖发现阶段。
+
+**rootd 的前排守护。** 以下逻辑只针对上述固件和 Poppyseed TCU。补丁和 NVM 沿用车机自带文件，由原厂 Synergy 初始化。rootd 不内置固件副本，不向控制器写入自制指令。
+
+1. 切栈前确认 P 挡、车速为零，原厂前排空闲。停止前排 btd 后只识别 XML 根标签。Synergy 库在原目录原子改名为 `.allplay-synergy-bt_devices.xml`，保留原 inode 和权限。BlueZ 和 QtCarBluetooth 重启、前排连续稳定约 4 秒后恢复原名。切换失败时回退，rootd 异常退出后下次启动检查遗留暂存。遇到 LGIT、备份、格式异常或文件冲突时暂停切换，不覆盖目标文件。
+2. 前排广播期间，rootd 按当前 BlueZ 服务、控制器路径和地址检查原厂版本。正常时每 10 秒采样，冷启动或版本未知时每 5 秒采样。识别到冷启动版本后暂停新搜索。连续两次读到冷启动版本才考虑恢复，未知值、后排或更换控制器都不能触发恢复。
+3. 恢复只对 AllPlay 已切换的前排生效。确认接收器空闲、没有搜索、通话、媒体或前排设备连接，并在停止 AllPlay 广播后再次确认版本、挡位和车速。通过原厂蓝牙 sleep 和 wake 流程退出 H4、恢复 Synergy 初始化，再由正常选卡流程切回前排，复查最终版本。期间原车蓝牙可能短暂不可用。
+4. 两次自动恢复至少间隔 120 秒，每轮最多两次。前排连续稳定运行正常版本 60 秒后重新计数。切栈本身连续失败两次时暂停，需显式重新开启蓝牙。日志可按 `front Bluetooth:` 筛选。此保护只覆盖 rootd 发起的切换，原车独立触发的迁移仍需在实车上验证。
+
+本地测试可运行 `ctest --test-dir <构建目录> -R 'rootd-(front-|adapter-bus)'`。使用模拟数据验证冷启动判定、切换控制器、限频、配对库格式与异常恢复，在隔离 D-Bus 上验证设备连接和服务归属。
+
+**实车冷启动验证（一次）。** 停车且无活动连接时重启前排蓝牙，rootd 识别到 `0x0FB9`，首次恢复即加载原厂 `0x4D41` 和 NVM `0x0009`。从发起冷启动到重新广播约 43 秒。切栈期间观察到 Synergy 文件暂存和恢复，BlueZ 接管后没有再次触发 LGIT 迁移。广播设置出现一次 D-Bus 失败，约 5 秒后自行重试成功，前排 BlueZ 可见 CarPlay 和 iAP2 两项服务。原厂前排搜索开始时列表为空，4 秒后发现一台 iPhone，HCI 上报 2 个结果事件、0 个硬件错误。未发起配对，尚未验证既有配对重连、投屏及整车休眠唤醒。
+
+回归时在 P 挡、零车速且无活动连接下，从冷启动和已有配对两种状态分别验证。等 QtCarBluetooth 稳定后再读版本，保持 iPhone 蓝牙设置页打开，用前排连续搜索两次，核对 HCI 结果、原厂设备列表和 AllPlay 列表。另行验证配对记录保留、iAP2 和投屏，最后复核通话和后排蓝牙。
 
 #### 选择和配对
 
@@ -157,11 +200,13 @@ ALLPLAY_BT_ADAPTER=front ./allplay-rootd --check-bluetooth
 ALLPLAY_BT_ADAPTER=rear  ./allplay-rootd --check-bluetooth
 ```
 
-CN 2026.26.200.11 的 TCU 实车上，前排运行 `stack-synergy tcu`，原厂搜索可用，且保留了与后排同一台 iPhone 的配对记录。BlueZ 只列出后排 `hci0`，上述三次检查依次返回 0、1、0。原厂服务拒绝执行旧脚本临时替换的 `bt-type`，会误入 `stack-lgit`。系统也拒绝了 `btattach` 对 TCU 串口的访问。此配置不适用旧的 `bluez-on` 流程，继续使用后排。
+CN 2026.26.200.11 的 TCU 实车上，前排运行 `stack-synergy tcu`，原厂搜索可用，且保留了与后排同一台 iPhone 的配对记录。切换前 BlueZ 只列出后排 `hci0`，上述三次检查依次返回 0、1、0。旧脚本临时替换 `bt-type` 时被 XPin 拒绝，会误入 `stack-lgit`；直接运行 `btattach` 时访问 TCU 串口被 AppArmor 拒绝。现在由上面的 rootd 步骤完成同样的切换，不再使用旧的 `bluez-on` 流程。
+
+2026-12-24 在 200.11 TCU 实车按等价的手动步骤验证了切换：XPin exception 导入成功，只把上述四个 helper profile 设为 complain 后，`bt-type` 返回 `bluez-tcu`，`sv restart btd` 出现 `hci1`，地址与原厂前排 `adapterAddress` 一致，`ALLPLAY_BT_ADAPTER=front --check-bluetooth` 返回 `hci1 (front, BR/EDR)`；`auto` 仍选择正在连接的后排 `hci0`。设置页重新配对、iAP2 和无线投屏仍需在启动新 rootd 后验证。
 
 1. 先只读核对两个 `btd` 进程的启动参数、`/var/run/btd/bt-front` 和 `/var/run/btd-rear/bt-rear`。比较两侧原厂地址与 BlueZ 控制器地址。仅有后排匹配时，检查日志中是否出现 `native front Bluetooth address has no matching BlueZ Adapter1`。
-2. 确认前排存在匹配的 BlueZ 控制器后，再单独指定前排。核对设置页的前排标识、实际搜索结果、手机确认、iAP2 连接和无线投屏。原厂电话配对成功只能证明普通蓝牙配对可用。
-3. 验证原车通话、后排耳机和原有手机重连。BlueZ 默认配对代理是全局的，需检查另一侧的原厂设备配对是否受到影响。
+2. 在 P 挡、零车速下，用 `ALLPLAY_BT_ADAPTER=front` 启动守护进程并打开 CarPlay 蓝牙。日志应依次出现前排 BlueZ 切换和 `selected hciN (front, BR/EDR)`；再运行 `ALLPLAY_BT_ADAPTER=front ./allplay-rootd --check-bluetooth`，应返回 0 并显示前排 HCI。随后核对设置页的前排标识、实际搜索结果、手机确认、iAP2 连接和无线投屏。原厂电话配对成功只能证明普通蓝牙配对可用。切换后的前排 BlueZ 配对库独立，第一次需要重新配对。
+3. 验证原车通话、后排耳机和原有手机重连。BlueZ 默认配对代理是全局的，需检查另一侧的原厂设备配对是否受到影响。验证结束后重启车机恢复 Synergy；关闭 CarPlay 蓝牙本身不会恢复前排原厂协议栈。
 
 ### 热点
 
