@@ -25,6 +25,7 @@
 #include "rootd_front_store.h"
 #include "rootd_bluetooth.h"
 #include "rootd_iap2.h"
+#include "rootd_receiver_id.h"
 #include "rootd_pairing.h"
 #include "rootd_profile.h"
 #include "rootd_reconnect.h"
@@ -43,8 +44,6 @@
 #include "rootd_phones.h"
 #include <sys/eventfd.h>
 #include <dbus/dbus.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1186,49 +1185,9 @@ static void reply_hotspot_info(void) {
     close(fd);
 }
 
-static bool read_one_line(const char *path, char *out, size_t cap) {
-    if (!cap) return false;
-    out[0] = '\0';
-    FILE *f = fopen(path, "r");
-    if (!f) return false;
-    char *r = fgets(out, (int)cap, f);
-    fclose(f);
-    if (!r) return false;
-    size_t n = strlen(out);
-    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
-                 out[n - 1] == ' ' || out[n - 1] == '\t'))
-        out[--n] = '\0';
-    return n > 0;
-}
-
-// Same public identifier as the receiver. Use the existing OpenSSL API
-// directly so no child process or shell pipeline is needed for the handoff.
-static bool phone_pubkey_hex(char out[65]) {
-    char path[1024];
-    base_path(path, sizeof path, "phone-state/ed25519.pem");
-    FILE *file = fopen(path, "re");
-    if (!file) return false;
-    EVP_PKEY *key = PEM_read_PrivateKey(file, NULL, NULL, "");
-    fclose(file);
-    if (!key) return false;
-    unsigned char raw[32];
-    size_t len = sizeof raw;
-    bool ok = EVP_PKEY_base_id(key) == EVP_PKEY_ED25519 &&
-              EVP_PKEY_get_raw_public_key(key, raw, &len) == 1 && len == sizeof raw;
-    EVP_PKEY_free(key);
-    if (!ok) return false;
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < len; ++i) {
-        out[2*i] = hex[raw[i] >> 4];
-        out[2*i+1] = hex[raw[i] & 15];
-    }
-    out[64] = 0;
-    return true;
-}
-
 static void refresh_iap2_config(void) {
     if (!hotspot.index || (radio.repair & WAKE_AP) || rootd_mfi_missing()) return;
-    char dev[64], pk[65], path[1024];
+    char dev[64], pk[65];
     HotspotInfo info = {0};
     bool ok = false;
     if (!rootd_bluetooth_running() || adapter_live() != 1 ||
@@ -1239,8 +1198,7 @@ static void refresh_iap2_config(void) {
         goto done;
     }
     if (!hotspot_credentials(&info, 5000)) goto done;
-    base_path(path, sizeof path, "phone-state/device_id");
-    if (!read_one_line(path, dev, sizeof dev) || !phone_pubkey_hex(pk)) goto done;
+    if (!rootd_receiver_id(root_base(), dev, pk)) goto done;
     const RootdIap2Config config = {
         .bt_mac = adapter.address, .ip = hotspot.ip, .port = ALLPLAY_AIRPLAY_PORT,
         .ssid = info.ssid, .passphrase = info.password, .identity = rootd_mfi_identity(),
