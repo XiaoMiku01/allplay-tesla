@@ -42,6 +42,14 @@ install(TARGETS AllPlayView LIBRARY DESTINATION "${app_dir}"
 install(FILES "${assets}/app.conf" DESTINATION "${app_dir}")
 install(FILES "${ALLPLAY_ICON_PNG}" DESTINATION "${app_dir}" RENAME allplay.png)
 
+if(ALLPLAY_HOSTED)
+    if(NOT ALLPLAY_QT_VERSION STREQUAL "4.8.7")
+        message(FATAL_ERROR "The 2026.2.11 adapter requires Qt 4.8.7")
+    endif()
+    target_compile_definitions(AllPlayView PRIVATE ALLPLAY_QTCAR_2026_2_11)
+    return()
+endif()
+
 # Native AppBox launcher injection.  These are not part of the normal four
 # executables, but a fresh install needs them for allplay-rootd to register
 # the app after every QtCar start.

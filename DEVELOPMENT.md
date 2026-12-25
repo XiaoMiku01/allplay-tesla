@@ -4,6 +4,21 @@
 
 编译和单元测试都可以在本地完成，不需要连接车辆或手机。
 
+## 2026.2.11 已注册界面
+
+用于已经注册 AllPlayView 且已有 BlueZ 和接收器身份的宿主。该配置只打包运行程序、界面模块、资源及匹配文件，不包含身份文件、系统启动器或注册工具。使用独立的构建目录和空的安装目录，避免混入其他固件的产物。以下命令在 Linux x86-64 构建环境中执行。
+
+```sh
+QT4_INCLUDE=/path/to/qt4 ./scripts/build.sh --native --test --build-dir hosted-2026.2.11 \
+    -DALLPLAY_QTCAR_PROFILE=2026.2.11
+cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/package/allplay-tesla"
+```
+
+- [布局](cmake/2026.2.11/qtcar.layout)中的 `0x900` 是视图对象字节数。保留外部图层、XDamage 刷新和宿主分屏布局，`1180×1020` 是该设备的实测分屏尺寸。先核对 [三个 Build ID](cmake/2026.2.11/qtcar.buildids)，不匹配时停止加载。反射无法验证对象大小或字段偏移。
+- Qt 4 在对象所属线程查找公开的无参布尔槽或可调用方法，然后尝试已声明的可读布尔属性。控制面板使用 `isControlsPanelOpen()` / `controlsPanelOpen`，语音卡片使用 `voiceCardsVisible()` / `voiceCardsVisible`。缺少前者时按图标状态恢复按钮。后者缺失或返回假时继续检查可见子卡片，覆盖退场动画。图标来自 `app.conf`，可选 ADDW 数据缺失时保持未知，更新提示开关取自查看器。
+- `hosted-ui` 检查模块入口、Build ID、缺失符号和后端依赖。构建时追加 `-DALLPLAY_TEST_QTCORE=/path/to/libQtCore.so.4` 可用 Linux Qt 4.8.7 运行 `qtcar-optional`，覆盖方法、属性、假值、错误类型、信号和跨线程访问。该库只用于测试。
+- 更新前备份原程序和模块，保留身份及配对数据。独立验证接收器 `--check`、热点实际信道、客户端关联、7000 端口会话和连续出帧。只有宿主正常加载新模块后才能验收分屏、语音卡片和控制面板回退。出现不兼容时保留原已注册界面，恢复上次可用的服务版本。
+
 ## 构建环境
 
 目标平台为 Linux x86-64，参考固件为 QtCar 2026.26.200.11。

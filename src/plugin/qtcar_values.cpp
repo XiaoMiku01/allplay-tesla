@@ -90,8 +90,10 @@ QVariant readQtCarValue(const char *name, const char **issue) {
         return read<MessageDisplayStateDataValueDataHolder>(value);
     if (value->inherits("AutopilotHandsOnStateDataValue"))
         return read<AutopilotHandsOnStateDataValueDataHolder>(value);
+#ifndef ALLPLAY_QTCAR_2026_2_11
     if (value->inherits("ADDWSystemStatusDataValue"))
         return read<ADDWSystemStatusDataValueDataHolder>(value);
+#endif
     if (value->inherits("DDAWSystemStatusDataValue"))
         return read<DDAWSystemStatusDataValueDataHolder>(value);
     if (issue) *issue = "unsupported_type";

@@ -12,6 +12,10 @@
 #include <QtCore/QSharedPointer>
 #include <QtCore/QSocketNotifier>
 #include <QtCore/QVariant>
+#ifdef ALLPLAY_QTCAR_2026_2_11
+// Include before Xlib defines Bool, which would shadow QVariant::Bool.
+#include "qtcar_optional.h"
+#endif
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include "layout_preferences.h"
@@ -210,7 +214,9 @@ class LayoutController final : public QObject {
         };
         auto info = AppLauncherInfo::makeApp(view, CenterDisplay::Standard);
         if (info.isNull() || !stillCurrent()) return;
+#ifndef ALLPLAY_QTCAR_2026_2_11
         info->setIconFilepath(QString::fromLatin1("/usr/tesla/UI/apps/AllPlayView/allplay.png"));
+#endif
         if (!stillCurrent() || !bar->getLauncherInfo(name).isNull()) return;
         theCenterDisplay->addLauncherToBars(info);
         if (!stillCurrent()) return;
@@ -282,8 +288,15 @@ class LayoutController final : public QObject {
         } else if (updateButtonHidden) {
             updateButtonHidden = false;
             // Mirror the host's current visibility rule, not the old icon.
-            if (icon > 0 && !theCenterDisplay->isControlsPanelOpen() &&
-                !button->isVisible(button)) button->show(true);
+            if (icon <= 0) return;
+#ifdef ALLPLAY_QTCAR_2026_2_11
+            if (qtcar_optional::readBool(center.data(), "isControlsPanelOpen()",
+                                         "controlsPanelOpen").value_or(false)) return;
+            if (!updateButton || nativeView(updateButton) != button) return;
+#else
+            if (theCenterDisplay->isControlsPanelOpen()) return;
+#endif
+            if (!button->isVisible(button)) button->show(true);
         }
     }
 
@@ -295,7 +308,12 @@ class LayoutController final : public QObject {
     }
 
     int updateSource() const {
+#ifdef ALLPLAY_QTCAR_2026_2_11
+        // Only the viewer owns the settings snapshot on this host.
+        return viewerBlocksUpdates() ? ALLPLAY_OTA_VIEWER : ALLPLAY_OTA_UNKNOWN;
+#else
         return update_prompt::switchSource([this] { return viewerBlocksUpdates(); });
+#endif
     }
 
     static bool isScheduler(QObject *popup) {
@@ -598,7 +616,14 @@ class LayoutController final : public QObject {
 
     bool voiceCardShowing() const {
         auto *stack = reinterpret_cast<PrimaryCardContainer *>(cards.data());
+#ifdef ALLPLAY_QTCAR_2026_2_11
+        const auto visible = qtcar_optional::readBool(cards.data(), "voiceCardsVisible()",
+                                                      "voiceCardsVisible");
+        if (!cards || nativeView(cards) != stack) return false;
+        if (visible.value_or(false)) return true;
+#else
         if (stack->voiceCardsVisible()) return true;
+#endif
         // didHide clears the logical flag before the slide-out finishes.
         for (auto *child : cards->children()) {
             if (!isVoiceCard(child)) continue;

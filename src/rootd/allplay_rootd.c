@@ -147,7 +147,11 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+#ifndef ALLPLAY_HOSTED
 static void qtcar_tick(void);
+#else
+static void qtcar_tick(void) {}
+#endif
 static void bt_tick(void);
 static const char *root_base(void);
 static void base_path(char *out, size_t cap, const char *rel);
@@ -450,6 +454,7 @@ static int check_bluetooth(bool check_patch) {
     return result == 0 ? 1 : 3;
 }
 
+#ifndef ALLPLAY_HOSTED
 // ---------------------------------------------------------------------------
 // Front QCA Bluetooth bootstrap
 //
@@ -872,6 +877,7 @@ static bool front_bt_maybe_switch(void) {
     front_bt_switched_at = now_ms();
     return true;
 }
+#endif
 
 static int find_adapter(AllplayAdapter *next, bool *try_front) {
     AdapterRole target = rootd_front_target(&front_guard, required_adapter);
@@ -882,10 +888,12 @@ static bool select_adapter(void) {
     AllplayAdapter next;
     bool try_front;
     int result = find_adapter(&next, &try_front);
+#ifndef ALLPLAY_HOSTED
     // A rear BlueZ controller can coexist with a native-only front stack.
     // Keep the fallback if handover is unavailable. Never switch while off.
     if (bt_state == BT_STARTING && (result == 0 || try_front) && front_bt_maybe_switch())
         result = find_adapter(&next, NULL);
+#endif
     if (result != 1) {
         if (adapter.path[0]) forget_adapter();
         radios.hci = result == 0 ? HCI_MISSING : HCI_UNKNOWN;
@@ -1232,6 +1240,7 @@ static void bt_tick(void) {
     if (next_iap2_refresh && t >= next_iap2_refresh) next_switch_check = 0;
 }
 
+#ifndef ALLPLAY_HOSTED
 // Only checked from the outer loop. bt_tick() can also run in the middle
 // of a hotspot request or resume, where no service work should be started.
 static bool front_receiver_idle(void) {
@@ -1389,6 +1398,7 @@ static void front_guard_tick(void) {
     last_bt_tick = now_ms();
     next_switch_check = 0;
 }
+#endif
 
 static bool sap_toggle(bool enabled) {
     if (rootd_ap_owned()) {
@@ -1624,6 +1634,7 @@ static void base_path(char *out, size_t cap, const char *rel) {
     snprintf(out, cap, "%s/%s", root_base(), rel);
 }
 
+#ifndef ALLPLAY_HOSTED
 static bool copy_file_atomic_mode(const char *src, const char *dst, mode_t mode) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return false;
@@ -1818,6 +1829,7 @@ static bool run_ptrace_call(pid_t pid) {
     }
     return true;
 }
+#endif
 
 static pid_t read_qtcar_pid(void) {
     FILE *f = fopen(QTCAR_PIDFILE, "r");
@@ -1832,6 +1844,7 @@ static pid_t read_qtcar_pid(void) {
     return pid;
 }
 
+#ifndef ALLPLAY_HOSTED
 static bool relax_qtcar_apparmor(pid_t pid) {
     char path[96], label[256] = {0};
     snprintf(path, sizeof path, "/proc/%ld/attr/apparmor/current", (long)pid);
@@ -1891,6 +1904,7 @@ static bool relax_qtcar_apparmor(pid_t pid) {
     logmsg("QtCar AppArmor enforce -> complain (pid=%ld)", (long)pid);
     return true;
 }
+#endif
 
 // No request from the view can change privileges. Check for a leftover
 // legacy profile at the end of a verified handshake or when a peer exits.
@@ -1898,6 +1912,7 @@ static void update_input_peers(const char *receiver, uid_t uid, pid_t rx, bool c
     pid_t qtcar = read_qtcar_pid();
     bool valid = rootd_input_peers_update(ALLPLAY_UI_APP, "/usr/tesla/UI/bin/QtCar",
                                           receiver, uid, qtcar, rx);
+#ifndef ALLPLAY_HOSTED
     rootd_restore_tick(valid ? qtcar : 0, valid ? rx : 0, now_ms(), confirmed);
     // The new restore state machine must first record this (qtcar, receiver)
     // pair; only then switch to the old complain profile while waiting for
@@ -1905,8 +1920,13 @@ static void update_input_peers(const char *receiver, uid_t uid, pid_t rx, bool c
     // load the factory policy immediately and undo the relaxation.
     if (valid && qtcar > 0 && rx > 0 && !rootd_restore_linked())
         relax_qtcar_apparmor(qtcar);
+#else
+    (void)valid;
+    (void)confirmed;
+#endif
 }
 
+#ifndef ALLPLAY_HOSTED
 static long long last_qtcar_tick;
 static pid_t tracked_qtcar_pid;
 static long long tracked_qtcar_since;
@@ -1954,6 +1974,7 @@ static void qtcar_tick(void) {
             logmsg("launcher inject retry %d for pid=%ld", inject_fail_count, (long)pid);
     }
 }
+#endif
 
 static void set_va_block(bool enabled) {
     if (!rootd_domain_set(enabled))
@@ -1982,8 +2003,10 @@ static void apply_switches(void) {
     if (bt >= 0) {
         if (bt && front_guard.fallback) {
             front_guard = (FrontGuard){0};
+#ifndef ALLPLAY_HOSTED
             front_bt_handover_failures = 0;
             front_bt_retry_at = 0;
+#endif
         }
         failed_adapter[0] = 0;
         radio_request(WAKE_BT, bt != 0);
@@ -2091,7 +2114,9 @@ static int serve(void) {
     char receiver_path[1024], view_path[1024];
     base_path(receiver_path, sizeof receiver_path, "bin/carplay-allplay");
     base_path(view_path, sizeof view_path, "bin/carplay-view");
+#ifndef ALLPLAY_HOSTED
     rootd_restore_start();
+#endif
     int wake = rootd_control_start(fd, viewer_uid, receiver_path, view_path, update_input_peers);
     if (wake < 0) {
         logmsg("control reader startup failed");
@@ -2109,7 +2134,9 @@ static int serve(void) {
     chmod(CONTROL_PATH, 0666);  // local clients: root and the tesla carplay-view
     logmsg("ready: %s", CONTROL_PATH);
     rootd_state_open();
+#ifndef ALLPLAY_HOSTED
     front_bt_recover_store();
+#endif
     unlink(PAIRING_PATH);
     withdraw_hotspot();
     forget_adapter();
@@ -2151,16 +2178,20 @@ static int serve(void) {
         bt_tick();
         PairCommand pair;
         bool requested = rootd_control_pair(&pair);
+#ifndef ALLPLAY_HOSTED
         if (!requested && !rootd_discovery_active()) front_guard_tick();
+#endif
         if (requested || rootd_discovery_active()) {
             bool available = bt_state == BT_ADVERTISING && actual_bt == 1 &&
                              !(pending_switches() & 1u) && !(radio.repair & WAKE_BT) &&
                              rootd_iap2_receiver_state() < RX_CONNECTING && rootd_bluetooth_running();
             bool active = rootd_discovery_active();
+#ifndef ALLPLAY_HOSTED
             if (!active && requested && pair.action == PAIR_DISCOVER &&
                 !allplay_native_pairing(&adapter) && front_guard.last == FRONT_FW_MISMATCH &&
                 allplay_same_adapter(&adapter, &front_guard.observed) && front_bt_mounted())
                 available = false;
+#endif
             if (available && requested && pair.action == PAIR_DISCOVER)
                 rootd_reconnect_ready(false);
             rootd_discovery_tick(ensure_bus() ? bus : NULL, available ? &adapter : NULL,
@@ -2195,7 +2226,11 @@ static int serve(void) {
     sync_sharing(NULL);
     rootd_mfi_stop();
     rootd_control_stop();
+#ifndef ALLPLAY_HOSTED
     bool restored = rootd_restore_close();
+#else
+    bool restored = true;
+#endif
     if (!rootd_domain_set(false)) {
         logmsg("va-block shutdown cleanup: %s", strerror(errno));
         restored = false;

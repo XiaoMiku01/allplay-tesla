@@ -23,9 +23,24 @@ pkg_check_modules(XRENDER REQUIRED IMPORTED_TARGET x11 xrender)
 pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb)
 pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
 
-include("${CMAKE_CURRENT_LIST_DIR}/cmake/AppBoxOffsets.cmake")
-install(PROGRAMS "${CMAKE_CURRENT_LIST_DIR}/special/legacy/restart_media.sh" DESTINATION .)
-install(SCRIPT "${CMAKE_CURRENT_LIST_DIR}/cmake/InstallIdentity.cmake")
+set(ALLPLAY_QTCAR_PROFILE "default" CACHE STRING "QtCar host profile")
+set_property(CACHE ALLPLAY_QTCAR_PROFILE PROPERTY STRINGS default 2026.2.11)
+set(ALLPLAY_UI_PROFILE_DIR "${CMAKE_CURRENT_LIST_DIR}/cmake")
+set(ALLPLAY_HOSTED OFF)
+if(ALLPLAY_QTCAR_PROFILE STREQUAL "2026.2.11")
+    # The host supplies the app registration and BlueZ. Only build the
+    # display module and runtime services, without a system launcher.
+    set(ALLPLAY_HOSTED ON)
+    set(ALLPLAY_UI_PROFILE_DIR "${ALLPLAY_UI_PROFILE_DIR}/2026.2.11")
+    install(FILES "${ALLPLAY_UI_PROFILE_DIR}/qtcar.buildids"
+                  "${ALLPLAY_UI_PROFILE_DIR}/qtcar.layout" DESTINATION compatibility/2026.2.11)
+elseif(ALLPLAY_QTCAR_PROFILE STREQUAL "default")
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/AppBoxOffsets.cmake")
+    install(PROGRAMS "${CMAKE_CURRENT_LIST_DIR}/special/legacy/restart_media.sh" DESTINATION .)
+    install(SCRIPT "${CMAKE_CURRENT_LIST_DIR}/cmake/InstallIdentity.cmake")
+else()
+    message(FATAL_ERROR "Unknown ALLPLAY_QTCAR_PROFILE: ${ALLPLAY_QTCAR_PROFILE}")
+endif()
 
 add_subdirectory(core)
 add_subdirectory(src)
