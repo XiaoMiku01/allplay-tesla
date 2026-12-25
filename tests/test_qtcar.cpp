@@ -1,6 +1,9 @@
 // Test QtCar's private Qt 4 ABI in a separate Xvfb application in a disposable
 // container, never part of the plugin. No QtCar process or vehicle services.
+#include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QFile>
+#include <QtCore/QHash>
 #include <QtCore/QPointer>
 #include <QtCore/QRect>
 #include <QtCore/QSharedPointer>
@@ -79,6 +82,49 @@ class PopupView { public: bool isPopupActive(); };
 // normally reads the vehicle's update metadata and contacts its updater.
 class SoftwareUpdatePopup { public: void onUIMarkupViewCreateFinished(); };
 void SoftwareUpdatePopup::onUIMarkupViewCreateFinished() {}
+
+// Exercise the real 200.11 scanner methods without constructing an
+// updater, scheduling anything or registering listeners. These methods
+// use the QObject for logging and the staged metadata hash at +0x38.
+class SoftwareUpdateManager : public QObject {
+    char unused[0x38 - sizeof(QObject)] = {};
+    QHash<QString, QString> metadata;
+public:
+    static SoftwareUpdateManager *instance();
+    void checkForStagedIndicatorFile();
+    void stagedFolderChanged();
+    void startupChecks();
+    void checkForGoStagedIndicatorFile();
+    bool checkNeedToConfirmNewUpdate();
+};
+SoftwareUpdateManager *SoftwareUpdateManager::instance() {
+    static SoftwareUpdateManager fixture;
+    return &fixture;
+}
+// Keep the startup scan, omit the installation and scheduling branches.
+void SoftwareUpdateManager::checkForGoStagedIndicatorFile() {}
+bool SoftwareUpdateManager::checkNeedToConfirmNewUpdate() { return false; }
+
+// Run the original panel-shown callback and its request decision. Only
+// the two child views read by that decision are needed. Count a would-be
+// network request instead of creating a downloader in the fixture.
+struct VersionInfoAndReleaseNotes {
+    char unused[0x890];
+    DisplayView *checking;
+    char padding[0x18];
+    DisplayView *download;
+    int requests = 0, refreshes = 0;
+    void onAboutControlsPanelShown();
+    void requestCurrentServiceFirmware();
+    void updateVersionStatus();
+    void updateMainVersion();
+};
+void VersionInfoAndReleaseNotes::requestCurrentServiceFirmware() {
+    ++requests;
+    checking->show(false);
+}
+void VersionInfoAndReleaseNotes::updateVersionStatus() {}
+void VersionInfoAndReleaseNotes::updateMainVersion() { ++refreshes; }
 
 class ExternalDisplayView : public DisplayView {
 public:
@@ -176,6 +222,7 @@ static void require(bool ok, const char *what) {
 // model. Supply empty Qt objects, not live data or a vehicle connection.
 class EmptyModel {
     std::vector<BoolDataValue *> flags;
+    std::vector<IntDataValue *> numbers;
     std::vector<StringDataValue *> text;
 public:
     EmptyModel() {
@@ -189,13 +236,19 @@ public:
             if (!std::strcmp(key,"GUI_activeAppView") || !std::strcmp(key,"GUI_showKeyboardForApp") ||
                 !std::strcmp(key,"GUI_navVehicleCountry") || !std::strcmp(key,"GUI_seenGames") ||
                 !std::strcmp(key,"GUI_locale") || !std::strcmp(key,"GUI_browserLocale") ||
-                !std::strcmp(key,"GUI_bottomBarFavoriteApps") ||
+                !std::strcmp(key,"GUI_bottomBarFavoriteApps") || !std::strcmp(key,"GUI_softwareUpdateVersion") ||
                 !std::strncmp(key,"GUI_mostRecentlyUsed",20))
                 text.push_back(new(storage) StringDataValue(id, force_int(1), false));
             else if (!std::strcmp(key, "GUI_allReady"))
                 flags.push_back(new(storage) BoolDataValue(id, force_int(1), false, true));
+            else if (!std::strcmp(key, "GUI_softwareUpdateDuration") ||
+                     !std::strcmp(key, "GUI_softwareUpdateProgram"))
+                numbers.push_back(new(storage) IntDataValue(id, force_int(1), false, 0));
             else if (!std::strcmp(key, allplay::UpdatePromptSuppression::key) ||
                      !std::strcmp(key, "GUI_softwareUpdateScheduled") ||
+                     !std::strcmp(key, "GUI_softwareUpdateAutoScheduled") ||
+                     !std::strcmp(key, "GUI_softwareUpdateInProgress") ||
+                     !std::strcmp(key, "GUI_softwareUpdateGatewayInProgress") ||
                      !std::strcmp(key, "GUI_softwareUpdateUndismissable"))
                 flags.push_back(new(storage) BoolDataValue(id, force_int(1), false, false));
             else
@@ -204,6 +257,7 @@ public:
         std::fclose(f);
     }
     ~EmptyModel() {
+        for (auto *v : numbers) v->~IntDataValue();
         for (auto *v : flags) v->~BoolDataValue();
         for (auto *v : text) v->~StringDataValue();
     }
@@ -216,6 +270,30 @@ template<class T> static T *child(void *owner, const char *className) {
 }
 
 static void checkScheduler(DisplayView *center, Display *display, Window source) {
+    Opaque spinner, download;
+    VersionInfoAndReleaseNotes panel{};
+    panel.checking = new(&spinner) DisplayView(center, nullptr);
+    panel.download = new(&download) DisplayView(center, nullptr);
+    panel.checking->show(false);
+    panel.download->show(false);
+    panel.onAboutControlsPanelShown();
+    require(panel.requests == 1 && panel.refreshes == 1, "native automatic version query");
+
+    // A fresh tmpfs belongs only to this disposable test container.
+    auto marker = [](const QString &updater, const QByteArray &data) {
+        QDir spool("/var/spool");
+        require(spool.mkdir(updater) && spool.cd(updater) && spool.mkdir("staged"), "empty spool");
+        QFile file(spool.filePath("staged/test"));
+        require(file.open(QIODevice::WriteOnly) && file.write(data) == data.size(), "test marker");
+        return file.fileName();
+    };
+    auto *manager = SoftwareUpdateManager::instance();
+    auto available = [] { return allplay::readQtCarValue("GUI_softwareUpdateAvailable").toBool(); };
+    auto map = [] { return allplay::readQtCarValue("GUI_mapUpdateAvailable").toBool(); };
+    const auto zen = marker("zen-updater", "map=false\n");
+    const auto gadget = marker("gadget-updater", "map=true\n");
+    manager->checkForStagedIndicatorFile();
+    require(available() && !map(), "native staged software before relay");
     auto *device = reinterpret_cast<DisplayDevice *>(center);
     const QPoint point(1040, 480);
     auto *target = device->viewAtPoint(point);
@@ -239,8 +317,57 @@ static void checkScheduler(DisplayView *center, Display *display, Window source)
     QCoreApplication::processEvents();
     require(!guard || !popup->isPopupActive(), "scheduler released native popup stack");
     require(device->viewAtPoint(point) == target, "scheduler restored touch target");
+    require(!available() && map(), "hidden software continues to the staged map");
+    require(QFile::exists(zen) && QFile::exists(gadget), "preserved markers");
+    require(QFile::remove(gadget), "remove fixture map");
+    manager->startupChecks();
+    require(!available() && !map(), "automatic startup scan in first spool");
+    require(QFile::rename(zen, gadget), "move fixture to second spool");
+    manager->stagedFolderChanged();
+    require(!available() && !map(), "automatic staged scan in second spool");
+    panel.onAboutControlsPanelShown();
+    panel.onAboutControlsPanelShown();
+    require(panel.requests == 1 && panel.refreshes == 3 && !panel.checking->isVisible(panel.checking),
+            "skip repeated queries, still refresh installed version");
+    auto waitFor = [](auto ready) {
+        QElapsedTimer wait;
+        wait.start();
+        while (!ready() && wait.elapsed() < 1200) {
+            usleep(10000);
+            QCoreApplication::processEvents();
+        }
+        return ready();
+    };
     XDeleteProperty(display, root, atom);
     XSync(display, False);
+    require(waitFor(available) && !map(), "native staged software restored when relay stops");
+    panel.onAboutControlsPanelShown();
+    require(panel.requests == 2 && panel.refreshes == 4, "native version query restored");
+
+    // Replace the update during suppression. A stale relay must restore
+    // the new file's type, not the cached software flag.
+    report[2] = allplay_boot_seconds();
+    XChangeProperty(display, root, atom, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char *>(report), 3);
+    XSync(display, False);
+    require(waitFor([&] { return !available(); }), "filter enabled again");
+    QFile replacement(gadget);
+    require(replacement.open(QIODevice::WriteOnly) && replacement.write("map=true\n") == 9,
+            "replace hidden software with map");
+    replacement.close();
+    report[2] -= 3;
+    XChangeProperty(display, root, atom, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char *>(report), 3);
+    XSync(display, False);
+    require(waitFor(map) && !available(), "expired relay rescanned current marker");
+    panel.onAboutControlsPanelShown();
+    require(panel.requests == 3 && panel.refreshes == 5, "expired relay restores automatic query");
+    panel.download->~DisplayView();
+    panel.checking->~DisplayView();
+    XDeleteProperty(display, root, atom);
+    XSync(display, False);
+    std::fputs("PASS software page automatic version query filtered and restored\n", stderr);
+    std::fputs("PASS startup and folder-change scans filtered, map preserved and native scan restored\n", stderr);
     std::fputs("PASS update scheduler hidden before layout returns and dismissed afterwards\n", stderr);
 }
 

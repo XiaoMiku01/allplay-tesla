@@ -4,6 +4,9 @@
 
 namespace allplay::update_prompt {
 constexpr char scheduled[] = "GUI_softwareUpdateScheduled";
+constexpr char autoScheduled[] = "GUI_softwareUpdateAutoScheduled";
+constexpr char installing[] = "GUI_softwareUpdateInProgress";
+constexpr char gatewayInstalling[] = "GUI_softwareUpdateGatewayInProgress";
 constexpr char mandatory[] = "GUI_softwareUpdateUndismissable";
 constexpr char statusIcon[] = "SCHEDULE_statusIcon";
 constexpr char available[] = "GUI_softwareUpdateAvailable";
@@ -28,6 +31,17 @@ template<class Viewer> int switchSource(Viewer viewer) {
 struct Suppression {
     bool prompt, status;
 };
+
+// checkForStagedIndicatorFile uses the result for each spool separately.
+// Zero continues the search, including a map in the second spool.
+constexpr int stagedResult(int result) {
+    return result == 1 ? 0 : result;
+}
+
+template<class Read> bool filterStaged(Suppression suppress, Read flag) {
+    return suppress.prompt && flag(autoScheduled) == 0 &&
+           flag(installing) == 0 && flag(gatewayInstalling) == 0;
+}
 
 template<class Read> Suppression suppression(int source, int icon, int required, Read flag) {
     if ((source != ALLPLAY_OTA_ROOTD && source != ALLPLAY_OTA_VIEWER) || required == 1)

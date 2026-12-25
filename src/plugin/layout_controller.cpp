@@ -4,6 +4,7 @@
 #include "vehicle_link.h"
 #include "layout_policy.h"
 #include "driver_alerts.h"
+#include "staged_update.h"
 #include "update_prompt.h"
 #include <QtCore/QBasicTimer>
 #include <QtCore/QCoreApplication>
@@ -119,6 +120,7 @@ class LayoutController final : public QObject {
     QPointer<QObject> camera;
     QList<QPointer<QObject>> blockers;
     UpdatePromptSuppression updateSuppression;
+    StagedUpdateFilter stagedUpdate;
     QPointer<QObject> updatePrompt, hiddenPrompt, updateButton;
     bool updateButtonHidden = false;
     bool inspectPopups = false;
@@ -406,8 +408,13 @@ class LayoutController final : public QObject {
         }
         const int required = updateFlag(update_prompt::mandatory);
         const auto suppress = update_prompt::suppression(source, icon, required, updateFlag);
-        // QtCar checks this flag before creating the automatic reminder.
         QPointer<QObject> guard(this);
+#ifndef ALLPLAY_QTCAR_2026_2_11
+        // A rescan can reset the reminder flag. Apply its policy afterwards.
+        stagedUpdate.sync(update_prompt::filterStaged(suppress, updateFlag));
+        if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+#endif
+        // QtCar checks this flag before creating the automatic reminder.
         updateSuppression.sync(suppress.prompt);
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
         syncUpdateButton(icon, suppress.status);
@@ -464,6 +471,10 @@ class LayoutController final : public QObject {
         }
         for (const char *key : {UpdatePromptSuppression::key, update_prompt::scheduled,
                                 update_prompt::mandatory, update_prompt::available,
+#ifndef ALLPLAY_QTCAR_2026_2_11
+                                update_prompt::autoScheduled, update_prompt::installing,
+                                update_prompt::gatewayInstalling,
+#endif
                                 update_prompt::mapUpdate, update_prompt::gameUpdate}) {
             auto *value = findQtCarValue(key);
             if (value && value->inherits("BoolDataValue"))
@@ -1013,16 +1024,20 @@ class LayoutController final : public QObject {
         }
     }
 public:
-    LayoutController(AppWindow *app, DisplayView *content)
+    LayoutController(AppWindow *app, DisplayView *content, std::uintptr_t guiBase)
         : QObject(reinterpret_cast<QObject *>(content)),
           window(reinterpret_cast<QObject *>(app)),
           contentObject(reinterpret_cast<QObject *>(content)), contentView(content),
+          stagedUpdate(guiBase),
           inputs(installQtCarInputs(contentObject)) {
         clock.start();
         startTimer(100);
         refreshSoon();
     }
     ~LayoutController() override {
+#ifndef ALLPLAY_QTCAR_2026_2_11
+        stagedUpdate.sync(false);
+#endif
         if (!QCoreApplication::closingDown()) {
             updateSuppression.sync(false);
             if (hiddenPrompt) {
@@ -1045,6 +1060,6 @@ public:
 };
 } // namespace
 
-void installAllPlayLayout(AppWindow *window, DisplayView *content) {
-    new LayoutController(window, content);
+void installAllPlayLayout(AppWindow *window, DisplayView *content, std::uintptr_t guiBase) {
+    new LayoutController(window, content, guiBase);
 }

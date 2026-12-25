@@ -327,19 +327,27 @@ BCM4359 验收时，`iw dev allplayap0 station dump` 可能为空。用 `wl -i a
 
 更新包已下载时，车机仍可自行弹出安装预约窗口。[AllPlayView](src/plugin/layout_controller.cpp) 绑定中控屏后通过 X11 的 `_ALLPLAY_OTA_V1` 读取 [carplay-view](src/view/carplay_view.c) 转发到 [rootd 状态快照](src/rootd/rootd_state.c) 的开关状态，无需连接手机或保持 AllPlay 在前台。固件的 QtCar AppArmor profile 不允许插件读取 `/run/allplay-rootd.state`，所以插件只使用这条回退通道，不再直接读取快照，避免定时探测触发 AppArmor DENIED 审计。显示进程每 400 毫秒重新读取快照，只在确认 `va_block` 为 1 时提供带时间戳的开启状态。插件核对窗口是否仍持有触摸选择权，并忽略超过 2 秒的时间戳；未收到状态或状态过期时按未知处理，不屏蔽弹窗。只有该转发确认开启，且 QtCar 确认未预约、允许关闭时才屏蔽弹窗。这个通道只影响界面，不向后台发送开关命令。
 
-在 CN 2026.26.200.11 上，`SoftwareUpdateManager::checkNeedToConfirmNewUpdate()` 在驻车自动提醒前检查 `GUI_suppressSoftwareUpdatePopup`。插件通过原厂布尔值接口设置此标记，监听标记重置及预约、强制状态变化，并在现有 Qt 定时器中约每 250 毫秒复核开关。关闭开关或卸载视图时只还原本视图改动过的标记。不会改写更新可用状态、安装计划或自动更新偏好。
+在 CN 2026.26.200.11 上，`SoftwareUpdateManager::checkForStagedIndicatorFile()` 返回 `void`。[普通更新过滤](src/plugin/staged_update.cpp) 作用于它两次调用的 `checkSentinelFileName(std::string)`。保留原厂解析，只把返回值 `1` 转为 `0`。这样 `zen-updater` 的普通更新被隐藏后，QtCar 仍会继续检查 `gadget-updater`。地图更新 `2` 和其他返回值保持原样。插件不修改安装包、标志文件、安装计划或自动更新偏好。
+
+过滤仅在开关有效、允许关闭、未手动或自动预约、软件和网关均未处于安装过程中时启用。插件绑定前已有更新时，开启过滤会触发一次原厂重扫。过滤过普通更新后，关闭开关、转发过期、保护条件变化或正常卸载视图时先撤销过滤，再按当前文件重扫。QtCar 据此更新 `GUI_softwareUpdateAvailable` 和 `GUI_mapUpdateAvailable`。软件设置页和 `CenterDisplayServiceDataPublisher` 发布的更新状态也会受影响。
+
+打开「控制 → 软件」时，`VersionInfoAndReleaseNotes::onAboutControlsPanelShown()` 会自动判断是否请求 `check_for_firmware_update`。过滤开启时，`shouldRequestCurrentServiceFirmare()`（固件原拼写）返回 `false`，跳过请求和检查动画，照常刷新本机版本号。关闭后再次打开页面时走原厂判断。插件不改上次检查时间，也不伪造服务器响应。固件在收到 200 或 304 响应后记录时间。已有有效时间时，需要超过 24 小时并满足其他条件才会在打开页面时再请求。
+
+中控上电及定时回调触发的 `startupChecks()` 和目录变化触发的 `stagedFolderChanged()` 都通过上述扫描读取本地更新。`automaticallyScheduleOTA()` 处理安装预约。独立运行的 `zen-updater`、`gadget-updater` 及服务器投放不经过软件页判断，不能据此保证后台停止下载。
+
+插件只在加载时核验过的 200.11 GUI 上切换这两处函数绑定。原始地址不符或无法写入时，对应检查独立回退到原厂逻辑。开关状态未知时两者都恢复。2026.2.11 不编译此过滤器。`SoftwareUpdateManager::checkNeedToConfirmNewUpdate()` 在驻车自动提醒前检查 `GUI_suppressSoftwareUpdatePopup`。原厂扫描可能清除此标记，插件在重扫后同步它，并在现有 Qt 定时器中约每 250 毫秒复核开关。关闭或卸载时只还原本视图设置的提醒标记。
 
 切入 P 挡时，`SoftwareUpdateManager::gearChanged()` 还可能直接打开预约窗。`popupWillShow` 在基类构造期间发出，此时只订阅名称和可见性变化。原厂模板 `SoftwareUpdateSchedulerPopup` 创建子控件后、首次布局前会将实例命名为 `SoftwareUpdateScheduler`。插件在 `viewNameChanged` 中同步检查活动弹窗的类型是否恰为 `SoftwareUpdatePopup`，并确认存在 `InstallNowButton`、`ScheduleButton` 和 `dismiss()` 槽。符合屏蔽条件就立即调用 `show(false)`，重复显示时也会复查。安装倒计时、失败提示和自动预约提醒使用其他类型。
 
 原厂在模板构造返回后才连接关闭回调。插件用高优先级 Qt 事件在下一轮复核开关、强制状态和预约状态，再调用原生 `dismiss()` 释放弹窗和触摸焦点。条件改变或原厂拒绝关闭时恢复可见性。插件绑定时按实例名和模板名补查已有窗口。其他固件若缺少信号或延后创建按钮，仍会在事件循环中复查，但可能赶不上首帧。
 
-顶栏的 `ScheduleStatusBarItem` 用同一个 `ButtonView` 显示闹钟和下载箭头。插件优先在当前顶栏的 `StatusBarNearLayout` 按名称定位直属按钮，也能按 `StatusIcon` 绑定的 `SCHEDULE_statusIcon` 数据源查找。图标 1、2 分别为未预约和已预约的闹钟。若强制状态暂时未知，只有 `GUI_softwareUpdateAvailable` 明确为真才隐藏闹钟，仍保留弹窗。图标 3、4 为下载和等待 Wi-Fi，仅在更新可关闭且地图和游戏更新标志均为假时隐藏。强制更新、预约管理界面、安装倒计时及控制面板内的更新入口保持原样。
+顶栏的 `ScheduleStatusBarItem` 用同一个 `ButtonView` 显示闹钟和下载箭头。插件优先在当前顶栏的 `StatusBarNearLayout` 按名称定位直属按钮，也能按 `StatusIcon` 绑定的 `SCHEDULE_statusIcon` 数据源查找。图标 1、2 分别为未预约和已预约的闹钟。若强制状态暂时未知，只有 `GUI_softwareUpdateAvailable` 明确为真才隐藏闹钟，仍保留弹窗。图标 3、4 为下载和等待 Wi-Fi，仅在更新可关闭且地图和游戏更新标志均为假时隐藏。强制更新、预约管理界面和安装倒计时保持原样。
 
 升级时一起替换 `carplay-view` 和 `libAllPlayView.so`，确认车机界面已加载新插件。查看 `/tmp/allplay-tesla/supervisor.log` 中的 `[AllPlayOTA]`。显示进程启动时记录 `viewer ready`，插件回报变化时记录开关来源、图标编号、强制状态、按钮可见性和弹窗屏蔽决策。插件现在只接受显示进程转发的 `source=viewer`，`button=missing` 表示未找到目标按钮。隔离验证时保留顶栏的两层容器，让显示进程读取模拟状态，确认转发可用时能隐藏和恢复按钮，并确认插件进程没有读取 `/run/allplay-rootd.state`。
 
 监听图标索引和按钮本身的可见性变化，使用 `QPointer` 跟踪按钮重建。解除屏蔽或卸载插件时，仅对自己隐藏的按钮按原厂规则恢复显示，要求当前图标索引大于零且控制面板未打开。隔离验证时在原厂 `StatusBarView` 注册 `ScheduleStatusBarItem`，切换更新状态和屏蔽开关，用 `DisplayDevice::viewAtPoint` 检查按钮中心的触摸命中。还需验证更新结束后解除屏蔽不会留下空白按钮。
 
-运行 `ctest --test-dir build/tests -R '^(update-prompt|rootd-(state|domain|control)|allplay-layout|plugin-entry)$' --output-on-failure` 检查开关和识别条件。`tests/test_allplay_native.sh --qtcar` 用隔离模型检查原厂标记的设置与还原。测试加载原厂预约窗模板，跳过读取车辆更新信息的完成回调，在处理任何 Qt 事件前检查首次布局和再次显示时窗口均不可见，再检查原厂弹窗已退出且触摸命中恢复。实车验收时，在有待安装更新且未预约的车辆上对比开关前后多次驻车的表现。开启时应无弹窗闪现，关闭后可再次手动打开。无需点击安装或预约。
+运行 `ctest --test-dir build/tests -R '^(update-prompt|rootd-(state|domain|control)|allplay-layout|plugin-entry)$' --output-on-failure` 检查开关和识别条件。`tests/test_allplay_native.sh --qtcar` 在容器独立的 `/var/spool` 内存盘创建两份测试标志，用 200.11 原厂启动检查和目录变化回调验证两个目录中的普通更新、地图回退、关闭开关及转发过期后的重扫。软件页测试调用原厂页面显示回调，用计数器代替网络请求，检查反复打开页面、关闭开关和转发过期时的行为。测试还加载原厂预约窗模板，跳过读取车辆更新信息的完成回调，在处理任何 Qt 事件前检查首次布局和再次显示时窗口均不可见，再检查原厂弹窗已退出且触摸命中恢复。
 
 ### 防火墙
 

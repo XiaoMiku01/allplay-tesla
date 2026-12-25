@@ -1,6 +1,7 @@
 #include "update_prompt.h"
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 
 namespace {
 auto suppression(int icon, int scheduled = 0, int mandatory = 0, int map = 0, int game = 0,
@@ -21,6 +22,25 @@ bool allowed(int scheduled = 0, int mandatory = 0, bool viewer = true) {
 } // namespace
 
 int main() {
+    using allplay::update_prompt::stagedResult;
+    static_assert(stagedResult(1) == 0);
+    static_assert(stagedResult(0) == 0 && stagedResult(2) == 2);
+    static_assert(stagedResult(-1) == -1 && stagedResult(3) == 3);
+    using allplay::update_prompt::filterStaged;
+    auto clear = [](const char *) { return 0; };
+    const auto ordinary = suppression(1, 0, 0, 0, 0, 1, true);
+    assert(filterStaged(ordinary, clear));
+    assert(!filterStaged(suppression(1), clear));
+    assert(!filterStaged(suppression(2, 1, 0, 0, 0, 1, true), clear));
+    assert(!filterStaged(suppression(1, 0, 1, 0, 0, 1, true), clear));
+    for (auto *key : {"GUI_softwareUpdateAutoScheduled", "GUI_softwareUpdateInProgress",
+                      "GUI_softwareUpdateGatewayInProgress"}) {
+        for (int state : {-1, 1})
+            assert(!filterStaged(ordinary, [=](const char *flag) {
+                return std::strcmp(flag, key) ? 0 : state;
+            }));
+    }
+
     using allplay::update_prompt::matches;
     using allplay::update_prompt::switchSource;
     assert(matches("SoftwareUpdatePopup"));

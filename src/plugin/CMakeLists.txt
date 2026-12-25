@@ -24,6 +24,8 @@ target_include_directories(AllPlayView SYSTEM PRIVATE "${QT4_INCLUDE}" "${QT4_IN
 target_compile_definitions(AllPlayView PRIVATE ALLPLAY_QTCAR_NATIVE DEVICES_VIEW_ONLY)
 if(ALLPLAY_QTCAR_2026_2_11)
     target_compile_definitions(AllPlayView PRIVATE ALLPLAY_QTCAR_2026_2_11)
+else()
+    target_sources(AllPlayView PRIVATE staged_update.cpp)
 endif()
 target_compile_options(AllPlayView PRIVATE -Wall -Wextra -Wpedantic)
 target_link_options(AllPlayView PRIVATE -Wl,-z,relro,-z,now)
