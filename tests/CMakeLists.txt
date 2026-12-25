@@ -18,8 +18,7 @@ function(allplay_test name)
 endfunction()
 
 allplay_test(allplay-layout test_layout.cpp)
-allplay_test(update-prompt test_update_prompt.cpp "${rootd}/rootd_state.c")
-target_compile_definitions(test-update-prompt PRIVATE DEVICES_VIEW_ONLY ROOTD_STATE_TEST=1)
+allplay_test(update-prompt test_update_prompt.cpp)
 add_test(NAME install-identity COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_install_identity.py"
     "${CMAKE_COMMAND}")
 allplay_test(view-stats test_view_stats.c)

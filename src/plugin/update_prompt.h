@@ -1,6 +1,5 @@
 #pragma once
 #include "layout_protocol.h"
-#include "rootd_state.h"
 #include <cstring>
 
 namespace allplay::update_prompt {
@@ -23,11 +22,6 @@ inline bool freshViewer(const unsigned long *report, unsigned long owner, unsign
 }
 
 template<class Viewer> int switchSource(Viewer viewer) {
-    RootdState state;
-    if (rootd_state_read(nullptr, &state)) {
-        if (state.va_block < 0) return ALLPLAY_OTA_UNKNOWN;
-        return state.va_block ? ALLPLAY_OTA_ROOTD : ALLPLAY_OTA_OFF;
-    }
     return viewer() ? ALLPLAY_OTA_VIEWER : ALLPLAY_OTA_UNKNOWN;
 }
 
