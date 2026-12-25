@@ -429,6 +429,18 @@ BCM4359 验收时，`iw dev allplayap0 station dump` 可能为空。用 `wl -i a
 
 `tests/test_allplay_native.sh --qtcar` 在容器独立的 `/var/spool` 内存盘创建两份测试标志，用 200.11 原厂启动检查和目录变化回调验证两个目录中的普通更新、地图回退、关闭开关及转发过期后的重扫。软件页测试调用原厂页面显示回调，用计数器代替网络请求，检查反复打开页面、关闭开关和转发过期时的行为。测试还加载原厂预约窗模板，跳过读取车辆更新信息的完成回调，在处理任何 Qt 事件前检查首次布局和再次显示时窗口均不可见，再检查原厂弹窗已退出且触摸命中恢复。
 
+### 解除服务模式地理围栏
+
+2026.26.200.11 的 `VehicleUtils::isServiceModeAllowedOutsideGeofence()` 在 CN 区域返回 `false`，会拦住服务模式入口。它由两个共享库导出：`libQtCarGUI.so.1.0.0` 的符号 VA 是 `0x3cf00d0`，`libQtCarVAPI.so.1.0.0` 是 `0x73e8d0`；2026.2.11 对应为 `0x38aef40` 和 `0x629fc0`。GUI 的两条调用指令都通过同一项 `DT_JMPREL` 的 `R_X86_64_JUMP_SLOT` 绑定该符号，不能按共享库名或函数入口地址去改函数体。动态符号解析后，这个槽可能指向 GUI 或 VAPI 的实现；无论解析选中哪一份，替换槽都会拦截所有调用。VAPI 自身没有调用这个函数的重定位项。
+
+这里沿用 OTA 的符号绑定方法：[qtcar_geofence.cpp](src/plugin/qtcar_geofence.cpp) 在已核验的 QtCarGUI 进程中遍历已加载对象的 `DT_JMPREL`，要求立即绑定、`DT_PLTREL` 为 `DT_RELA`、符号是完整 C++ 名 `_ZN12VehicleUtils35isServiceModeAllowedOutsideGeofenceEv` 且为代码段函数，绑定槽位于 RELRO 区。200.11 的槽 VA 是 `0x533d3e8`，2026.2.11 是 `0x48efd28`，均只用于核对；实现不读函数入口字节、不比较函数大小，也不写死这些地址。运行时再用 `dladdr()` 确认槽当前指向的导出符号名，兼容上述两种实现来源；符号、绑定槽或当前目标不符时不启用 hook。
+
+开启时 [geofence_filter.cpp](src/plugin/geofence_filter.cpp) 用 `mprotect` 临时打开 RELRO 写权限，再用原子比较交换把槽改为插件内始终返回 `true` 的 wrapper；关闭开关或销毁控制器时写回原目标，多个视图共用引用计数。若恢复时无法取得写权限，用 `dlopen(..., RTLD_NOLOAD)` 保留仍被槽引用的插件。该实现不修改可执行代码页，也不依赖 200.11/2026.2.11 的函数布局。启用中途某个槽替换失败时，会把前面已改的槽写回原目标；回滚失败会在日志中标出并在后续轮询重试。关闭时若无法恢复，则保持槽指向已用 `dlopen(..., RTLD_NOLOAD)` 保留的插件 wrapper 并重试，避免留下悬空指针。失败时记录到 stderr，未成功安装期间继续使用原厂检查。
+
+设置页在「高级功能」最后新增「解除服务模式地理围栏」一行，由 `_ALLPLAY_GEOFENCE_V1` 根属性（一个 CARDINAL）保存。读取时只有值为 `1` 才开启，缺失、`0` 或其他值都按关闭处理；属性随查看器关闭保持到本次 X 会话结束，车机重启后恢复关闭。插件在已有的 250 毫秒更新提示轮询里通过 `allplay_read_geofence()` 读取并同步，不读取 rootd 快照，也不新增设置进程命令。打开时日志为 `[AllPlayGeofence] hook enabled, bindings=N`，关闭为 `[AllPlayGeofence] hook disabled`。
+
+离线验证时给各构建配置额外指定 `-DALLPLAY_TEST_QTCAR_VAPI=/path/to/libQtCarVAPI.so.1.0.0`，编译并运行 `test-qtcar-geofence`；它在内存副本上检查 GUI 的 `DT_JMPREL` 绑定、VAPI 没有调用绑定以及绑定槽的开关切换。`test_carplay_view.py` 的自动恢复测试覆盖新开关的 X 属性、重启查看器后的状态恢复、非法属性和延迟控件重叠区域不误触。实车验收时先记录未开启时 CN 服务模式入口被拦截，再打开开关确认能进入，关闭或卸载视图后确认入口恢复受限，并核对 `[AllPlayGeofence]` 相关日志。
+
 ### 防火墙
 
 CarPlay 和 DLNA 的本地通信规则仅添加到当前热点接口对应的专用链中，按实际子网和本机地址限定范围，出站还限定接收器 UID。接口变化、关闭开关或正常退出时，守护进程撤销本进程添加的规则。

@@ -6,6 +6,7 @@
 #include "expand_trace.h"
 #include "driver_alerts.h"
 #include "staged_update.h"
+#include "geofence_filter.h"
 #include "update_prompt.h"
 #include <QtCore/QBasicTimer>
 #include <QtCore/QCoreApplication>
@@ -151,6 +152,7 @@ class LayoutController final : public QObject {
     QList<QPointer<QObject>> blockers;
     UpdatePromptSuppression updateSuppression;
     StagedUpdateFilter stagedUpdate;
+    GeofenceFilter geofence;
     QPointer<QObject> updatePrompt, hiddenPrompt, updateButton;
     bool updateButtonHidden = false;
     bool inspectPopups = false;
@@ -179,7 +181,7 @@ class LayoutController final : public QObject {
     bool applying = false, refreshAfterApply = false;
     Display *d = nullptr;
     Atom request, layout, lastLayout, restoreSettings;
-    Atom otaSwitch, otaStatus, viewerSelection;
+    Atom otaSwitch, otaStatus, geofenceSwitch, viewerSelection;
     unsigned long lastOtaStatus[5] = {~0UL};
     QSize publishedSize;
     unsigned publishedFlags = 0;
@@ -341,6 +343,11 @@ class LayoutController final : public QObject {
                                           allplay_boot_seconds());
     }
 
+    bool geofenceEnabled() const {
+        unsigned long enabled = 0;
+        return allplay_read_cardinals(d, geofenceSwitch, &enabled, 1) && enabled == 1;
+    }
+
     int updateSource() const {
 #ifdef ALLPLAY_QTCAR_2026_2_11
         // Only the viewer owns the settings snapshot on this host.
@@ -446,6 +453,7 @@ class LayoutController final : public QObject {
         // A rescan can reset the reminder flag. Apply its policy afterwards.
         stagedUpdate.sync(update_prompt::filterStaged(suppress, updateFlag, separateAutoSchedule));
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
+        geofence.sync(geofenceEnabled());
         // QtCar checks this flag before creating the automatic reminder.
         updateSuppression.sync(suppress.prompt);
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
@@ -517,6 +525,7 @@ class LayoutController final : public QObject {
         layout = XInternAtom(d, ALLPLAY_LAYOUT_ATOM, False);
         otaSwitch = XInternAtom(d, ALLPLAY_OTA_ATOM, False);
         otaStatus = XInternAtom(d, ALLPLAY_OTA_STATUS_ATOM, False);
+        geofenceSwitch = XInternAtom(d, ALLPLAY_GEOFENCE_ATOM, False);
         viewerSelection = XInternAtom(d, ALLPLAY_TOUCH_ATOM, False);
         lastLayout = XInternAtom(d, ALLPLAY_LAST_LAYOUT_ATOM, False);
         restoreSettings = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
@@ -846,6 +855,7 @@ class LayoutController final : public QObject {
             if (ev.xproperty.atom == restoreSettings) preferencesChanged = true;
             if (ev.xproperty.atom == otaStatus && ev.xproperty.state == PropertyDelete)
                 lastOtaStatus[0] = ~0UL; // Republish for a replacement viewer.
+            if (ev.xproperty.atom == geofenceSwitch) nextUpdateCheck = 0;
             if (ev.xproperty.atom == request && ev.xproperty.state == PropertyNewValue)
                 requestPending = true;
         }
@@ -1121,6 +1131,7 @@ public:
           window(reinterpret_cast<QObject *>(app)),
           contentObject(reinterpret_cast<QObject *>(content)), contentView(content),
           stagedUpdate(guiBase),
+          geofence(guiBase),
           inputs(installQtCarInputs(contentObject)) {
         clock.start();
         layoutTimerId = startTimer(100);
@@ -1128,6 +1139,7 @@ public:
     }
     ~LayoutController() override {
         stagedUpdate.sync(false);
+        geofence.sync(false);
         if (!QCoreApplication::closingDown()) {
             updateSuppression.sync(false);
             if (hiddenPrompt) {
