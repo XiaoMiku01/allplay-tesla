@@ -85,6 +85,9 @@
 static AllplayAdapter adapter;
 static FrontGuard front_guard;
 static FrontPowerGuard front_power;
+#ifndef ALLPLAY_HOSTED
+static FrontPhoneRetry front_phone;
+#endif
 static int bluetooth_log_fd = -1;
 static long long next_bluetooth_log;
 static AdapterRole required_adapter;
@@ -466,7 +469,7 @@ static int check_bluetooth(bool check_patch) {
 //   * for the TCU, put only the helpers that read bt-type or open its serial
 //     port in AppArmor complain mode. The direct UART already has usable
 //     AppArmor profiles, so those must stay in force.
-//   * restart the front btd and its QtCar client
+//   * restart the front btd, keeping the TCU's running QtCar client
 //   * the direct UART's qca2 driver downloads the patch and NVM itself, so
 //     its radio must be power-cycled instead of reusing Synergy's firmware
 //
@@ -703,8 +706,7 @@ static bool front_native_flag_clear(const char *name) {
 }
 
 static bool front_bt_settled(void) {
-    // sv confirms that the supervisor started, before QtCar connects to
-    // btd. Require several consecutive healthy observations after restart.
+    // sv can report success before QtCar connects to btd.
     unsigned stable = 0;
     long long until = now_ms() + 10000;
     while (running && now_ms() < until) {
@@ -780,12 +782,14 @@ static bool front_bt_activate(const char *target) {
         logmsg("front Bluetooth: btd start returned non-zero");
         goto rollback;
     }
-    // Match the legacy switch: allow the new btd and bluetoothd to publish
-    // their D-Bus objects before restarting QtCar's Bluetooth client.
+    // Allow the new btd and bluetoothd to publish their D-Bus objects.
     for (int i = 0; i < 50 && running; ++i) usleep(100000);
     if (!running || !front_bt_wait(now_ms() + 10000)) goto rollback;
-    if (front_bt_service("restart", "qtcar-bluetooth") != 0) {
-        logmsg("front Bluetooth: sv restart qtcar-bluetooth returned non-zero");
+    // On TCU the running client follows btd's owner change and can already
+    // have reconnected. A second client initialization disconnects that phone.
+    const char *verb = !strcmp(target, "bluez-tcu") ? "start" : "restart";
+    if (front_bt_service(verb, "qtcar-bluetooth") != 0) {
+        logmsg("front Bluetooth: sv %s qtcar-bluetooth returned non-zero", verb);
         goto rollback;
     }
     if (!front_bt_settled()) goto rollback;
@@ -1333,6 +1337,17 @@ static void front_guard_tick(void) {
                adapter.index, rootd_patch_label(fw), patch.lmp, patch.patch, patch.expected.patch);
     }
     FrontAction action = rootd_front_sample(&front_guard, &adapter, t, fw, &patch);
+    if (front_phone.id[0] && fw == FRONT_FW_WARM) {
+        // The firmware probe confirmed bluez-tcu. Consume the request before
+        // the call, even if btd refuses it or the phone is already connected.
+        char id[DEVICE_ID_SIZE];
+        if (rootd_front_phone_take(&front_phone, &adapter, now_ms(), id) &&
+            front_repair_allowed() && !rootd_iap2_busy() && !rootd_control_pending()) {
+            bool sent = rootd_adapter_front_reconnect(bus, &adapter, id);
+            logmsg("front Bluetooth: one-time native phone reconnect %s",
+                   sent ? "requested" : "skipped or refused");
+        }
+    }
     if (action == FRONT_WAIT || !front_repair_allowed())
         return;
 
@@ -1347,6 +1362,9 @@ static void front_guard_tick(void) {
         return;
     }
     AllplayAdapter current = adapter;
+    FrontPhoneRetry retry = front_phone;
+    if (action == FRONT_REPAIR && !retry.id[0])
+        rootd_front_phone_arm(&retry, &adapter, rootd_phones_previous(), false, now_ms());
     rootd_reconnect_ready(false);
     bluetooth_disable();
     bt_state = BT_STARTING;
@@ -1365,6 +1383,7 @@ static void front_guard_tick(void) {
         return;
     }
     if (!rootd_front_begin(&front_guard, action, now_ms())) return;
+    front_phone = action == FRONT_REPAIR ? retry : (FrontPhoneRetry){0};
     if (action == FRONT_FALLBACK) {
         // This is a final return to Synergy. Never hand it back to BlueZ
         // until an explicit enable, even if the rear controller disappears.
@@ -2001,6 +2020,11 @@ static void apply_switches(void) {
     if (block >= 0) set_va_block(block != 0);
     int bt = rootd_control_take(true);
     if (bt >= 0) {
+#ifndef ALLPLAY_HOSTED
+        if (!bt) front_phone = (FrontPhoneRetry){0};
+        else if (bt_state == BT_OFF)
+            rootd_front_phone_arm(&front_phone, &adapter, rootd_phones_previous(), true, now_ms());
+#endif
         if (bt && front_guard.fallback) {
             front_guard = (FrontGuard){0};
 #ifndef ALLPLAY_HOSTED
@@ -2179,6 +2203,10 @@ static int serve(void) {
         PairCommand pair;
         bool requested = rootd_control_pair(&pair);
 #ifndef ALLPLAY_HOSTED
+        if (front_phone.id[0] && (requested || rootd_discovery_active() || front_guard.fallback ||
+            now_ms() >= front_phone.expires || radio.repair || !front_receiver_idle() ||
+            (adapter.path[0] && strcmp(adapter.address, front_phone.adapter))))
+            front_phone = (FrontPhoneRetry){0};
         if (!requested && !rootd_discovery_active()) front_guard_tick();
 #endif
         if (requested || rootd_discovery_active()) {

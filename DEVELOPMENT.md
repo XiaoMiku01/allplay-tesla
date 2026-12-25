@@ -249,7 +249,7 @@ allplay-tesla/
 
 1. 写 `/run/allplay/bt-type`，把 `/usr/bin/bt-type` bind mount 到它。先给替换文件添加 XPin exception；若 exception 导入失败或仍被 XPin 拒绝，再临时写 `/sys/kernel/security/xpin/enforce=0`。随后确认 `/usr/bin/bt-type` 确实返回目标分支（`bluez-tcu` 或 `bluez-qca`），不会在脚本仍不可执行时重启 `btd`；旧脚本曾由此误入 `stack-lgit`。再次导入已存在的例外会返回 `EINPROGRESS`，按已放行处理。
 2. TCU 只把 `/usr/bin/btattach`、`/usr/bin/bt-power-tcu`、`/usr/bin/bttcuctl`、`/usr/bin/bt-reset` 的 AppArmor profile 加载为 complain。直连 QCA 使用原厂 `bluez-qca` 对应的 AppArmor profile，实测无需改 complain。不要替换 `btd`、`bluetoothd`、`btd-helper` 或 `obexd` 的 profile：实车确认清空 `btd` profile 后它无法连接系统 D-Bus，日志会出现 `Not connected to DBus`。
-3. 仅在原厂栈为 `qca-tcu` 或 `qca`、对应串口和服务齐全、车载固件目标明确时切换。先确认 P 挡、零车速和原厂前排空闲，停止前排 `btd` 并保护 Synergy 配对库，再启动 BlueZ。直连 QCA 在启动 `btd` 前还要调用 `bt-power cycle`：`bluez-qca` 的 `btattach -P qca2` 会自行重新下载补丁和 NVM，不能复用已加载 Synergy 补丁的控制器。等待 5 秒后检查 `/var/run/btd/bt-front`，再等最多 10 秒。控制器就绪后重启 `qtcar-bluetooth`，让原厂蓝牙客户端重新绑定。若控制器未出现，尝试恢复 Synergy。
+3. 仅在原厂栈为 `qca-tcu` 或 `qca`、对应串口和服务齐全、车载固件目标明确时切换。先确认 P 挡、零车速和原厂前排空闲，停止前排 `btd` 并保护 Synergy 配对库，再启动 BlueZ。直连 QCA 在启动 `btd` 前还要调用 `bt-power cycle`，因为 `bluez-qca` 的 `btattach -P qca2` 会自行重新下载补丁和 NVM，不能复用已加载 Synergy 补丁的控制器。等待 5 秒后检查 `/var/run/btd/bt-front`，再等最多 10 秒。控制器就绪后，TCU 用 `sv start qtcar-bluetooth` 保留已经运行的客户端，直连 QCA 仍重启客户端。若控制器未出现，尝试恢复 Synergy。
 
 TCU 实车上前排为 `hci1`，在 `/sys` 中属于虚拟控制器；直连 QCA 切换后是 UART 控制器，本车为 `hci0`。地址与原厂前排 `adapterAddress` 相同。切换过程中后排 `hci0` 和 `btd-rear` 持续运行。控制器编号可能改变，实际归属以标记文件和地址为准。切换不会写回 rootfs，重启车机后默认恢复 Synergy，rootd 会按需再次切换。仅关闭 CarPlay 蓝牙不会切回 Synergy。前排 BlueZ 使用独立配对库，首次使用可能需要重新配对。
 
@@ -277,13 +277,23 @@ ssh car 'bash -s' < tools/lab/front-bt-status.sh
 
 以下 TCU 二次恢复和回退预算仅用于 `bluez-tcu`。直连 `bluez-qca` 上报补丁状态，掉电恢复由独立的守护逻辑处理，见下文「前排直连 QCA」。
 
-1. 切栈时只识别配对文件的 XML 根标签。Synergy 库在原目录原子改名为 `.allplay-synergy-bt_devices.xml`，保留原 inode 和权限。BlueZ 和 QtCarBluetooth 重启、前排连续稳定约 4 秒后恢复原名。切换失败时回退，rootd 异常退出后下次启动检查遗留暂存。遇到 LGIT、备份、格式异常或文件冲突时暂停切换，不覆盖目标文件。
+1. 切栈时只识别配对文件的 XML 根标签。Synergy 库在原目录原子改名为 `.allplay-synergy-bt_devices.xml`，保留原 inode 和权限。BlueZ 和 QtCarBluetooth 就绪、前排连续稳定约 4 秒后恢复原名。切换失败时回退，rootd 异常退出后下次启动检查遗留暂存。遇到 LGIT、备份、格式异常或文件冲突时暂停切换，不覆盖目标文件。
 2. 前排广播期间，匹配时每 10 秒采样，其他状态每 5 秒采样。对 AllPlay 接管的前排，发现不匹配时暂停新搜索。连续两次读到同一控制器、同一目标和同一组不匹配的版本才考虑恢复。更换控制器或读取失败会中断连续采样。
 3. 仅在 P 挡、车速为零、接收器空闲、没有搜索、通话、媒体或前排设备连接时操作。停止 AllPlay 广播后再次确认。调用原厂蓝牙 sleep 和 wake 流程退出 H4、恢复 Synergy 初始化，再切回前排 BlueZ 读取实际补丁。等待前排重新注册时不提前选后排。期间原车蓝牙可能短暂不可用。
 4. 每轮最多尝试两次，间隔至少 120 秒。连续匹配 60 秒后清零。第二次操作后仍须重新连续确认不匹配，满足同样的停车和空闲条件才将前排交还 Synergy，不再切回前排 BlueZ。切栈本身连续失败两次或第二次恢复时切栈失败，也结束前排重试。原厂恢复无法确认时记录日志并停止操作前排。
 5. 回退后 AllPlay 仅尝试可核实的后排，即使启动时指定了前排。没有可用后排就暂停 CarPlay 蓝牙，热点不受影响。显式重新开启蓝牙或重启 rootd 才解除本轮限制。可按 `front Bluetooth:` 筛选日志。
 
 本地可运行 `ctest --test-dir <构建目录> -R 'rootd-(front-|adapter)'`。测试使用模拟固件头、HCI 响应和隔离 D-Bus，覆盖虚拟 TCU、直连 QCA 和 BCM 的前排优先、后排已有连接、仅原厂前排可见、失败避让、手动指定、陌生补丁、硬件不符、控制器重新注册、重试间隔、第二次成功、耗尽重试和配对库保护。
+
+#### 前排 TCU 恢复已配对手机
+
+在 200.11 上，原厂客户端可以在前排 `btd` 切到 BlueZ 后自行重连。此时重启 `qtcar-bluetooth` 会触发 `currently connected to a device, disconnecting first`，随后 BlueZ 将手机标为 `Blocked=true`。普通 iAP2 重连会跳过这部手机。设置页的蓝牙开关独立于单台手机的阻止状态。已开启的开关在后台重新注册期间保持开启，用户点关仍立即生效，切换结束后跟随实际结果。首次打开界面时若后台正在恢复，仍以当时的快照和启动提示为准。
+
+自动修复前仅记住上次列表中唯一、未阻止且支持 iAP 的手机。对于旧版本遗留的阻止状态，手动将「CarPlay 蓝牙」从关切到开也可以发起一次恢复。单纯重启 rootd 不触发。记录只在内存保留 60 秒，关蓝牙、搜索配对、更换控制器或回退会取消。前排补丁匹配后，核对同一控制器、手机地址、原厂唯一设备 ID、双方配对与信任、BlueZ 绑定和明确阻止状态。前排空闲时只向当前原厂服务请求一次 `connectDevice`，不直接修改 `Blocked`、`Trusted` 或配对记录。原厂拒绝、连接超时或再次阻止均不循环请求。
+
+运行 `ctest -R 'rootd-(adapter-bus|front-guard|reconnect|front-store)' --output-on-failure` 和 Xvfb 下的 `tests/test_carplay_view.py`。远端验证时核对原厂 `btd`、`qtcar-bluetooth` 与 BlueZ 日志，检查 `rootd.log` 中的 `one-time native phone reconnect`。调用成功只说明请求已受理，还需确认 `Blocked=false`、`Connected=true`、`ServicesResolved=true`、端口 7000 已连接和 `supervisor.log` 有可见视频帧。
+
+2026-12-25 在 CN 2026.26.200.11、前排 `hci0`、补丁 `0x4D41` 下，旧配对从已阻止恢复到原厂电话、媒体连接及 CarPlay 显示。配对设备标识和 Synergy 配对文件校验一致。本次未强制触发固件冷启动。部署期间原 QtCar 进程在启动器再次加载时发生一次 SIGSEGV，系统自动重启界面后恢复，原厂蓝牙进程未重启。
 
 #### 前排能打开但搜不到手机的实车记录（CN 2026.26.200.11）
 

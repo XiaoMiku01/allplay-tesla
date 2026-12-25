@@ -138,9 +138,9 @@ static bool sync_switch(SettingsSwitch *s, int actual, unsigned mask, unsigned b
     // The other switch may still be occupying rootd's serial command loop.
     if (!pending && s->wait_until && actual != s->on && (mask || now < s->wait_until))
         return false;
-    // On viewer restart there is no local request. Display the reported
-    // value even if the service is in the middle of a transition.
-    bool keep = pending && (s->wait_until || s->pending);
+    // Bluetooth recovery reports off while it re-registers the controller.
+    // Preserve a known on position until recovery finishes or the user cancels.
+    bool keep = pending && (s->wait_until || s->pending || (bit == 1 && s->on));
     bool on = (keep || actual < 0) ? s->on : actual != 0;
     // A viewer opened during startup shows the reported off position. Keep
     // the startup label across polls unless the user requests off.

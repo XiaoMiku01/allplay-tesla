@@ -554,6 +554,31 @@ def check_wireless_labels(pixmap, bluetooth, hotspot, publish, switches, on, off
     assert progress() == starting
     request_bluetooth(b"on")
     wait_for(lambda: switches() == (on, on))
+    publish("1 1 0", "3 1 3")
+    wait_for(lambda: labels()[0] == front[0] and ink(progress()) == "blank")
+
+    # Firmware recovery withdraws advertising while the controller restarts.
+    # Keep a previously enabled switch on until rootd confirms the outcome.
+    publish("0 1 1", "-1 0 3")
+    wait_for(lambda: progress() == starting)
+    assert switches() == (on, on)
+    publish("0 1 1", "12 2 3")
+    wait_for(lambda: labels()[0] == rear[0])
+    assert switches() == (on, on)
+    publish("1 1 0", "12 2 3")
+    wait_for(lambda: ink(progress()) == "blank")
+    assert switches() == (on, on)
+
+    publish("0 1 1", "-1 0 3")
+    wait_for(lambda: progress() == starting)
+    publish("0 1 0", "-2 0 3")
+    wait_for(lambda: switches() == (off, on) and ink(labels()[0]) == "red")
+
+    # A tap during another recovery still cancels startup.
+    publish("1 1 0", "12 2 3")
+    wait_for(lambda: switches() == (on, on))
+    publish("0 1 1", "12 2 3")
+    wait_for(lambda: progress() == starting)
     request_bluetooth(b"off")
     wait_for(lambda: switches() == (off, on))
     switching = progress()
@@ -1006,7 +1031,7 @@ def check_settings(mode, name, height):
                 wait_for(lambda: switches() == (on, on))
                 # Receiving a fresh Bluetooth value must not roll the
                 # hotspot back while the request is in transit or pending.
-                publish("0 0 1")
+                publish("0 0 0")
                 wait_for(lambda: switches() == (off, on))
                 publish("1 0 2")
                 wait_for(lambda: switches() == (on, on))
