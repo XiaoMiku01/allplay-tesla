@@ -64,6 +64,8 @@ if(ALLPLAY_QTCAR_2026_2_11 AND TARGET AllPlayView)
         add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
             "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>" --full)
     endif()
+endif()
+if(TARGET AllPlayView)
     # Linux QtCore is optional. A header-only target build does not ship it.
     set(ALLPLAY_TEST_QTCORE "" CACHE FILEPATH "Qt 4.8.7 Linux library for the meta-object test")
     if(ALLPLAY_TEST_QTCORE)

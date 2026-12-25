@@ -23,6 +23,80 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 - `hosted-ui` 检查模块入口、Build ID、缺失符号和后端依赖。构建时追加 `-DALLPLAY_TEST_QTCORE=/path/to/libQtCore.so.4` 可用 Linux Qt 4.8.7 运行 `qtcar-optional`，覆盖方法、属性、假值、错误类型、信号和跨线程访问。该库只用于测试。
 - 更新前备份原程序和模块，保留身份及配对数据。独立验证接收器 `--check`、热点实际信道、客户端关联、7000 端口会话和连续出帧。只有宿主正常加载新模块后才能验收分屏、语音卡片和控制面板回退。出现不兼容时保留原已注册界面，恢复上次可用的服务版本。
 
+### 全屏按钮置灰诊断
+
+在 QtCar 的界面日志中筛选 `[AllPlayExpand]`。先核对诊断插件确实已加载，再观察应用进入前台、窗口展开完成后的记录。启动时的 `active=0` 只表示当时未获得前台。界面状态或拦截原因变化时会单独记录，即使宽高和布局位未变。前台持续置灰时每 15 秒重报一次。诊断复用布局策略已有的一次采样，不额外查询车辆数据，不打印原始挡位值、速度或原始告警值。
+
+- `firstBlock` 是 `canExpand()` 按原顺序遇到的第一个拦截条件。`inactive` 表示前台对象不匹配，结合 `otherApp` 区分没有前台对象和另一个应用。`overlay`、`covered`、`appNotAllowed` 分别对应弹层占用、窗口被遮挡和宿主不允许显示。`needsCluster` 和 `fullWidthGear` 是通过右侧窗口检查后的两个条件。`settled` 影响执行展开请求的时间，不参与按钮可用性判断。
+- `candidate` 是此次计算的布局位，`previous` 是上次发布值，`effective` 是本次发布或保留的值。若 `canExpand=1` 但 `button=disabled`，检查 `delivery` 是否在等尺寸变化、尺寸无效，或布局保留了宽屏视频。对照显示进程 `[AllPlayLayer] viewer=layout` 确认实际收到了哪次发布。开启双指触控时常见值为 9（置灰）、11（可以展开）、15（可以收窄）。
+
+#### 2026.2.11 的 currentGear() 兼容性
+
+原先合并为 `firstBlock=canShowRight` 的三条路径现在分别记录。仅当这三项之一拦截时，才追加三个判断结果、`currentGear` 解析路径和 Qt 类型信息。
+
+- `reversing` 表示布局策略内部保留的标志。`update()` 通常先设置它，再计算布局位，所以它可能与 `gearReverse=1` 同时出现。
+- `gearUnknown` 表示本次解析无法识别。若同时看到 `reversing=1 gearUnknown=1`，策略会保留已有标志。应先查本次解析失败的原因，不能只凭 `firstBlock=reversing` 认定标志异常。
+- `gearReverse` 表示本次解析命中对应分支。结合下表区分宿主函数直接返回与枚举映射。
+
+| `currentGear` | 解释 |
+|---|---|
+| `isGearValidFalse` | 宿主对待提交数据的有效性检查未通过，插件在调用 `VAPI_shiftState.variant()` 前返回 `Unknown` |
+| `isGearReverseTrue` | 宿主辅助函数提前返回，未进入枚举转换 |
+| `invalidVariant` | `VAPI_shiftState.variant()` 返回无效的 QVariant |
+| `toIntFailed` | QVariant 有效，但 `toInt(&ok)` 未成功，优先核对 Qt 类型和空值标志 |
+| `unmappedCode` | 已转成整数，但未匹配已有的 1–4 映射。先排除空值和未就绪的占位值 |
+| `mapped` | 按已有枚举表解析成功，仍需独立依据确认该固件的枚举含义 |
+
+`qtTypeId`、`qtType` 和 `qtNull` 分别表示 Qt 元类型编号、类型名和空值标志。提前返回时分别为 `-1`、`notRead` 和 `-1`。解析路径、类型或空值标志变化会立即重记，即使 `firstBlock` 和 `flags` 均未改变。用 `ctest -R '^allplay-layout$' --output-on-failure` 验证模拟输入下的原因切换、标志保留、日志节流和按钮恢复。
+
+**2026.2.11 静态核对结果**
+
+对照 [QtCarGUI 的 Build ID](cmake/2026.2.11/qtcar.buildids)、QtCarVAPI（`88ce43a869be5959ccacdcb2ffaf435c6f428855`）和 QtCarUtils（`9d73c1c7cbec1f6133598cd61f950f82f9dc6561`）。QtCarGUI 和 QtCarVAPI 均导出无参的 `VehicleUtils::isGearValid()`，两份实现引用同一符号 `VAPI_shiftState`。与参考固件 2026.26.200.11 相比，以下判断和提交语义一致。
+
+- `isGearValid()` 检查 `pendingVariant()` 对应的待提交数据。有效标记未置位，或该标记已置位但枚举值为 `0`（Invalid）或 `5`（SNA），都会返回假。仅凭 `isGearValidFalse` 无法区分这三种情况。
+- 用 QtCarVAPI 的 `ShiftStateDataValue::toStringNoLock()` 核对其引用的 `ShiftStateNameMap`，其中 1–4 依次对应 P、R、N、D，与插件现有映射一致。同库的 `PM_shiftState_map` 将 SNA 编为 7，不能用它解释这个函数的比较值。
+- `isGearReverse()` 和 `variant()` 读取已提交数据。提交时宿主将待提交的值和有效标记分别更新到当前数据。两者在提交前可能不同。`qtType=notRead` 只描述插件跳过了 QVariant 转换。
+- 2026.2.11 和参考版的 `commitPendingValidNoLock()` 都会复制有效标记。正常提交清除的是变更标记，待提交有效标记仍保留。没有证据表明更改定时器间隔能解决持续拒绝。
+- 兼容时保留宿主有效性检查。检查失败就沿用 `Unknown`，在下次正常布局刷新时重新判断。不要用可能过期的已提交值或上次成功结果放行全屏。仅在出现 `toIntFailed` 或 `unmappedCode` 时排查转换和枚举映射。
+
+**2026.2.11 的原厂界面和布局通知**
+
+- `TypedDataValue<ShiftStateDataValueDataHolder>::doSetValueNoLock()` 接收 QVariant。无效输入或整数转换失败可进入 `setInvalidNoLock()`。正常变更经 `DataValueManager` 立即处理或排队处理。需要通知时先提交，再由 `ShiftStateDataValue::broadcastChange()` 依次发出通用和类型专用信号。仅凭本地库无法确定上游是否发来了有效数据。
+- `GearLabelsView` 初始化时通过 `dvConnect()` 订阅 `VAPI_shiftState`，首次刷新及后续 `shiftStateChanged()` 读取已提交的有效标记和值，用于绘制标签。`VehicleUtils::gearConnect()` 也通过 `dvConnect()` 连接同一对象。标签能显示不能证明全屏条件已满足。
+- 原厂 `CorianderAppView::fullScreenRequested()` 检查全屏配置，必要时调用 `isCarParked(false, false)`。这个调用在有效标记缺失时也可能返回真，不能代替有效性检查。`updateAvailability()` 设置最大化许可，`shouldBeFullScreen()` 还检查窗口能力。`appIsAllowed()` 只代表应用许可。
+
+**运行时选择布局通知**
+
+- 所有构建配置都在绑定窗口时调用 Qt 4 的 `indexOfSignal()`，逐个尝试连接。窗口、应用许可和挡位通知各自独立，均无需 `ALLPLAY_QTCAR_2026_2_11`。宿主的 Build ID 校验和对象布局仍使用对应构建配置。
+- 窗口优先保留 `appStateChanged(State)`，缺失或连接失败再试 `appVisibleStateChanged(AppVisibleState)`。本地 2026.26.200.11 同时声明这两个信号，2026.2.11 只声明后者。两版都提供 `appIsAllowedChanged(CorianderAppView*)`。启动日志中的 `visibility` 记录选中的签名，`permissionSignal` 表示许可通知是否接通。原来的 `window signals=0` 能解释缺少窗口通知，无法解释持续的 `isGearValidFalse`。
+- 仅当类型及对象地址均与布局读取源相符时，优先订阅 `valueChanged(DataValue*)`，连接失败再试 `ShiftStateDataValueChanged(ShiftStateDataValue*)`。启动日志的 `shiftSignal` 记录选中的签名，`poll` 表示仅靠轮询。通知只触发下一轮 Qt 事件中的合并刷新。首次绑定当轮照常判定，100 毫秒轮询仍保留。
+
+**定位 `shiftSignal=poll`**
+
+绑定时在 `layout controller ready` 后输出一条 `[AllPlayShift]`。从左到右查找第一个失败项。`skipped` 表示未执行，常见于前置检查失败或首选信号已连接。
+
+| 字段 | 含义 |
+|---|---|
+| `shiftLookup` | `registry` 表示管理器查到对象，`symbol` 表示用导出符号找到，`missing` 表示两者都未找到 |
+| `shiftAddress` | `match` / `mismatch` 表示对象是否与插件引用的 `VAPI_shiftState` 相同。地址不同时停止检查，不打印指针 |
+| `shiftType` | 用 `inherits("ShiftStateDataValue")` 判断，结果为 `match` 或 `mismatch`。实际 Qt 类名见 `qtClass` |
+| `shiftConnect` | `connected` 表示已连接，`missing` 表示两种签名均不存在，`rejected` 表示至少一种签名存在但没有连接成功。`generic` 和 `typed` 分别记录两次尝试 |
+
+`shiftProvider` 和 `validityProvider` 通过 `dladdr` 记录插件引用的数据对象与有效性函数所在模块的文件名。2.11 数据对象由 QtCarVAPI 定义，函数可能来自 QtCarGUI 或 QtCarVAPI，两者分属不同库也符合预期。诊断不读取数据值，不额外调用有效性函数。
+
+本地旧插件样本（SHA-256 前缀 `c243b0ea7a7b`）查找对象后丢弃了返回值，订阅路径被优化掉，日志固定为 `poll`。原声明把宿主全局对象描述成仅声明方法的空类，可能导致编译器排除其地址与 QObject 指针相同的分支。现在对宿主对象使用 `ShiftStateDataValue` 前向声明，只在既有 `variant()` 调用处使用方法声明。样本仍直接调用 `isGearValid()` 并测试返回值，订阅失败无法解释持续的 `isGearValidFalse`。
+
+提供测试用 QtCore 库后，各配置均可用 `qtcar-optional` 检查对象缺失、地址和类型不符、签名缺失、连接失败及独立回退。2.11 的 `hosted-ui` 检查优化后的插件仍保留类型专用信号签名。用 `allplay-layout` 检查未知值保持置灰、有效输入恢复及其他限制。签名保留不能证明运行时已连接，连接成功也不能证明有效性检查通过。
+
+### X11 全屏请求和窗口就绪时序
+
+- 插件首次绑定和每次 100 毫秒布局定时器触发时，主动读取根窗口的 `_ALLPLAY_REQUEST_V1`。收到属性通知时仍立即调度处理。其他界面信号触发的刷新在没有请求通知时跳过读取。所有配置共用这条路径，无需判断固件版本。
+- 使用一次 `XGetWindowProperty` 读取并删除有效队列，按写入顺序处理展开和收窄，迟到的通知不会重放同一批请求。首次绑定也按此处理，避免直接删除加载期间已到达的请求。协议没有发送时间，无法从属性区分上个实例遗留的请求。每条命令都要通过当前布局检查。
+- 当应用在前台、窗口仍窄、尚未呈现且 `canExpand()` 已通过，只有窗口动画尚未完成时才记录 `legacyFullRequested`。窗口就绪后重新校验并走正常呈现流程。后续由已有的 `wantWide` 保持全屏意图，实际宽度仍以内容窗口为准。暂存请求不写入上次布局。
+- 收窄、失焦、遮挡、相机、告警、无效挡位或其他全屏条件失效都会取消等待。等待上限沿用布局恢复的 10 秒，从插件收到请求时起算。仅当 AllPlay 位于前台且允许显示时，布局策略才把无法识别的挡位临时按 P 计算；倒车、摄像头、司机警示、遮挡等独立阻止项仍按原顺序先拦截。
+
+查看 `[AllPlayRequest]`，`source=notify` 表示收到了属性通知，`source=poll` 表示主动读取发现队列。`legacyFullRequested=1` 表示等窗口就绪，`present=1` 表示策略发出呈现动作。实际结果需对照 `[AllPlayLayer]`。`allplay-layout` 覆盖提前点击、取消、超时及阻止条件。隔离的 QtCar 测试在绑定前写入展开和收窄，核对无通知时也只按顺序处理一次。
+
 ## 构建环境
 
 目标平台为 Linux x86-64，参考固件为 QtCar 2026.26.200.11。

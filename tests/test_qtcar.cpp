@@ -478,6 +478,16 @@ static void exercise(Window source, const QString &scenario) {
     require(bool(apps.getApp(name)) == bool(source), "missing test source or unintended discovery");
     if (!source) return;
 
+    // Queue a batch before the controller selects PropertyChangeMask. No
+    // notifier can announce it. The first poll must consume both in order.
+    Display *display = X11Utils::display();
+    require(display, "fixture X11 display");
+    const Atom requests = XInternAtom(display, ALLPLAY_REQUEST_ATOM, False);
+    const unsigned long early[] = {ALLPLAY_EXPAND, ALLPLAY_SHRINK};
+    XChangeProperty(display, DefaultRootWindow(display), requests, XA_CARDINAL, 32,
+                    PropModeReplace, reinterpret_cast<const unsigned char *>(early), 2);
+    XSync(display, False);
+
     auto *window = apps.getAppWindow(name, true);
     require(window, "AppWindow");
     auto *content = child<ExternalInteractiveView>(window, "ExternalInteractiveView");
@@ -496,8 +506,7 @@ static void exercise(Window source, const QString &scenario) {
     require(window->size() == QSize(1180,1020) && rect == QRect(0,0,1180,1020)
             && window->contentRect() == rect, "native content geometry");
 
-    Display *display = X11Utils::display();
-    require(display && content->windowMatches(source, display) &&
+    require(content->windowMatches(source, display) &&
             !content->windowMatches(DefaultRootWindow(display), display) &&
             content->findX11Window(0) == source, "AllPlayView source identity");
     content->setExternalWindowHandle(source);

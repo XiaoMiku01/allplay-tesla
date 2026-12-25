@@ -32,6 +32,10 @@ def check(plugin, backend, full=False):
             raise SystemExit(f"{plugin} has an unexpected host import: {line.strip()}")
 
     data = plugin.read_bytes()
+    # This signature is unique to the shift subscription. An optimized
+    # plugin used to discard the lookup result and always report "poll".
+    if b"ShiftStateDataValueChanged(ShiftStateDataValue*)\x00" not in data:
+        raise SystemExit(f"{plugin} lacks the typed shift signal lookup")
     for name in OTA_CHECKS:
         if name.encode() not in data:
             raise SystemExit(f"{plugin} lacks the dynamic OTA lookup for {name}")
