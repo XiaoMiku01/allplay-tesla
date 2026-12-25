@@ -1,6 +1,7 @@
 // Test QtCar's private Qt 4 ABI in a separate Xvfb application in a disposable
 // container, never part of the plugin. No QtCar process or vehicle services.
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QPointer>
 #include <QtCore/QRect>
 #include <QtCore/QSharedPointer>
 #include <QtGui/QApplication>
@@ -10,7 +11,7 @@
 #include "qtcar_window.h"
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
-#include "layout_protocol.h"
+#include "layout_preferences.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,9 +68,18 @@ public:
 class UIMarkupLibrary {
 public:
     class Error;
+    enum ViewInstanceFromTemplateBehavior : int {};
     static UIMarkupLibrary *instance();
     void loadToLibrary(const QString &, Error *);
+    DisplayView *createInstanceFromTemplate(const QString &, const QString &, DisplayView *,
+                                            ViewInstanceFromTemplateBehavior);
 };
+class PopupView { public: bool isPopupActive(); };
+// Keep native template construction and layout. The final notification
+// normally reads the vehicle's update metadata and contacts its updater.
+class SoftwareUpdatePopup { public: void onUIMarkupViewCreateFinished(); };
+void SoftwareUpdatePopup::onUIMarkupViewCreateFinished() {}
+
 class ExternalDisplayView : public DisplayView {
 public:
     bool windowMatches(Window, Display *);
@@ -176,14 +186,17 @@ public:
             void *storage = dlsym(RTLD_DEFAULT, key);
             require(storage, key);
             const QString id = QString("lab/") + key;
-            if (!std::strcmp(key,"GUI_navVehicleCountry") || !std::strcmp(key,"GUI_seenGames") ||
+            if (!std::strcmp(key,"GUI_activeAppView") || !std::strcmp(key,"GUI_showKeyboardForApp") ||
+                !std::strcmp(key,"GUI_navVehicleCountry") || !std::strcmp(key,"GUI_seenGames") ||
                 !std::strcmp(key,"GUI_locale") || !std::strcmp(key,"GUI_browserLocale") ||
                 !std::strcmp(key,"GUI_bottomBarFavoriteApps") ||
                 !std::strncmp(key,"GUI_mostRecentlyUsed",20))
                 text.push_back(new(storage) StringDataValue(id, force_int(1), false));
             else if (!std::strcmp(key, "GUI_allReady"))
                 flags.push_back(new(storage) BoolDataValue(id, force_int(1), false, true));
-            else if (!std::strcmp(key, allplay::UpdatePromptSuppression::key))
+            else if (!std::strcmp(key, allplay::UpdatePromptSuppression::key) ||
+                     !std::strcmp(key, "GUI_softwareUpdateScheduled") ||
+                     !std::strcmp(key, "GUI_softwareUpdateUndismissable"))
                 flags.push_back(new(storage) BoolDataValue(id, force_int(1), false, false));
             else
                 flags.push_back(new(storage) BoolDataValue(id, force_int(1), false));
@@ -200,6 +213,35 @@ template<class T> static T *child(void *owner, const char *className) {
     for (QObject *obj : reinterpret_cast<QObject *>(owner)->children())
         if (obj->inherits(className)) return reinterpret_cast<T *>(obj);
     return nullptr;
+}
+
+static void checkScheduler(DisplayView *center, Display *display, Window source) {
+    auto *device = reinterpret_cast<DisplayDevice *>(center);
+    const QPoint point(1040, 480);
+    auto *target = device->viewAtPoint(point);
+    require(target, "touch target before scheduler");
+    auto *library = UIMarkupLibrary::instance();
+    library->loadToLibrary("../assets/uiml/software_update.uiml", nullptr);
+    const Atom atom = XInternAtom(display, ALLPLAY_OTA_ATOM, False);
+    const Window root = DefaultRootWindow(display);
+    unsigned long report[] = {source, 1, allplay_boot_seconds()};
+    XChangeProperty(display, root, atom, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char *>(report), 3);
+    XSync(display, False);
+    auto *view = library->createInstanceFromTemplate("SoftwareUpdateScheduler",
+        "SoftwareUpdateSchedulerPopup", center, UIMarkupLibrary::ViewInstanceFromTemplateBehavior(1));
+    QPointer<QObject> guard(reinterpret_cast<QObject *>(view));
+    auto *popup = reinterpret_cast<PopupView *>(view);
+    // Do not process events until both assertions have sampled the first frame.
+    require(guard && popup->isPopupActive() && !view->isVisible(view), "scheduler before first paint");
+    view->show(true);
+    require(!view->isVisible(view), "scheduler re-show before first paint");
+    QCoreApplication::processEvents();
+    require(!guard || !popup->isPopupActive(), "scheduler released native popup stack");
+    require(device->viewAtPoint(point) == target, "scheduler restored touch target");
+    XDeleteProperty(display, root, atom);
+    XSync(display, False);
+    std::fputs("PASS update scheduler hidden before layout returns and dismissed afterwards\n", stderr);
 }
 
 static void exercise(Window source, const QString &scenario) {
@@ -486,6 +528,7 @@ static void exercise(Window source, const QString &scenario) {
     touch(7, TouchMove, {1032,654});
     touch(7, TouchUp,   {1032,654});
     std::fputs("native view sent six taps and a two-finger gesture through TouchDevice\n", stderr);
+    if (direct) checkScheduler(root, display, source);
 
     // Finish input before waiting for the real timer. Remove only the icon
     // in one case, keeping the launcher, view and process alive.

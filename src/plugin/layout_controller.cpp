@@ -87,6 +87,11 @@ int integerValue(const char *key) {
     return value.userType() == qMetaTypeId<int>() ? value.toInt() : -1;
 }
 
+int updateFlag(const char *key) {
+    const QVariant value = readQtCarValue(key);
+    return value.userType() == qMetaTypeId<bool>() ? int(value.toBool()) : -1;
+}
+
 Gear currentGear() {
     if (!VehicleUtils::isGearValid()) return Gear::Unknown;
     if (VehicleUtils::isGearReverse()) return Gear::Reverse;
@@ -110,7 +115,7 @@ class LayoutController final : public QObject {
     QPointer<QObject> camera;
     QList<QPointer<QObject>> blockers;
     UpdatePromptSuppression updateSuppression;
-    QPointer<QObject> updatePrompt, updateButton;
+    QPointer<QObject> updatePrompt, hiddenPrompt, updateButton;
     bool updateButtonHidden = false;
     bool inspectPopups = false;
     qint64 nextUpdateCheck = 0;
@@ -289,6 +294,62 @@ class LayoutController final : public QObject {
                                           allplay_boot_seconds());
     }
 
+    int updateSource() const {
+        return update_prompt::switchSource([this] { return viewerBlocksUpdates(); });
+    }
+
+    static bool isScheduler(QObject *popup) {
+        if (!popup || !update_prompt::matches(popup->metaObject()->className())) return false;
+        auto *view = reinterpret_cast<DisplayView *>(popup);
+        return view->getSubViewByUIMarkupName(QString::fromLatin1("InstallNowButton"), true) &&
+               view->getSubViewByUIMarkupName(QString::fromLatin1("ScheduleButton"), true) &&
+               popup->metaObject()->indexOfSlot("dismiss()") >= 0;
+    }
+
+    void watchUpdatePrompt(QObject *popup) {
+        const auto *type = popup->metaObject()->className();
+        if (std::strcmp(type, "PopupView") && !update_prompt::matches(type)) return;
+        const auto direct = Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection);
+        observe(popup, "viewNameChanged(DisplayView*,QString)", 10, direct);
+        observe(popup, "visibleFlagChanged(DisplayView*)", 10, direct);
+        // A reused popup might already have its final name and children.
+        if (update_prompt::matches(type)) hideSchedulerBeforePaint(popup);
+    }
+
+    // popupWillShow runs in the base constructor. UIML assigns the instance
+    // name after creating both buttons, before layout and the first paint.
+    void hideSchedulerBeforePaint(QObject *popup) {
+        if (!d || !window || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay) ||
+            !isScheduler(popup) || (hiddenPrompt && hiddenPrompt != popup)) return;
+        auto *view = reinterpret_cast<DisplayView *>(popup);
+        if (!view->isVisible(view) || !reinterpret_cast<PopupView *>(popup)->isPopupActive() ||
+            !update_prompt::suppression(updateSource(), -1, updateFlag(update_prompt::mandatory),
+                                        updateFlag).prompt) return;
+        updatePrompt = popup;
+        if (hiddenPrompt != popup) {
+            hiddenPrompt = popup;
+            // QtCar registers its dismissal callback after template creation.
+            // Unwind the modal stack on the next turn, ahead of normal redraws.
+            QCoreApplication::postEvent(this, new QEvent(QEvent::User), Qt::HighEventPriority);
+        }
+        view->show(false);
+    }
+
+    void restoreHiddenPrompt() {
+        auto *popup = hiddenPrompt.data();
+        hiddenPrompt = nullptr;
+        if (popup && reinterpret_cast<PopupView *>(popup)->isPopupActive())
+            reinterpret_cast<DisplayView *>(popup)->show(true);
+    }
+
+    void customEvent(QEvent *event) override {
+        if (event->type() == QEvent::User && hiddenPrompt && window && !applying &&
+            !QCoreApplication::closingDown()) {
+            nextUpdateCheck = 0;
+            checkUpdatePrompt();
+        }
+    }
+
     void reportUpdateStatus(int source, int icon, int required, update_prompt::Suppression suppress) {
         unsigned long button = ALLPLAY_OTA_NATIVE;
         if (suppress.status) {
@@ -310,29 +371,23 @@ class LayoutController final : public QObject {
         if (now < nextUpdateCheck || !center ||
             center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
         nextUpdateCheck = now + 250;
-        // popupWillShow can run in PopupView's base constructor. Identify
-        // the scheduler on the next Qt turn, before pruning inactive layers.
-        // Keep it across temporary displacement by another native popup.
-        if (inspectPopups) {
+        // Fallback for hosts without a name signal or with late-created buttons.
+        if (inspectPopups && !hiddenPrompt) {
             inspectPopups = false;
             for (const auto &entry : blockers)
                 if (entry && update_prompt::matches(entry->metaObject()->className()))
                     updatePrompt = entry;
         }
-        const int source = update_prompt::switchSource([this] { return viewerBlocksUpdates(); });
-        const auto flag = [](const char *key) {
-            const QVariant value = readQtCarValue(key);
-            return value.userType() == qMetaTypeId<bool>() ? int(value.toBool()) : -1;
-        };
+        const int source = updateSource();
         int icon = integerValue(update_prompt::statusIcon);
         // Match ScheduleStatusBarItem::getIcon when the host has not yet
         // published its derived index. An explicit no-icon (0) wins.
-        if (icon < 0 && flag(update_prompt::available) == 1) {
-            const int scheduled = flag(update_prompt::scheduled);
+        if (icon < 0 && updateFlag(update_prompt::available) == 1) {
+            const int scheduled = updateFlag(update_prompt::scheduled);
             if (scheduled >= 0) icon = 1 + scheduled;
         }
-        const int required = flag(update_prompt::mandatory);
-        const auto suppress = update_prompt::suppression(source, icon, required, flag);
+        const int required = updateFlag(update_prompt::mandatory);
+        const auto suppress = update_prompt::suppression(source, icon, required, updateFlag);
         // QtCar checks this flag before creating the automatic reminder.
         QPointer<QObject> guard(this);
         updateSuppression.sync(suppress.prompt);
@@ -345,15 +400,26 @@ class LayoutController final : public QObject {
         // A scheduler can already be open or be requested directly.
         auto *popup = updatePrompt.data();
         auto *view = nativeView(updatePrompt);
-        if (!view->parentView() || !reinterpret_cast<PopupView *>(popup)->isPopupActive()) return;
+        if (!view->parentView() || !reinterpret_cast<PopupView *>(popup)->isPopupActive()) {
+            hiddenPrompt = nullptr;
+            return;
+        }
         if (!blockers.contains(popup)) blockers.append(popup);
-        if (!suppress.prompt ||
-            !view->getSubViewByUIMarkupName(QString::fromLatin1("InstallNowButton"), true) ||
-            !view->getSubViewByUIMarkupName(QString::fromLatin1("ScheduleButton"), true) ||
-            popup->metaObject()->indexOfSlot("dismiss()") < 0) return;
+        if (!suppress.prompt || !isScheduler(popup)) {
+            restoreHiddenPrompt();
+            return;
+        }
         updatePrompt = nullptr;
-        if (QMetaObject::invokeMethod(popup, "dismiss", Qt::DirectConnection))
-            std::fputs("AllPlay: dismissed software update scheduler\n", stderr);
+        const bool invoked = QMetaObject::invokeMethod(popup, "dismiss", Qt::DirectConnection);
+        if (!guard) return;
+        // A slot can decline dismissal. Never leave an invisible modal dialog.
+        if (hiddenPrompt == popup && reinterpret_cast<PopupView *>(popup)->isPopupActive()) {
+            QObject::disconnect(popup, nullptr, this, nullptr);
+            restoreHiddenPrompt();
+            return;
+        }
+        if (hiddenPrompt == popup) hiddenPrompt = nullptr;
+        if (invoked) std::fputs("AllPlay: dismissed software update scheduler\n", stderr);
     }
 
     bool bind() {
@@ -370,10 +436,14 @@ class LayoutController final : public QObject {
             return false;
         }
         // An update may already be on screen when AllPlayView loads.
-        auto *existing = reinterpret_cast<QObject *>(theCenterDisplay->getSubViewByUIMarkupName(
-            QString::fromLatin1("SoftwareUpdateSchedulerPopup"), true));
-        if (existing && update_prompt::matches(existing->metaObject()->className()))
-            updatePrompt = existing;
+        for (const char *id : {"SoftwareUpdateScheduler", "SoftwareUpdateSchedulerPopup"}) {
+            auto *existing = reinterpret_cast<QObject *>(theCenterDisplay->getSubViewByUIMarkupName(
+                QString::fromLatin1(id), true));
+            if (existing && update_prompt::matches(existing->metaObject()->className())) {
+                updatePrompt = existing;
+                break;
+            }
+        }
         for (const char *key : {UpdatePromptSuppression::key, update_prompt::scheduled,
                                 update_prompt::mandatory, update_prompt::available,
                                 update_prompt::mapUpdate, update_prompt::gameUpdate}) {
@@ -697,6 +767,7 @@ class LayoutController final : public QObject {
                 inspectPopups = true;
                 nextUpdateCheck = 0;
                 refreshSoon();
+                watchUpdatePrompt(popup);
             }
         } else if (id == 1 && sender() == camera.data()) {
             dismissCamera();
@@ -720,8 +791,10 @@ class LayoutController final : public QObject {
             updateSuppression.flagChanged(sender());
             nextUpdateCheck = 0;
             refreshSoon();
+        } else if (id == 10) {
+            hideSchedulerBeforePaint(sender());
         }
-        return id - 10;
+        return id - 11;
     }
 
     QList<unsigned> takeRequests() {
@@ -922,10 +995,15 @@ public:
           inputs(installQtCarInputs(contentObject)) {
         clock.start();
         startTimer(100);
+        refreshSoon();
     }
     ~LayoutController() override {
         if (!QCoreApplication::closingDown()) {
             updateSuppression.sync(false);
+            if (hiddenPrompt) {
+                QObject::disconnect(hiddenPrompt, nullptr, this, nullptr);
+                restoreHiddenPrompt();
+            }
             if (updateButton && center && center.data() == reinterpret_cast<QObject *>(theCenterDisplay)) {
                 QObject::disconnect(updateButton, nullptr, this, nullptr);
                 syncUpdateButton(integerValue(update_prompt::statusIcon), false);

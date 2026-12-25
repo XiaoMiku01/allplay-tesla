@@ -306,7 +306,9 @@ Spinach 实车的 INPUT 链末尾依次拒绝 UDP、TCP 和其余协议。在这
 
 在 CN 2026.26.200.11 上，`SoftwareUpdateManager::checkNeedToConfirmNewUpdate()` 在驻车自动提醒前检查 `GUI_suppressSoftwareUpdatePopup`。插件通过原厂布尔值接口设置此标记，监听标记重置及预约、强制状态变化，并在现有 Qt 定时器中约每 250 毫秒复核开关。关闭开关或卸载视图时只还原本视图改动过的标记。不会改写更新可用状态、安装计划或自动更新偏好。
 
-绑定时补查 `SoftwareUpdateSchedulerPopup`。新弹窗的 `popupWillShow` 可能在基类构造期间发出，需等下一轮 Qt 事件再判断。对于已经打开或直接唤起的窗口，只对当前活动、类型恰为 `SoftwareUpdatePopup` 且同时包含 `InstallNowButton` 和 `ScheduleButton` 的窗口调用原生 `dismiss()`。此路径可能短暂显示窗口。安装倒计时、失败提示和自动预约提醒使用其他类型。适配其他固件时需复核 `software_update.uiml`、标记类型和关闭槽。
+切入 P 挡时，`SoftwareUpdateManager::gearChanged()` 还可能直接打开预约窗。`popupWillShow` 在基类构造期间发出，此时只订阅名称和可见性变化。原厂模板 `SoftwareUpdateSchedulerPopup` 创建子控件后、首次布局前会将实例命名为 `SoftwareUpdateScheduler`。插件在 `viewNameChanged` 中同步检查活动弹窗的类型是否恰为 `SoftwareUpdatePopup`，并确认存在 `InstallNowButton`、`ScheduleButton` 和 `dismiss()` 槽。符合屏蔽条件就立即调用 `show(false)`，重复显示时也会复查。安装倒计时、失败提示和自动预约提醒使用其他类型。
+
+原厂在模板构造返回后才连接关闭回调。插件用高优先级 Qt 事件在下一轮复核开关、强制状态和预约状态，再调用原生 `dismiss()` 释放弹窗和触摸焦点。条件改变或原厂拒绝关闭时恢复可见性。插件绑定时按实例名和模板名补查已有窗口。其他固件若缺少信号或延后创建按钮，仍会在事件循环中复查，但可能赶不上首帧。
 
 顶栏的 `ScheduleStatusBarItem` 用同一个 `ButtonView` 显示闹钟和下载箭头。插件优先在当前顶栏的 `StatusBarNearLayout` 按名称定位直属按钮，也能按 `StatusIcon` 绑定的 `SCHEDULE_statusIcon` 数据源查找。图标 1、2 分别为未预约和已预约的闹钟。若强制状态暂时未知，只有 `GUI_softwareUpdateAvailable` 明确为真才隐藏闹钟，仍保留弹窗。图标 3、4 为下载和等待 Wi-Fi，仅在更新可关闭且地图和游戏更新标志均为假时隐藏。强制更新、预约管理界面、安装倒计时及控制面板内的更新入口保持原样。
 
@@ -314,7 +316,7 @@ Spinach 实车的 INPUT 链末尾依次拒绝 UDP、TCP 和其余协议。在这
 
 监听图标索引和按钮本身的可见性变化，使用 `QPointer` 跟踪按钮重建。解除屏蔽或卸载插件时，仅对自己隐藏的按钮按原厂规则恢复显示，要求当前图标索引大于零且控制面板未打开。隔离验证时在原厂 `StatusBarView` 注册 `ScheduleStatusBarItem`，切换更新状态和屏蔽开关，用 `DisplayDevice::viewAtPoint` 检查按钮中心的触摸命中。还需验证更新结束后解除屏蔽不会留下空白按钮。
 
-运行 `ctest --test-dir build/tests -R '^(update-prompt|rootd-(state|domain|control)|allplay-layout|plugin-entry)$' --output-on-failure` 检查开关和识别条件。`tests/test_allplay_native.sh --qtcar` 用隔离模型检查原厂标记的设置与还原。实车验收时，在有待安装更新且未预约的车辆上对比开关前后多次驻车的表现。开启时应无自动预约弹窗，关闭后可再次手动打开。无需点击安装或预约。
+运行 `ctest --test-dir build/tests -R '^(update-prompt|rootd-(state|domain|control)|allplay-layout|plugin-entry)$' --output-on-failure` 检查开关和识别条件。`tests/test_allplay_native.sh --qtcar` 用隔离模型检查原厂标记的设置与还原。测试加载原厂预约窗模板，跳过读取车辆更新信息的完成回调，在处理任何 Qt 事件前检查首次布局和再次显示时窗口均不可见，再检查原厂弹窗已退出且触摸命中恢复。实车验收时，在有待安装更新且未预约的车辆上对比开关前后多次驻车的表现。开启时应无弹窗闪现，关闭后可再次手动打开。无需点击安装或预约。
 
 ### 防火墙
 
