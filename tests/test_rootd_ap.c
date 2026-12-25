@@ -26,7 +26,13 @@
 static const char *listing = ACTIVE, *caps = CHANNELS BOTH;
 static const char *expected_phy = "phy78";
 #define AP_INFO "Interface " NAME "\n\tifindex 244\n\ttype AP\n\twiphy 78\n"
+#define WL_CHANNEL(n) "No scan in progress.\ncurrent mac channel\t" n "\ntarget channel\t" n "\n"
 static const char *info_ap = AP_INFO "\tchannel 149 (5745 MHz), width: 20 MHz, center1: 5745 MHz\n";
+static const char *wl_channel = WL_CHANNEL("149");
+static const char *info_after_wl;
+static unsigned wl_queries;
+static bool bcm, lose_alias_on_query;
+static enum { NO_CLEANUP, LINK_DOWN, AP_TYPE } cleanup;
 static HotspotInfo credentials = {"TestAP", "test-pass"};
 static DBusConnection *bus;
 static int tcu, state = 1;
@@ -40,9 +46,11 @@ static unsigned link_checks, profile_starts;
 static bool associated_during_setup;
 static bool alias, filter, profile, dhcp, overlap;
 static char address[20];
-static enum { OK, ADD, ALIAS, MARK, RADIO, IPV6, FILTER, UP, ADDR, PROFILE, DHCP, DEL } fail;
+static enum { OK, ADD, ALIAS, MARK, RADIO, IPV6, FILTER, UP, ADDR, PROFILE, DHCP, DEL,
+              DOWN, RETYPE, REPLACED } fail;
 
 int rootd_wifi_tcu(void) { return tcu; }
+bool bcm4359(void) { return bcm; }
 unsigned __wrap_if_nametoindex(const char *name) {
     assert(!strcmp(name, NAME));
     if (!index_ap) errno = missing_errno;
@@ -62,6 +70,17 @@ bool write_marker(unsigned index) {
 }
 bool clear_marker(void) { assert(!index_ap && !filter); marker = 0; return true; }
 bool local_ipv4_only(void) { assert(marked(marker)); return fail != IPV6; }
+
+int wifi_bcm_channel(char *out, size_t cap) {
+    assert(marked(marker));
+    ++wl_queries;
+    if (!wl_channel) return 1;
+    assert(strlen(wl_channel) < cap);
+    strcpy(out, wl_channel);
+    if (lose_alias_on_query) alias = false;
+    if (info_after_wl) info_ap = info_after_wl;
+    return 0;
+}
 
 int wifi_exec(const char *const a[], char *out, size_t cap) {
     if (out) {
@@ -89,14 +108,23 @@ int wifi_exec(const char *const a[], char *out, size_t cap) {
     } else if (!strcmp(a[0], "phy")) {
         assert(!index_ap && !strcmp(a[1], expected_phy) && !strcmp(a[2], "interface") &&
                !strcmp(a[3], "add") && !strcmp(a[4], NAME) && !strcmp(a[5], "type") &&
-               !strcmp(a[6], "__ap") && !a[7]);
+               !strcmp(a[6], bcm ? "managed" : "__ap") && !a[7]);
         if (fail == ADD) return 1;
         index_ap = 244;
         ++adds;
     } else {
-        assert(!strcmp(a[0], "dev") && !strcmp(a[1], NAME) && !strcmp(a[2], "del") && !a[3]);
+        assert(!strcmp(a[0], "dev") && !strcmp(a[1], NAME));
         assert(index_ap == 244 && !dhcp && !profile);
+        if (!strcmp(a[2], "set")) {
+            assert(cleanup == LINK_DOWN && !strcmp(a[3], "type") && !strcmp(a[4], "__ap") && !a[5]);
+            if (fail == RETYPE) return 1;
+            cleanup = AP_TYPE;
+            return 0;
+        }
+        assert(!strcmp(a[2], "del") && !a[3]);
+        assert(cleanup == (bcm ? AP_TYPE : NO_CLEANUP));
         if (fail == DEL) return 1;
+        cleanup = NO_CLEANUP;
         ++deletes;
         index_ap = 0;
         alias = false;
@@ -119,6 +147,12 @@ int route_exec(const char *const a[], char *out, size_t cap) {
         if (!strcmp(a[4], "alias")) {
             if (fail == ALIAS) return 1;
             alias = true;
+        } else if (!strcmp(a[4], "down")) {
+            assert(bcm && !a[5] && index_ap == 244 && !dhcp && !profile);
+            assert(marked(marker) || fail == ALIAS || fail == MARK);
+            if (fail == DOWN) return 1;
+            cleanup = LINK_DOWN;
+            if (fail == REPLACED) index_ap = 245;
         } else {
             assert(filter && !strcmp(a[4], "up"));
             if (fail == UP) return 1;
@@ -262,6 +296,115 @@ static void check_24ghz(void) {
     clean();
 }
 
+static void check_bcm_channel(void) {
+    Hotspot link = {NAME, "192.168.245.1", 29, 244};
+    uint8_t channel = 0;
+    // An explicit iw channel takes precedence. Invalid reports must not fall back.
+    info_ap = AP_INFO "channel 6 (2437 MHz)\n";
+    assert(rootd_ap_channel(&link, &channel) && channel == 6);
+    const char *bad_info[] = {
+        NULL, AP_INFO "channel 0 (5745 MHz)\n", AP_INFO "channel 149 (5180 MHz)\n",
+        AP_INFO "channel 37 (5185 MHz)\n", AP_INFO "channel 149 (5745garbage\n",
+        AP_INFO "channel 149 (5745 MHz\n", AP_INFO "channel 149 (5745 MHz)bad\n",
+        AP_INFO "channel invalid\n", AP_INFO "channel 149 (5745 MHz)\nchannel 149 (5745 MHz)\n",
+        "Interface wlan0\nifindex 244\ntype AP\n",
+        "Interface " NAME "\nifindex 245\ntype AP\n",
+        "Interface " NAME "\nifindex 244\ntype managed\n",
+    };
+    for (size_t i = 0; i < sizeof bad_info / sizeof *bad_info; ++i) {
+        info_ap = bad_info[i];
+        assert(!rootd_ap_channel(&link, &channel) && channel == 6);
+    }
+    info_ap = AP_INFO;
+    alias = false;
+    assert(!rootd_ap_channel(&link, &channel) && channel == 6);
+    alias = true;
+    assert(!wl_queries);
+    assert(rootd_ap_channel(&link, &channel) && channel == 149 && wl_queries == 1);
+    wl_channel = WL_CHANNEL("6");
+    assert(rootd_ap_channel(&link, &channel) && channel == 6 && wl_queries == 2);
+    const char *bad_wl[] = {
+        NULL, "", "No scan in progress.\n", "current mac channel\t149\n", "target channel\t149\n",
+        "current mac channel\t149\ntarget channel\t153\n",
+        WL_CHANNEL("149") "target channel\t149\n", WL_CHANNEL("149") "current mac channel\t149\n",
+        WL_CHANNEL("0"), WL_CHANNEL("14"), WL_CHANNEL("37"), WL_CHANNEL("166"),
+        WL_CHANNEL("405"), WL_CHANNEL("149x"),
+    };
+    for (size_t i = 0; i < sizeof bad_wl / sizeof *bad_wl; ++i) {
+        wl_channel = bad_wl[i];
+        assert(!rootd_ap_channel(&link, &channel) && channel == 6);
+    }
+    wl_channel = WL_CHANNEL("149");
+    lose_alias_on_query = true;
+    assert(!rootd_ap_channel(&link, &channel) && channel == 6 && !alias);
+    lose_alias_on_query = false;
+    alias = true;
+
+    // The driver can change mode and keep both the alias and the ifindex.
+    const char *changed[] = {
+        "Interface " NAME "\nifindex 244\ntype managed\n",
+        "Interface " NAME "\nifindex 245\ntype AP\n",
+        AP_INFO "channel 36 (5180 MHz)\n",
+    };
+    for (size_t i = 0; i < sizeof changed / sizeof *changed; ++i) {
+        info_ap = AP_INFO;
+        info_after_wl = changed[i];
+        assert(!rootd_ap_channel(&link, &channel) && channel == 6);
+    }
+    info_ap = AP_INFO;
+    info_after_wl = AP_INFO "channel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz\n";
+    assert(rootd_ap_channel(&link, &channel) && channel == 149);
+    info_after_wl = NULL;
+}
+
+static void check_bcm4359(void) {
+    bcm = true;
+    listing = ACTIVE;
+    caps = CHANNELS BOTH;
+    station_link = LINK_149;
+    assert(rootd_ap_start(bus, &credentials));
+    check_bcm_channel();
+    assert(rootd_ap_stop(bus));
+    clean();
+
+    // A managed virtual interface must also be retired on partial setup.
+    const int setup_errors[] = {ALIAS, MARK, PROFILE};
+    for (size_t i = 0; i < sizeof setup_errors / sizeof *setup_errors; ++i) {
+        fail = setup_errors[i];
+        assert(!rootd_ap_start(bus, &credentials));
+        clean();
+    }
+    // Keep the ownership marker and filter until cleanup is confirmed.
+    const int stop_errors[] = {DOWN, RETYPE, REPLACED};
+    for (size_t i = 0; i < sizeof stop_errors / sizeof *stop_errors; ++i) {
+        fail = OK;
+        assert(rootd_ap_start(bus, &credentials));
+        fail = stop_errors[i];
+        assert(!rootd_ap_stop(bus) && rootd_ap_owned() && filter && marker == 244);
+        assert(!dhcp && !profile);
+        if (fail == REPLACED) {
+            assert(index_ap == 245 && cleanup == LINK_DOWN);
+            index_ap = 0; // The replacement disappeared independently.
+            cleanup = NO_CLEANUP;
+            ++deletes;
+        } else {
+            assert(index_ap == 244 && cleanup == (fail == DOWN ? NO_CLEANUP : LINK_DOWN));
+        }
+        fail = OK;
+        assert(rootd_ap_stop(bus));
+        clean();
+    }
+    unsigned recoveries = recovered;
+    index_ap = marker = 244;
+    ++adds;
+    alias = false;
+    assert(!rootd_ap_recover() && cleanup == NO_CLEANUP);
+    alias = true;
+    assert(rootd_ap_recover() && recovered == recoveries + 1);
+    clean();
+    bcm = false;
+}
+
 int main(void) {
     bus = (DBusConnection *)&state;
     for (tcu = 1; tcu >= -1; tcu -= 2) assert(!rootd_ap_start(bus, &credentials));
@@ -318,6 +461,11 @@ int main(void) {
         info_ap = bad[i];
         assert(!rootd_ap_channel(&link, &channel) && channel == 6);
     }
+    // A later hardware probe cannot turn a native AP into a managed one.
+    bcm = true;
+    info_ap = AP_INFO;
+    assert(!rootd_ap_channel(&link, &channel) && !wl_queries);
+    bcm = false;
     info_ap = AP_INFO "channel 149 (5745 MHz)\n";
     ++link.index;
     assert(!rootd_ap_matches(&link));
@@ -364,4 +512,5 @@ int main(void) {
     clean();
     check_associated();
     check_24ghz();
+    check_bcm4359();
 }

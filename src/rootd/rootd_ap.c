@@ -29,6 +29,7 @@ static bool step(bool ok, const char *name) {
 static struct {
     Hotspot link;
     HotspotInfo credentials;
+    bool managed; // Created as a station, then switched to AP by the supplicant.
     bool configured;
 } ap;
 
@@ -229,6 +230,20 @@ static bool choose_ip(char ip[16]) {
 }
 
 #ifndef ROOTD_AP_TEST
+static bool bcm4359(void) {
+    struct stat st;
+    if (stat("/sys/module/bcmdhd", &st) || !S_ISDIR(st.st_mode)) return false;
+    FILE *f = fopen("/var/lib/wifi-bt-module-name", "re");
+    if (!f) return false;
+    static const char model[] = "BCM4359";
+    char data[sizeof model + 1];
+    size_t n = fread(data, 1, sizeof data, f);
+    bool ok = !ferror(f) && (n == sizeof model - 1 || (n == sizeof model && data[n - 1] == '\n')) &&
+              !memcmp(data, model, sizeof model - 1);
+    fclose(f);
+    return ok;
+}
+
 static bool radio_matches(const char *phy, const char *station) {
     const char *names[] = {station, ROOTD_AP_NAME};
     char mac[2][20];
@@ -292,6 +307,7 @@ static bool local_ipv4_only(void) {
     return ok;
 }
 #else
+extern bool bcm4359(void);
 extern bool radio_matches(const char *phy, const char *station);
 extern bool marked(unsigned index);
 extern int read_marker(unsigned *index);
@@ -300,10 +316,27 @@ extern bool clear_marker(void);
 extern bool local_ipv4_only(void);
 #endif
 
-static bool remove_link(unsigned index) {
+// Only a failed alias assignment on a just-created link can lack the alias.
+// In that case also verify the original radio and a MAC distinct from the STA.
+static bool same_link(unsigned index, const RootdApPlan *fresh) {
+    if (!fresh) return marked(index);
+    return index && radio_matches(fresh->phy, fresh->station) && if_nametoindex(ROOTD_AP_NAME) == index;
+}
+
+static bool remove_link(unsigned index, bool managed, const RootdApPlan *fresh) {
     if (!if_nametoindex(ROOTD_AP_NAME)) return step(errno == ENXIO || errno == ENODEV, "remove-lookup");
-    if (!step(marked(index), "remove-ownership")) return false;
-    return step(!wifi_exec((const char *[]){"dev", ROOTD_AP_NAME, "del", NULL}, NULL, 0), "remove-link");
+    if (!step(same_link(index, fresh), "remove-ownership")) return false;
+    // bcmdhd rejects deletion of the virtual link in managed mode after
+    // RemoveNetwork. Change only our downed link, rechecking after each call.
+    if (managed &&
+        (!step(!route_exec((const char *[]){"link","set","dev",ROOTD_AP_NAME,"down",NULL}, NULL, 0),
+               "remove-down") ||
+         !step(same_link(index, fresh), "remove-down-ownership") ||
+         !step(!wifi_exec((const char *[]){"dev", ROOTD_AP_NAME, "set", "type", "__ap", NULL}, NULL, 0),
+               "remove-type") ||
+         !step(same_link(index, fresh), "remove-type-ownership"))) return false;
+    if (!wifi_exec((const char *[]){"dev", ROOTD_AP_NAME, "del", NULL}, NULL, 0)) return true;
+    return step(!if_nametoindex(ROOTD_AP_NAME) && (errno == ENXIO || errno == ENODEV), "remove-link");
 }
 
 bool rootd_ap_recover(void) {
@@ -311,7 +344,7 @@ bool rootd_ap_recover(void) {
     unsigned index;
     int found = read_marker(&index);
     if (found != 1) return found == 0;
-    if (!remove_link(index) || !rootd_ap_filter_recover()) return false;
+    if (!remove_link(index, bcm4359(), NULL) || !rootd_ap_filter_recover()) return false;
     return clear_marker();
 }
 
@@ -323,8 +356,44 @@ bool rootd_ap_matches(const Hotspot *link) {
     return ap.configured && hotspot_equal(link, &ap.link);
 }
 
-bool rootd_ap_channel(const Hotspot *link, uint8_t *out) {
-    if (!out || !rootd_ap_matches(link) || !marked(link->index)) return false;
+static bool valid_primary_channel(unsigned channel) {
+    return (channel >= 1 && channel <= 13) ||
+           (channel >= 36 && channel <= 64 && channel % 4 == 0) ||
+           (channel >= 100 && channel <= 144 && channel % 4 == 0) ||
+           (channel >= 149 && channel <= 165 && channel % 4 == 1);
+}
+
+// On BCM4359 iw can omit the channel even when the AP is up. Query the
+// running AP itself, never the station or the originally requested frequency.
+static bool bcm_primary_channel(unsigned *out) {
+    char text[256], *save;
+    if (wifi_bcm_channel(text, sizeof text)) return false;
+    unsigned current = 0, target = 0;
+    for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (!strcmp(line, "No scan in progress.")) continue;
+        const char *v;
+        unsigned *field;
+        if (!strncmp(line, "current mac channel", 19)) {
+            v = line + 19;
+            field = &current;
+        } else if (!strncmp(line, "target channel", 14)) {
+            v = line + 14;
+            field = &target;
+        } else return false;
+        if (*field || (*v != ' ' && *v != '\t')) return false;
+        v += strspn(v, " \t");
+        size_t digits = strspn(v, "0123456789");
+        if (!digits || digits > 3 || v[digits] || v[0] == '0') return false;
+        *field = (unsigned)strtoul(v, NULL, 10);
+    }
+    if (current != target || !valid_primary_channel(current)) return false;
+    *out = current;
+    return true;
+}
+
+// Zero is reserved for a verified AP with no channel line at all.
+static bool iw_ap_channel(unsigned expected_index, unsigned *out) {
+    if (!marked(expected_index)) return false;
     char info[4096];
     if (wifi_exec((const char *[]){"dev", ROOTD_AP_NAME, "info", NULL}, info, sizeof info))
         return false;
@@ -341,14 +410,31 @@ bool rootd_ap_channel(const Hotspot *link, uint8_t *out) {
         } else if (!strncmp(line, "type ", 5)) {
             if (strcmp(line, "type AP")) return false;
             master = true;
-        } else if (!strncmp(line, "channel ", 8)) {
-            if (channel || sscanf(line, "channel %u (%u MHz)", &channel, &mhz) != 2) return false;
+        } else if (!strncmp(line, "channel", 7)) {
+            int end = 0;
+            if (channel || (line[7] != ' ' && line[7] != '\t') ||
+                sscanf(line, "channel %3u (%4u MHz)%n", &channel, &mhz, &end) != 2 || !end ||
+                (line[end] && line[end] != ',') || !valid_primary_channel(channel) ||
+                !channel_matches(channel, mhz)) return false;
         }
     }
     // On a wide channel center1 is not the primary channel. Never advertise
     // the index from a replaced device or an inconsistent channel/frequency.
-    if (!named || !master || index != link->index || !marked(index)) return false;
-    if (!channel_matches(channel, mhz)) return false;
+    if (!named || !master || index != expected_index || !marked(index)) return false;
+    *out = channel;
+    return true;
+}
+
+bool rootd_ap_channel(const Hotspot *link, uint8_t *out) {
+    unsigned channel;
+    if (!out || !rootd_ap_matches(link) || !iw_ap_channel(link->index, &channel)) return false;
+    if (!channel) {
+        // Supplicant can return the link to managed mode while wl is running
+        // without changing its alias or ifindex. Reconfirm the AP before handoff.
+        unsigned confirmed;
+        if (!ap.managed || !bcm_primary_channel(&channel) ||
+            !iw_ap_channel(link->index, &confirmed) || (confirmed && confirmed != channel)) return false;
+    }
     *out = (uint8_t)channel;
     return true;
 }
@@ -371,7 +457,7 @@ bool rootd_ap_stop(DBusConnection *bus) {
     rootd_ap_dhcp_stop();
     if (marked(ap.link.index) && bus && !rootd_ap_supplicant_stop(bus))
         fputs(AP_LOG "could not confirm supplicant profile removal\n", stderr);
-    if (!remove_link(ap.link.index)) return false;
+    if (!remove_link(ap.link.index, ap.managed, NULL)) return false;
     rootd_ap_supplicant_forget();
     if (!step(rootd_ap_filter_stop(), "remove-filter") || !step(clear_marker(), "remove-marker")) return false;
     memset(&ap, 0, sizeof ap);
@@ -387,18 +473,22 @@ static bool start(DBusConnection *bus, const HotspotInfo *info, bool only_24ghz)
     Hotspot link = {.prefix = 29, .ifname = ROOTD_AP_NAME};
     if (!step(plan_radio(&radio, only_24ghz), "radio-plan") || !step(choose_ip(link.ip), "subnet") ||
         !step(station_unchanged(&radio), "station-unchanged")) return false;
-    if (wifi_exec((const char *[]){"phy", radio.phy, "interface", "add", ROOTD_AP_NAME, "type", "__ap", NULL},
-                  NULL, 0)) return step(false, "add-link");
+    // On BCM4359 a link created directly as __ap can fail to start beaconing.
+    // Let the supplicant perform the transition on the dedicated link instead.
+    bool managed = bcm4359();
+    if (wifi_exec((const char *[]){"phy", radio.phy, "interface", "add", ROOTD_AP_NAME, "type",
+                                   managed ? "managed" : "__ap", NULL}, NULL, 0)) return step(false, "add-link");
     link.index = if_nametoindex(ROOTD_AP_NAME);
     if (!step(link.index != 0, "link-index")) return false;
-    if (!step(!route_exec((const char *[]){"link","set","dev",ROOTD_AP_NAME,"alias",AP_ALIAS,NULL}, NULL, 0),
-              "link-alias") || !step(marked(link.index), "link-ownership") ||
+    bool aliased = !route_exec((const char *[]){"link","set","dev",ROOTD_AP_NAME,"alias",AP_ALIAS,NULL}, NULL, 0);
+    if (!step(aliased, "link-alias") || !step(marked(link.index), "link-ownership") ||
         !step(write_marker(link.index), "marker")) {
-        if (if_nametoindex(ROOTD_AP_NAME) == link.index)
-            wifi_exec((const char *[]){"dev", ROOTD_AP_NAME, "del", NULL}, NULL, 0);
+        if (!remove_link(link.index, managed, aliased ? NULL : &radio))
+            fputs(AP_LOG "cleanup incomplete before marker publication\n", stderr);
         return false;
     }
     ap.link = link;
+    ap.managed = managed;
     char cidr[20];
     snprintf(cidr, sizeof cidr, "%s/29", link.ip);
     if (!step(radio_matches(radio.phy, radio.station), "radio-match") ||
