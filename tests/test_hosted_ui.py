@@ -17,6 +17,7 @@ MISSING_APIS = (
     "voiceCardsVisible(",
     "TypedDataValue<ADDWSystemStatusDataValueDataHolder>::variant()",
 )
+OTA_CHECKS = ("checkSentinelFileName", "shouldRequestCurrentServiceFirmare")
 EXCLUDED_BACKEND_STRINGS = (b"ptrace_call", b"allplay_sched4.so", b"apparmor_parser",
                             b"/sys/kernel/security/xpin")
 
@@ -27,10 +28,13 @@ def check(plugin, backend, full=False):
         raise SystemExit(f"{plugin} does not export LoadPlugin")
     for line in symbols.splitlines():
         # GNU nm uses lower-case w/v for weak undefined symbols.
-        if re.match(r"^\s*[Uwv]\s+", line) and any(api in line for api in MISSING_APIS):
-            raise SystemExit(f"{plugin} imports an unavailable host symbol: {line.strip()}")
+        if re.match(r"^\s*[Uwv]\s+", line) and any(api in line for api in MISSING_APIS + OTA_CHECKS):
+            raise SystemExit(f"{plugin} has an unexpected host import: {line.strip()}")
 
     data = plugin.read_bytes()
+    for name in OTA_CHECKS:
+        if name.encode() not in data:
+            raise SystemExit(f"{plugin} lacks the dynamic OTA lookup for {name}")
     for library, build_id in HOST_IDS.items():
         if build_id not in data:
             raise SystemExit(f"{plugin} lacks the 2026.2.11 {library} Build ID")

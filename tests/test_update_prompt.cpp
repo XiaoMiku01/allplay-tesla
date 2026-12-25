@@ -33,12 +33,23 @@ int main() {
     assert(!filterStaged(suppression(1), clear));
     assert(!filterStaged(suppression(2, 1, 0, 0, 0, 1, true), clear));
     assert(!filterStaged(suppression(1, 0, 1, 0, 0, 1, true), clear));
+    const auto legacy = [](const char *flag) {
+        return std::strcmp(flag, "GUI_softwareUpdateAutoScheduled") ? 0 : -1;
+    };
+    assert(!filterStaged(ordinary, legacy));
+    assert(filterStaged(ordinary, legacy, false));
+    for (int state : {-1, 1}) {
+        assert(!filterStaged(suppression(1, state, 0, 0, 0, 1, true), legacy, false));
+        assert(!filterStaged(suppression(1, 0, state, 0, 0, 1, true), legacy, false));
+    }
     for (auto *key : {"GUI_softwareUpdateAutoScheduled", "GUI_softwareUpdateInProgress",
                       "GUI_softwareUpdateGatewayInProgress"}) {
-        for (int state : {-1, 1})
-            assert(!filterStaged(ordinary, [=](const char *flag) {
-                return std::strcmp(flag, key) ? 0 : state;
-            }));
+        for (int state : {-1, 1}) {
+            auto read = [=](const char *flag) { return std::strcmp(flag, key) ? 0 : state; };
+            assert(!filterStaged(ordinary, read));
+            if (std::strcmp(key, "GUI_softwareUpdateAutoScheduled"))
+                assert(!filterStaged(ordinary, read, false));
+        }
     }
 
     using allplay::update_prompt::matches;

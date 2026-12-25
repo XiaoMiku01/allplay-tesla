@@ -409,11 +409,11 @@ class LayoutController final : public QObject {
         const int required = updateFlag(update_prompt::mandatory);
         const auto suppress = update_prompt::suppression(source, icon, required, updateFlag);
         QPointer<QObject> guard(this);
-#ifndef ALLPLAY_QTCAR_2026_2_11
+        // Some hosts report all appointments through Scheduled alone.
+        const bool separateAutoSchedule = suppress.prompt && findQtCarValue(update_prompt::autoScheduled);
         // A rescan can reset the reminder flag. Apply its policy afterwards.
-        stagedUpdate.sync(update_prompt::filterStaged(suppress, updateFlag));
+        stagedUpdate.sync(update_prompt::filterStaged(suppress, updateFlag, separateAutoSchedule));
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
-#endif
         // QtCar checks this flag before creating the automatic reminder.
         updateSuppression.sync(suppress.prompt);
         if (!guard || !center || center.data() != reinterpret_cast<QObject *>(theCenterDisplay)) return;
@@ -471,10 +471,8 @@ class LayoutController final : public QObject {
         }
         for (const char *key : {UpdatePromptSuppression::key, update_prompt::scheduled,
                                 update_prompt::mandatory, update_prompt::available,
-#ifndef ALLPLAY_QTCAR_2026_2_11
                                 update_prompt::autoScheduled, update_prompt::installing,
                                 update_prompt::gatewayInstalling,
-#endif
                                 update_prompt::mapUpdate, update_prompt::gameUpdate}) {
             auto *value = findQtCarValue(key);
             if (value && value->inherits("BoolDataValue"))
@@ -1035,9 +1033,7 @@ public:
         refreshSoon();
     }
     ~LayoutController() override {
-#ifndef ALLPLAY_QTCAR_2026_2_11
         stagedUpdate.sync(false);
-#endif
         if (!QCoreApplication::closingDown()) {
             updateSuppression.sync(false);
             if (hiddenPrompt) {

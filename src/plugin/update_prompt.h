@@ -38,8 +38,8 @@ constexpr int stagedResult(int result) {
     return result == 1 ? 0 : result;
 }
 
-template<class Read> bool filterStaged(Suppression suppress, Read flag) {
-    return suppress.prompt && flag(autoScheduled) == 0 &&
+template<class Read> bool filterStaged(Suppression suppress, Read flag, bool separateAutoSchedule = true) {
+    return suppress.prompt && (!separateAutoSchedule || flag(autoScheduled) == 0) &&
            flag(installing) == 0 && flag(gatewayInstalling) == 0;
 }
 
