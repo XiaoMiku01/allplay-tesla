@@ -49,9 +49,14 @@ if(TARGET AllPlayView AND CMAKE_NM)
     add_test(NAME plugin-entry COMMAND "${CMAKE_NM}" -D --defined-only "$<TARGET_FILE:AllPlayView>")
     set_tests_properties(plugin-entry PROPERTIES PASS_REGULAR_EXPRESSION " T LoadPlugin[\r\n]")
 endif()
-if(ALLPLAY_HOSTED AND TARGET AllPlayView)
-    add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
-        "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>")
+if(ALLPLAY_QTCAR_2026_2_11 AND TARGET AllPlayView)
+    if(ALLPLAY_HOSTED)
+        add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
+            "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>")
+    else()
+        add_test(NAME hosted-ui COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_hosted_ui.py"
+            "$<TARGET_FILE:AllPlayView>" "$<TARGET_FILE:allplay-rootd>" --full)
+    endif()
     # Linux QtCore is optional. A header-only target build does not ship it.
     set(ALLPLAY_TEST_QTCORE "" CACHE FILEPATH "Qt 4.8.7 Linux library for the meta-object test")
     if(ALLPLAY_TEST_QTCORE)

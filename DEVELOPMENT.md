@@ -14,6 +14,10 @@ QT4_INCLUDE=/path/to/qt4 ./scripts/build.sh --native --test --build-dir hosted-2
 cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/package/allplay-tesla"
 ```
 
+需要包含 AppBox 启动器注入的完整包时，改用 `-DALLPLAY_QTCAR_PROFILE=2026.2.11-full`。它使用同一组
+2026.2.11 Build ID、布局和 [AppBox 偏移](cmake/2026.2.11/qtcar.appbox)，启用 2026.2.11 的条件编译，
+并同时安装 `inject/` 与 `restart_media.sh`。宿主已负责应用注册时仍用 `2026.2.11`，该配置不构建注入。
+
 - [布局](cmake/2026.2.11/qtcar.layout)中的 `0x900` 是视图对象字节数。保留外部图层、XDamage 刷新和宿主分屏布局，`1180×1020` 是该设备的实测分屏尺寸。先核对 [三个 Build ID](cmake/2026.2.11/qtcar.buildids)，不匹配时停止加载。反射无法验证对象大小或字段偏移。
 - Qt 4 在对象所属线程查找公开的无参布尔槽或可调用方法，然后尝试已声明的可读布尔属性。控制面板使用 `isControlsPanelOpen()` / `controlsPanelOpen`，语音卡片使用 `voiceCardsVisible()` / `voiceCardsVisible`。缺少前者时按图标状态恢复按钮。后者缺失或返回假时继续检查可见子卡片，覆盖退场动画。图标来自 `app.conf`，可选 ADDW 数据缺失时保持未知，更新提示开关取自查看器。
 - `hosted-ui` 检查模块入口、Build ID、缺失符号和后端依赖。构建时追加 `-DALLPLAY_TEST_QTCORE=/path/to/libQtCore.so.4` 可用 Linux Qt 4.8.7 运行 `qtcar-optional`，覆盖方法、属性、假值、错误类型、信号和跨线程访问。该库只用于测试。
