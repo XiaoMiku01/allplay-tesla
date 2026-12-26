@@ -135,6 +135,64 @@ def root_click(window, x, y, window_x):
         root_pointer(window, kind, x, y, window_x)
 
 
+def check_overlay_updates(win, left, source, rgb):
+    # A final screenshot cannot detect a video-only frame between two draws.
+    # Observe every write to the redirected window, as QtCar can do.
+    try:
+        damage = c.CDLL("libXdamage.so.1")
+    except OSError:
+        print("SKIP: install libxdamage1 to check intermediate window updates")
+        return
+    base, error, major, minor = (c.c_int() for _ in range(4))
+    assert damage.XDamageQueryExtension(display, c.byref(base), c.byref(error))
+    assert damage.XDamageQueryVersion(display, c.byref(major), c.byref(minor))
+
+    def updates():
+        event = XEvent()
+        count = 0
+        x11.XSync(display, False)
+        while x11.XCheckTypedEvent(display, base.value, c.byref(event)):
+            count += 1
+        return count
+
+    # Switch from letterboxed raw video to a direct split frame, then turn
+    # on the HUD. This keeps the timing source stable during measurement.
+    host_message(win, b"_ALLPLAY_FRAME_V1", (source, 0, 1, 0, 0))
+    wait_for(lambda: rgb(40, 721) == rgb(60, 824) == 0xFFFFFF)
+    root_click(win, 55, 824, left)
+    wait_for(lambda: rgb(1030, 124) == 0xC7C9CD)
+    root_click(win, 1030, 106, left)
+    wait_for(lambda: rgb(1030, 124) == 0x21B667)
+    root_click(win, 86, 106, left)
+    wait_for(lambda: rgb(590, 510) == 0x664422 and rgb(1028, 48) < 0x664422)
+    assert rgb(1028, 160) == 0x664422  # No codec row yet.
+    watch = damage.XDamageCreate(display, win, 0)  # XDamageReportRawRectangles
+    try:
+        updates()  # Discard the initial damage for the existing contents.
+        host_message(win, b"_ALLPLAY_FRAME_V1", (source, 1, 1, 1 << 12, 0))
+        wait_for(lambda: rgb(1028, 160) < 0x664422)
+        assert rgb(40, 721) == rgb(60, 824) == 0xFFFFFF
+        count = updates()
+        assert count == 1, f"video with controls triggered {count} window updates"
+        # The producer can reuse its pixmap before the next frame notification.
+        # A timer must use the clean crop, even at a transparent HUD corner.
+        assert pixel(source, 1028, 160) == 0x664422
+        x11.XCreateGC.restype = c.c_void_p
+        gc = c.c_void_p(x11.XCreateGC(display, source, 0, None))
+        x11.XSetForeground(display, gc, 0xFF0000)
+        x11.XFillRectangle(display, source, gc, 894, 14, 272, 164)
+        x11.XFreeGC(display, gc)
+        x11.XSync(display, False)
+        count = wait_for(updates)
+        assert count == 1, f"idle HUD refresh triggered {count} window updates"
+        assert rgb(894, 14) == 0x664422 and rgb(1028, 160) < 0x664422
+        assert pixel(source, 1028, 160) == 0xFF0000
+    finally:
+        damage.XDamageDestroy(display, watch)
+        x11.XSync(display, False)  # Destroy the watch before the viewer exits.
+    print("OK: single window update for a video frame with controls and for an idle HUD refresh")
+
+
 def check_paired_devices(win, pixmap, left, offset, daemon, tmp, publish_switches):
     # The real viewer reads atomic snapshots and talks to a private socket.
     # A bond is identified by both the controller and the phone.
@@ -1454,6 +1512,9 @@ def check_native_layout():
                 check_page(0xFFFFFF, 0xFFFFFF, 0x202124)
                 send_hd(1 << 30, 0x664422)
                 check_page(0x664422, 0, 0xFFFFFF)
+                tag, xid, source = next_event(p).split()
+                assert tag == b"surface" and int(xid) == win
+                check_overlay_updates(win, left, int(source), rgb)
             print("OK: white idle page, settings round trip and normal video contrast")
 
         # A current supervisor delivers all 1020 rows. Distinct first and

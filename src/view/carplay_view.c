@@ -57,7 +57,7 @@ typedef struct {
     Display *d;
     Window win;
     Pixmap frame;
-    Picture source, target;
+    Picture source, target, back;
     XImage *image;
     GC gc;
     Size video, window;
@@ -202,7 +202,20 @@ static void fit_native_axis(XTransform *t, int axis, int src, int dst) {
     t->matrix[axis][2] += (XDoubleToFixed(1) - step + 1) / 2;
 }
 
+static Picture rgb_picture(const View *v, int w, int h) {
+    Display *d = v->d;
+    XRenderPictFormat *fmt = XRenderFindVisualFormat(d, DefaultVisual(d, DefaultScreen(d)));
+    Pixmap pix = XCreatePixmap(d, v->win, w, h, fmt->depth);
+    Picture picture = XRenderCreatePicture(d, pix, fmt, 0, NULL);
+    XFreePixmap(d, pix);
+    return picture;
+}
+
 static void layout(View *v, Size size, bool resize) {
+    if (v->allplay && (!v->back || size.w != v->window.w || size.h != v->window.h)) {
+        if (v->back) XRenderFreePicture(v->d, v->back);
+        v->back = rgb_picture(v, size.w, size.h);
+    }
     v->window = size;
     Rect src = source_area(v);
     Size content = {src.w, src.h};
@@ -245,7 +258,7 @@ static void layout(View *v, Size size, bool resize) {
     update_overlay(v);
     // Keep the old window intact while preparing the overlay and transform.
     if (resize) XResizeWindow(v->d, v->win, size.w, size.h);
-    XClearWindow(v->d, v->win);
+    if (!v->allplay || v->settings.open || v->park.mode) XClearWindow(v->d, v->win);
 }
 
 // Change the exposed margins and the toolbar together, only at a complete
@@ -255,12 +268,25 @@ static void status_page(View *v, bool active) {
     v->settings.status_page = active;
     XSetWindowBackground(v->d, v->win, active ? 0xffffff : 0);
     if (!v->settings.open) update_overlay(v);
-    if (!v->settings.open && !v->park.mode) XClearWindow(v->d, v->win);
+    if (!v->allplay) XClearWindow(v->d, v->win);
 }
 
-static void present_toolbar(View *v) {
+// QtCar can sample the redirected window after any damage notification.
+// Only publish a region once its video, background and overlays are complete.
+static void submit_region(const View *v, int x, int y, int w, int h) {
+    XRenderComposite(v->d, PictOpSrc, v->back, None, v->target, x, y, 0, 0, x, y, w, h);
+}
+
+static void fill_background(const View *v, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    unsigned short level = v->settings.status_page ? 0xffff : 0;
+    XRenderColor color = {level, level, level, 0xffff};
+    XRenderFillRectangle(v->d, PictOpSrc, v->back, &color, x, y, w, h);
+}
+
+static void compose_toolbar(const View *v) {
     const SettingsBar bar = v->settings.bar;
-    XRenderComposite(v->d, PictOpOver, v->overlay, None, v->target,
+    XRenderComposite(v->d, PictOpOver, v->overlay, None, v->back,
                      0, 0, 0, 0, bar.x, bar.y, bar.w, bar.h);
 }
 
@@ -414,20 +440,18 @@ static void present_hud(View *v, bool full) {
     // previous glyphs without reading the VA pixmap while it is being reused.
     const int x = v->window.w - HUD_WIDTH - HUD_MARGIN;
     if (!v->hud.underlay) {
-        XRenderPictFormat *fmt = XRenderFindStandardFormat(v->d, PictStandardRGB24);
-        if (!fmt || !full) return;
-        Pixmap pix = XCreatePixmap(v->d, v->win, HUD_WIDTH, HUD_HEIGHT, fmt->depth);
-        v->hud.underlay = XRenderCreatePicture(v->d, pix, fmt, 0, NULL);
-        XFreePixmap(v->d, pix);
+        if (!full) return;
+        v->hud.underlay = rgb_picture(v, HUD_WIDTH, HUD_HEIGHT);
     }
     if (full)
-        XRenderComposite(v->d, PictOpSrc, v->target, None, v->hud.underlay,
+        XRenderComposite(v->d, PictOpSrc, v->back, None, v->hud.underlay,
                          x, HUD_MARGIN, 0, 0, 0, 0, HUD_WIDTH, HUD_HEIGHT);
     else
-        XRenderComposite(v->d, PictOpSrc, v->hud.underlay, None, v->target,
+        XRenderComposite(v->d, PictOpSrc, v->hud.underlay, None, v->back,
                          0, 0, 0, 0, x, HUD_MARGIN, HUD_WIDTH, HUD_HEIGHT);
-    XRenderComposite(v->d, PictOpOver, v->hud.picture, None, v->target,
+    XRenderComposite(v->d, PictOpOver, v->hud.picture, None, v->back,
                      0, 0, 0, 0, x, HUD_MARGIN, HUD_WIDTH, HUD_HEIGHT);
+    if (!full) submit_region(v, x, HUD_MARGIN, HUD_WIDTH, HUD_HEIGHT);
 }
 
 static bool park_is_visible(const View *v);
@@ -445,19 +469,19 @@ static void present(View *v) {
     if (park_is_visible(v)) { park_present(v); return; }
     if (v->await_remap_frame) return;
     Rect r = v->fit;
-    if (hud_visible(v) && (HUD_MARGIN < r.y || v->window.w - HUD_MARGIN > r.x + r.w))
-        XClearArea(v->d, v->win, v->window.w - HUD_WIDTH - HUD_MARGIN,
-                   HUD_MARGIN, HUD_WIDTH, HUD_HEIGHT, False);
-    const SettingsBar bar = v->settings.bar;
-    // Clear any letterbox area beneath the translucent toolbar before
-    // recompositing. Never clear the shared video pixmap.
-    if (v->allplay && (bar.x < r.x || bar.y < r.y ||
-                       bar.x + bar.w > r.x + r.w || bar.y + bar.h > r.y + r.h))
-        XClearArea(v->d, v->win, bar.x, bar.y, bar.w, bar.h, False);
-    XRenderComposite(v->d, PictOpSrc, v->source, None, v->target,
+    XRenderComposite(v->d, PictOpSrc, v->source, None, v->allplay ? v->back : v->target,
                      0, 0, 0, 0, r.x, r.y, r.w, r.h);
-    if (v->allplay) present_toolbar(v);
-    present_hud(v, true);
+    if (v->allplay) {
+        // Reset only the margins. The video already replaced everything inside r.
+        const int w = v->window.w, h = v->window.h;
+        fill_background(v, 0, 0, w, r.y);
+        fill_background(v, 0, r.y + r.h, w, h - r.y - r.h);
+        fill_background(v, 0, r.y, r.x, r.h);
+        fill_background(v, r.x + r.w, r.y, w - r.x - r.w, r.h);
+        compose_toolbar(v);
+        present_hud(v, true);
+        submit_region(v, 0, 0, w, h);
+    }
     if (v->layer_since && !v->restore_row_at) {
         XFlush(v->d);
         fprintf(stderr, "[AllPlayLayer] viewer=submit xid=%lu size=%dx%d compact=%d "
@@ -699,13 +723,17 @@ static void read_native_layout(View *v, bool initial) {
         // A foreground/permission change is not a video fence. The direct
         // producer could already be writing another area into the pixmap.
         // The toolbar below a letterboxed video can update independently.
-        bool below = old.position == SETTINGS_BELOW;
-        if (!v->settings.open && v->allplay && (!v->direct_video || below))
-            XClearArea(v->d, v->win, old.x, old.y, old.w, old.h, False);
         update_overlay(v);
         if (!v->direct_video || v->settings.open) present(v);
-        else if (below && v->allplay && v->mapped && !v->await_remap_frame)
-            present_toolbar(v);
+        else if (old.position == SETTINGS_BELOW && v->allplay && v->mapped &&
+                 !v->await_remap_frame && !v->park.mode) {
+            // Both strips are centered below the video. Erase the wider one
+            // so dropping a button leaves no old glyphs behind.
+            SettingsBar area = old.w > v->settings.bar.w ? old : v->settings.bar;
+            fill_background(v, area.x, area.y, area.w, area.h);
+            compose_toolbar(v);
+            submit_region(v, area.x, area.y, area.w, area.h);
+        }
     }
 }
 
@@ -861,7 +889,7 @@ static bool settings_touch(View *v, int phase, long x, long y) {
             XFlush(v->d);
         }
         update_overlay(v);
-        if (!v->settings.open) XClearWindow(v->d, v->win);
+        if (!v->settings.open && (v->await_remap_frame || !v->allplay)) XClearWindow(v->d, v->win);
         present(v);
     }
     return true;
@@ -1547,6 +1575,7 @@ int main(int argc, char **argv) {
     XDestroyImage(v.image);
     if (v.hud.picture) XRenderFreePicture(d, v.hud.picture);
     if (v.hud.underlay) XRenderFreePicture(d, v.hud.underlay);
+    if (v.back) XRenderFreePicture(d, v.back);
     if (v.park.frame) XFreePixmap(d, v.park.frame);
     if (v.overlay) XRenderFreePicture(d, v.overlay);
     XRenderFreePicture(d, v.source);

@@ -547,6 +547,18 @@ python3 tests/test_allplay_gpu.py --wide --hevc build/tests/hevc.bin
 ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 ```
 
+### 全屏、设置按钮和调试框同步闪烁
+
+QtCar 通过 XDamage 监听 AllPlay 窗口。旧版逐次把视频、按钮和调试框画到窗口，宿主在第一次更新后取图就会看到三者同时消失。只检查绘制结束后的截图容易漏掉这个中间状态。
+
+[carplay-view](src/view/carplay_view.c) 在 X 服务器上复用一张与窗口同尺寸的 RGB Pixmap，尺寸变化时重建。直显和管道视频都先在这里合成画面、留白、按钮和调试框，再用一次 `PictOpSrc` 写入窗口。代价是每帧多一次服务器端复制。静止画面下，调试框每次刷新都从缓存的干净底图合成，只提交右上角区域。直显模式下单独更新视频下方的按钮时，只提交新旧按钮覆盖的区域。这两种局部刷新都不读取接收器可能正在改写的共享视频。
+
+在装有 `libxdamage1` 的 Linux 测试环境运行以下命令。[显示测试](tests/test_carplay_view.py) 使用 `XDamageReportRawRectangles` 检查模拟直显帧和静止时的调试框刷新各触发一次窗口更新，并确认提前改写共享视频不会改变调试框底图。缺少该库时会跳过这项检查。
+
+```sh
+xvfb-run -a -s '-screen 0 1920x1200x24' python3 tests/test_carplay_view.py build/tests/bin/carplay-view
+```
+
 ### 版本配套
 
 升级时请一起更新 `restart_media.sh`、`allplay-usb`、`allplay-rootd`、`carplay-allplay`、`carplay-supervisor` 和 `carplay-view`。原生模式下，接收器通过帧头或 X11 消息传递视频编码和解码方式。旧版 supervisor 不支持转发新的帧头标记。`allplay-rootd` 与 `allplay_sched4.so` 也必须来自同一次构建，原因见 [OFFSETS.md](OFFSETS.md)。
