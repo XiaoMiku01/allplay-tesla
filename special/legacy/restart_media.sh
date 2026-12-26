@@ -174,6 +174,20 @@ done
     { echo "allplay-rootd failed. See $base/rootd.log" >&2; exit 1; }
 echo "AllPlay rootd=$rootd"
 
+# rootd refreshes /usr/tesla/UI/apps/AllPlayView from $base/apps/AllPlayView
+# on startup.  Wait until the new plugin is in place: QtCar only loads it when
+# the process starts, and restarting before the copy would load the old file.
+n=0
+while [ "$n" -lt 50 ]; do
+    cmp -s "$base/apps/AllPlayView/libAllPlayView.so" \
+        /usr/tesla/UI/apps/AllPlayView/libAllPlayView.so && break
+    sleep 0.1
+    n=$((n+1))
+done
+cmp -s "$base/apps/AllPlayView/libAllPlayView.so" \
+    /usr/tesla/UI/apps/AllPlayView/libAllPlayView.so ||
+    { echo "AllPlayView plugin was not refreshed" >&2; exit 1; }
+
 old=$(pgrep -x carplay-allplay || :)
 if [ -n "$old" ]; then
     exe_matches "$old" "$base/bin/carplay-allplay" || exit 1
@@ -213,6 +227,10 @@ while [ "$n" -lt 80 ] && kill -0 "$supervisor" 2>/dev/null; do
         [ "$(readlink "/proc/$view/exe")" = "$base/bin/carplay-view" ] &&
         ss -ltn | grep -q ':7000 '; then
         echo "AllPlay supervisor=$supervisor source=$rx view=$view"
+        # QtCar keeps its libAllPlayView.so mapping for its whole lifetime.
+        # Reload the refreshed plugin with the platform's normal service command.
+        sv restart qtcar
+        echo "Restarting QtCar to load the refreshed AllPlayView plugin"
         exit 0
     fi
 done

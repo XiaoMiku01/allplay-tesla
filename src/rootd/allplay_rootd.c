@@ -2101,6 +2101,79 @@ static bool copy_file_atomic_mode(const char *src, const char *dst, mode_t mode)
     return ok;
 }
 
+static bool same_file_contents(const char *a, const char *b) {
+    int fa = open(a, O_RDONLY | O_CLOEXEC);
+    if (fa < 0) return false;
+    int fb = open(b, O_RDONLY | O_CLOEXEC);
+    if (fb < 0) {
+        close(fa);
+        return false;
+    }
+    struct stat sa, sb;
+    if (fstat(fa, &sa) != 0 || fstat(fb, &sb) != 0 || sa.st_size != sb.st_size) {
+        close(fa);
+        close(fb);
+        return false;
+    }
+    char ba[65536], bb[65536];
+    bool same = true;
+    off_t left = sa.st_size;
+    while (left > 0) {
+        size_t want = left < (off_t)sizeof ba ? (size_t)left : sizeof ba;
+        ssize_t na;
+        do {
+            na = read(fa, ba, want);
+        } while (na < 0 && errno == EINTR);
+        if (na <= 0) {
+            same = false;
+            break;
+        }
+        size_t got = 0;
+        while (got < (size_t)na) {
+            ssize_t nb = read(fb, bb + got, (size_t)na - got);
+            if (nb < 0 && errno == EINTR) continue;
+            if (nb <= 0) {
+                same = false;
+                break;
+            }
+            got += (size_t)nb;
+        }
+        if (!same || memcmp(ba, bb, (size_t)na) != 0) {
+            same = false;
+            break;
+        }
+        left -= na;
+    }
+    close(fa);
+    close(fb);
+    return same;
+}
+
+// libAllPlayView.so is mapped by the running QtCar, so it must never be
+// truncated in place.  Write a sibling temp file and rename it over the old
+// inode; QtCar keeps its existing mapping until the restart requested by
+// restart_media.sh, while the next process sees the new library.
+static bool refresh_appbox_file(const char *src, const char *dst) {
+    if (same_file_contents(src, dst)) return true;
+    struct stat st;
+    if (stat(src, &st) != 0) return false;
+    if (st.st_size > 100 * 1024 * 1024) return false;
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof tmp, "%s.allplay-new.%ld", dst, (long)getpid()) >=
+        (int)sizeof tmp)
+        return false;
+    if (!copy_file_atomic_mode(src, tmp, st.st_mode & 07777)) {
+        unlink(tmp);
+        return false;
+    }
+    if (rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    logmsg("refreshed %s", dst);
+    return true;
+}
+
 static bool xpin_allow_launcher_files(void) {
     char list[1024];
     base_path(list, sizeof list, "allplay-appbox.xpin");
@@ -2158,6 +2231,21 @@ static bool prepare_appbox(void) {
             return false;
         }
         logmsg("mounted AllPlayView overlay at %s", ALLPLAY_UI);
+    }
+    // The overlay is persistent across upgrades.  app.conf existing only
+    // proves it was mounted once; refresh the packaged files explicitly or
+    // every later upgrade keeps the old libAllPlayView.so until a reboot.
+    static const char *const view_files[] = {
+        "libAllPlayView.so", "app.conf", "allplay.png",
+    };
+    for (size_t i = 0; i < sizeof view_files / sizeof view_files[0]; ++i) {
+        char from[PATH_MAX], to[PATH_MAX];
+        snprintf(from, sizeof from, "%s/%s", src, view_files[i]);
+        snprintf(to, sizeof to, "%s/%s", ALLPLAY_UI_APP, view_files[i]);
+        if (!refresh_appbox_file(from, to)) {
+            logmsg("cannot refresh %s from %s: %s", to, from, strerror(errno));
+            return false;
+        }
     }
 
     // Find the helper .so in the documented deploy directory or nearby
