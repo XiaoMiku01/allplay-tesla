@@ -1142,7 +1142,17 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (ev.xclient.message_type == input) touch(v, 0, m[0], m[1], m[2], m[3], m[4]);
                 if (ev.xclient.message_type == v->touch_atom &&
                     (v->settings.layout_flags & ALLPLAY_MULTITOUCH)) {
-                    long phase = m[0] & ~ALLPLAY_SECOND;
+                    long phase = m[0] & ~(ALLPLAY_SECOND | ALLPLAY_EXPAND_ONLY);
+                    if ((m[0] & ALLPLAY_EXPAND_ONLY) && phase != CANCEL) {
+                        // Only the viewer knows the current toolbar geometry.
+                        // Keep handling moves/releases so dragging off cancels.
+                        if ((m[0] & ALLPLAY_SECOND) || !v->allplay || v->park.mode || v->settings.open ||
+                            v->fingers[1].pressed) break;
+                        if (phase == DOWN) {
+                            if (settings_hit(&v->settings, v->window.w, content_height(v), m[1], m[2])
+                                != SETTINGS_EXPAND) break;
+                        } else if (v->settings_action != SETTINGS_EXPAND) break;
+                    }
                     if (phase == CANCEL || (m[3] == v->window.w && m[4] == v->window.h))
                         touch(v, !!(m[0] & ALLPLAY_SECOND), phase, m[1], m[2], m[3], m[4]);
                 }

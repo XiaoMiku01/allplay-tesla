@@ -337,22 +337,37 @@ static void sampleIndicator(const char *key, int code) {
     require(current.type() == QVariant::Int && current.toInt() == code, key);
 }
 
-static void expandDuringWheelWarning(DisplayView *content) {
-    sampleIndicator(allplay::driver_alerts::handsOn, 3);
-    waitForWidth(content, 1180);
+// The plugin flushes the layout on a different X connection. The content
+// can already be narrow while this connection still sees the wide property.
+// Check the button on the first matching width, without waiting for it to enable.
+static unsigned long publishedFlagsForWidth(unsigned width) {
     Display *display = X11Utils::display();
     const Window root = DefaultRootWindow(display);
     const Atom layout = XInternAtom(display, ALLPLAY_LAYOUT_ATOM, False);
-    Atom type;
-    int format;
-    unsigned long count, extra;
-    unsigned char *data = nullptr;
-    require(XGetWindowProperty(display, root, layout, 0, 3, False, XA_CARDINAL,
-                               &type, &format, &count, &extra, &data) == Success &&
-            type == XA_CARDINAL && format == 32 && count == 3 && data, "warning layout");
-    const auto *values = reinterpret_cast<unsigned long *>(data);
-    require(values[0] == 1180 && (values[2] & ALLPLAY_CAN_EXPAND), "expand button during warning");
-    XFree(data);
+    for (int i = 0; i < 40; ++i) {
+        Atom type;
+        int format;
+        unsigned long count, extra;
+        unsigned char *data = nullptr;
+        require(XGetWindowProperty(display, root, layout, 0, 3, False, XA_CARDINAL,
+                                   &type, &format, &count, &extra, &data) == Success &&
+                type == XA_CARDINAL && format == 32 && count == 3 && !extra && data, "warning layout");
+        const auto *values = reinterpret_cast<unsigned long *>(data);
+        const auto publishedWidth = values[0], flags = values[2];
+        XFree(data);
+        if (publishedWidth == width) return flags;
+        usleep(5000);
+    }
+    require(false, "layout width publication");
+    return 0;
+}
+
+static void expandDuringWheelWarning(DisplayView *content) {
+    sampleIndicator(allplay::driver_alerts::handsOn, 3);
+    waitForWidth(content, 1180);
+    require(publishedFlagsForWidth(1180) & ALLPLAY_CAN_EXPAND, "expand button during warning");
+    Display *display = X11Utils::display();
+    const Window root = DefaultRootWindow(display);
     const unsigned long expand = ALLPLAY_EXPAND;
     XChangeProperty(display, root, XInternAtom(display, ALLPLAY_REQUEST_ATOM, False),
                     XA_CARDINAL, 32, PropModeAppend, reinterpret_cast<const unsigned char *>(&expand), 1);
@@ -411,7 +426,10 @@ static void checkCollisionChime(DisplayView *content = nullptr) {
     QtCarSceneAudio scene;
     scene.playForwardCollisionWarningChimeRepeatedly();
     sample(6); // LeadVehicle
-    if (content) waitForWidth(content, 1180);
+    if (content) {
+        waitForWidth(content, 1180);
+        require(publishedFlagsForWidth(1180) & ALLPLAY_CAN_EXPAND, "expand button during FCW");
+    }
     require(chimeRequests == std::vector<int>({0, 1}), "native FCW request on warning");
     QElapsedTimer clear;
     clear.start();
@@ -419,6 +437,7 @@ static void checkCollisionChime(DisplayView *content = nullptr) {
     if (content) {
         waitForWidth(content, 1920);
         require(clear.elapsed() >= 1000, "FCW restore delay");
+        require(publishedFlagsForWidth(1920) & ALLPLAY_WIDE, "full width after FCW");
         require(chimeRequests == std::vector<int>({0, 1}), "no stop during FCW layout changes");
         std::fputs("PASS FCW shrink and delayed restore without stopping chime\n", stderr);
         expandDuringWheelWarning(content);

@@ -173,7 +173,7 @@ class LayoutController final : public QObject {
     const VehicleLink &inputs;
     GearStripTimeout gearStrip;
     QtCarTouch touch;
-    bool hadForeground = false;
+    bool hadForeground = false, coveredExpand = false;
     QElapsedTimer clock;
     static constexpr int launcherCheckMs = 5000;
     qint64 nextLauncherCheck = launcherCheckMs;
@@ -665,7 +665,10 @@ class LayoutController final : public QObject {
         if (s.gear == Gear::Unknown && s.active && s.allowed) {
             ExpandBlock firstBlock;
             policy.flags(s, &firstBlock);
-            if (firstBlock == ExpandBlock::GearUnknown) s.gear = Gear::Park;
+            if (firstBlock == ExpandBlock::GearUnknown) {
+                s.gear = Gear::Park;
+                s.assumedPark = true;
+            }
         }
         return s;
     }
@@ -879,6 +882,7 @@ class LayoutController final : public QObject {
         if (id == 0 && args && args[1] && window && theAppViewManager) {
             auto *popup = reinterpret_cast<QObject *>(*static_cast<PopupView **>(args[1]));
             touch.cancel();
+            coveredExpand = false;
             if (popup && (popup->inherits("CameraPopup") || popup->inherits("CameraPopupV2"))) {
                 if (camera != popup) {
                     if (camera) QObject::disconnect(camera, nullptr, this, nullptr);
@@ -904,7 +908,10 @@ class LayoutController final : public QObject {
         } else if (id == 2) {
             refreshSoon();
         } else if (id == 3 || id == 4) {
-            if (!watchingCamera && blockers.isEmpty()) touch.update(content(), id == 3);
+            // QtCar only supplies contacts owned by this view. If a popup
+            // leaves the toolbar exposed, allow only its expand action.
+            if (!watchingCamera && (blockers.isEmpty() || coveredExpand))
+                touch.update(content(), id == 3, coveredExpand);
         } else if (id == 5) {
             touch.cancel();
         } else if (id == 6) {
@@ -1001,16 +1008,17 @@ class LayoutController final : public QObject {
         // While presenting, wait until setFrame has reached the content view.
         const bool waiting = presented && size.width() <= 1180;
         ExpandBlock block;
-        unsigned flags = policy.flags(s, &block);
         // QtCar needs the actual X11 size transition to bind a fresh layer
-        // on re-open. Retain only the phone layout, not the window size.
-        if ((publishedSize == QSize(1920, 1040) || (publishedFlags & ALLPLAY_KEEP_WIDE_VIDEO)) &&
-            policy.keepFullSurface(s))
-            flags = ALLPLAY_CONTROLS | ALLPLAY_KEEP_WIDE_VIDEO;
+        // on re-open. Retaining the phone layout must not reset the toolbar.
+        const bool wideVideo = publishedSize == QSize(1920, 1040) ||
+                               (publishedFlags & ALLPLAY_KEEP_WIDE_VIDEO);
+        unsigned flags = policy.flags(s, &block, wideVideo);
         if (touch.enabled()) flags |= ALLPLAY_MULTITOUCH;
         flags |= assistReturn;
         const bool invalid = size.width() < 1180 || size.width() > 1920 ||
                              size.height() < 840 || size.height() > 1200;
+        coveredExpand = s.covered && !waiting && !invalid && (flags & ALLPLAY_CAN_EXPAND);
+        if (s.covered && !coveredExpand) touch.cancel();
         const bool send = !waiting && !invalid && (size != publishedSize || flags != publishedFlags);
         expandTrace.record(s, block, flags, publishedFlags, waiting, invalid, send, clock.elapsed());
         if (!send) return;
@@ -1088,7 +1096,8 @@ class LayoutController final : public QObject {
 
     void apply(unsigned requestCode) {
         WindowState s = state();
-        if ((hadForeground && !s.active) || s.gear == Gear::Reverse || s.covered || watchingCamera)
+        if ((hadForeground && !s.active) || s.gear == Gear::Reverse ||
+            (s.covered && !coveredExpand) || watchingCamera)
             touch.cancel();
         hadForeground = s.active;
         // A centered content view is only valid while AllPlay is the allowed,

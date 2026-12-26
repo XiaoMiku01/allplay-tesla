@@ -25,7 +25,9 @@ enum {
 #define ALLPLAY_TOUCH_ATOM "_ALLPLAY_TOUCH_V1"
 enum {
     ALLPLAY_DOWN = 1, ALLPLAY_MOVE, ALLPLAY_UP, ALLPLAY_CANCEL,
-    ALLPLAY_SECOND = 0x100
+    ALLPLAY_SECOND = 0x100,
+    // During a temporary popup only accept taps on the expand button.
+    ALLPLAY_EXPAND_ONLY = 0x200
 };
 
 enum { ALLPLAY_EXPAND = 1, ALLPLAY_SHRINK };

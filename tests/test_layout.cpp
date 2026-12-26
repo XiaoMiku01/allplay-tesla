@@ -409,6 +409,8 @@ void minimizeAndReopen() {
     s.active = true;
     CHECK(p.update(s, 0, 5100) == Action::Idle);
     CHECK(p.keepFullSurface(s)); // still sliding in
+    CHECK(p.flags(s, nullptr, true) ==
+          (ALLPLAY_CONTROLS | ALLPLAY_CAN_EXPAND | ALLPLAY_KEEP_WIDE_VIDEO));
     s.settled = true;
     s.covered = true;
     CHECK(p.update(s, 0, 5300) == Action::Idle);
@@ -737,6 +739,88 @@ void parkToDrive() {
     s.wide = s.presented = true;
     s.gear = Gear::Park;
     CHECK(p.update(s, 0, 6300) == Action::Idle);
+}
+
+void manualFullAfterDriveStart() {
+    using namespace driver_alerts;
+    enum Stage { Countdown, Sliding, Covered, BetweenWindows };
+    for (auto stage : {Countdown, Sliding, Covered, BetweenWindows}) {
+        LayoutPolicy p;
+        p.configureRestore(true, 10);
+        auto s = parked();
+        CHECK(p.update(s, ALLPLAY_EXPAND, 0) == Action::Present);
+        s.wide = s.presented = true;
+        CHECK(p.update(s, 0, 50) == Action::Idle);
+        s.gear = Gear::Drive;
+        CHECK(p.update(s, 0, 100) == Action::Shrink);
+        s.wide = s.presented = false;
+        if (stage == BetweenWindows) CHECK(p.update(s, 0, 125) == Action::Idle);
+        s.active = stage != BetweenWindows;
+        s.settled = stage != Sliding && s.active;
+        s.covered = stage == Covered;
+        if (stage != Countdown) s.warnings = ParkAssist;
+        CHECK(p.update(s, 0, 150) == Action::Idle);
+        CHECK(p.flags(s) == (ALLPLAY_CONTROLS | ALLPLAY_CAN_EXPAND));
+        if (stage == Countdown) {
+            CHECK(p.update(s, ALLPLAY_EXPAND, 200) == Action::Present);
+        } else {
+            CHECK(p.update(s, ALLPLAY_EXPAND, 200) == Action::Idle);
+            CHECK(p.fullRequestPending());
+            CHECK(p.update(s, 0, 250) == Action::Idle);
+            s.active = s.settled = true;
+            s.covered = false;
+            CHECK(p.update(s, 0, 300) == Action::Present);
+        }
+        s.wide = s.presented = true;
+        CHECK(!p.fullRequestPending());
+        // An invalid gear sample can fall back to Park while the host
+        // settles. The next valid Drive sample is not a second start.
+        s.gear = Gear::Park;
+        s.assumedPark = true;
+        CHECK(p.update(s, 0, 400) == Action::Idle);
+        s.gear = Gear::Drive;
+        s.assumedPark = false;
+        CHECK(p.update(s, 0, 500) == Action::Idle);
+        CHECK(p.update(s, 0, 11000) == Action::Idle);
+        s.warnings |= ForwardCollision;
+        CHECK(p.update(s, 0, 11100) == Action::Shrink);
+        s.wide = s.presented = false;
+        s.warnings &= ~ForwardCollision;
+        CHECK(p.update(s, 0, 11200) == Action::Idle);
+        CHECK(p.update(s, 0, 21199) == Action::Idle);
+        CHECK(p.update(s, 0, 21200) == Action::Present);
+    }
+}
+
+void cancelDriveStartTap() {
+    LayoutPolicy p;
+    auto s = parked();
+    s.wide = s.presented = true;
+    CHECK(p.update(s, 0, 0) == Action::Idle);
+    s.gear = Gear::Drive;
+    CHECK(p.update(s, 0, 100) == Action::Shrink);
+    s.wide = s.presented = false;
+    s.covered = true;
+    CHECK(p.update(s, ALLPLAY_EXPAND, 200) == Action::Idle);
+    CHECK(p.fullRequestPending());
+    auto interrupted = [&](auto change) {
+        auto q = p;
+        auto next = s;
+        change(q, next);
+        CHECK(q.update(next, 0, 300) != Action::Present);
+        CHECK(!q.fullRequestPending());
+        CHECK(!(q.flags(next) & ALLPLAY_CAN_EXPAND));
+    };
+    interrupted([](LayoutPolicy &q, WindowState &s) { q.cameraShown(s, 250); });
+    interrupted([](LayoutPolicy &, WindowState &s) { s.gear = Gear::Reverse; });
+    interrupted([](LayoutPolicy &, WindowState &s) { s.allowed = false; });
+    interrupted([](LayoutPolicy &, WindowState &s) { s.active = false; s.otherApp = true; });
+    s.covered = false;
+    s.warnings = driver_alerts::ForwardCollision;
+    CHECK(p.update(s, 0, 300) == Action::Idle);
+    CHECK(!p.fullRequestPending());
+    CHECK(p.flags(s) & ALLPLAY_CAN_EXPAND);
+    CHECK(p.update(s, 0, 500) == Action::Idle);
 }
 
 void outsideFullWidth(Gear gear) {
@@ -1258,6 +1342,8 @@ int main() {
     restorePreferences();
     driveControls();
     parkToDrive();
+    manualFullAfterDriveStart();
+    cancelDriveStartTap();
     outsideFullWidth(allplay::Gear::Neutral);
     outsideFullWidth(allplay::Gear::Unknown);
     restoreDrive(false);

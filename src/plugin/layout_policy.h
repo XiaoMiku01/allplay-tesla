@@ -31,6 +31,7 @@ struct GearReadInfo {
 
 struct WindowState {
     Gear gear = Gear::Unknown;
+    bool assumedPark = false; // Missing gear data may allow layout, never a shift.
     ScreenState screen = ScreenState::Unknown;
     bool connected = false;
     bool active = false, otherApp = false, covered = false;
@@ -82,7 +83,7 @@ class LayoutPolicy {
     Layout restore = Layout::Off, saved = Layout::Off;
     bool camera = false, reversing = false, wantWide = false;
     driver_alerts::Mask manualWarnings = 0;
-    // Timestamp of a valid toolbar request received during slide-in. Keep
+    // Timestamp of a valid toolbar request received during a transition. Keep
     // it separate from wantWide so it cannot become a saved layout.
     std::optional<long long> legacyFullRequested;
     bool lastWide = false, lastPark = false;
@@ -121,10 +122,20 @@ class LayoutPolicy {
         return block == ExpandBlock::Ready;
     }
 
+    bool canRequestExpand(const WindowState &s, ExpandBlock *why = nullptr) const {
+        if (canExpand(s, why)) return true;
+        // During an automatic return to the right in Drive, the toolbar
+        // can outlive the foreground app or a temporary popup. Accept a
+        // tap now, but still require canExpand() before moving any layers.
+        return s.gear == Gear::Drive && (restore == Layout::Full || wantWide) &&
+               !wake.pending && !s.wide && !s.presented && !s.otherApp &&
+               s.screen != ScreenState::Inactive && s.allowed && !camera && !reversing;
+    }
+
     void rememberForeground(const WindowState &s, long long now) {
         lastForeground = now;
         lastWide = s.wide || s.presented;
-        lastPark = s.gear == Gear::Park;
+        if (!s.assumedPark) lastPark = s.gear == Gear::Park;
     }
 
     void cancelRestore(driver_alerts::Mask keepWarnings = 0) {
@@ -133,6 +144,7 @@ class LayoutPolicy {
         wake = {};
         restore = Layout::Off;
         lastForeground = -1000;
+        lastPark = false;
         rightOpened = driverRestore = false;
         rightSince = -1;
     }
@@ -295,10 +307,11 @@ public:
         cancelRestore();
     }
 
-    unsigned flags(const WindowState &s, ExpandBlock *why = nullptr) const {
+    unsigned flags(const WindowState &s, ExpandBlock *why = nullptr, bool wideVideo = false) const {
         unsigned result = ALLPLAY_CONTROLS;
-        if (s.wide) result |= ALLPLAY_WIDE;
-        if (canExpand(s, why)) result |= ALLPLAY_CAN_EXPAND;
+        if (wideVideo && keepFullSurface(s)) result |= ALLPLAY_KEEP_WIDE_VIDEO;
+        else if (s.wide) result |= ALLPLAY_WIDE;
+        if (canRequestExpand(s, why)) result |= ALLPLAY_CAN_EXPAND;
         return result;
     }
 
@@ -320,7 +333,7 @@ public:
             return Action::Idle;
         }
         if (legacyFullRequested && (request == ALLPLAY_SHRINK || s.presented || s.wide ||
-            now - *legacyFullRequested >= restoreTimeoutMs || !canExpand(s) ||
+            now - *legacyFullRequested >= restoreTimeoutMs || !canRequestExpand(s) ||
             (s.warnings & ~manualWarnings))) {
             legacyFullRequested.reset();
             manualWarnings = 0;
@@ -406,12 +419,12 @@ public:
             else if (saved == Layout::Off && !s.wide && canShowRight(s)) saved = Layout::Right;
         }
         if (s.active && s.wide && !fullWidthGear(s.gear)) return shrink(now);
-        // Some hosts expose the toolbar before the right window has
-        // settled. Only defer timing, never a failed permission check.
+        // A tap takes priority over the automatic restore countdown.
+        // Wait for QtCar to give the right window back before presenting.
         if ((request == ALLPLAY_EXPAND || legacyFullRequested) && !s.presented &&
-            !s.wide && !s.otherApp && canExpand(s)) {
+            !s.wide && !s.otherApp && canRequestExpand(s)) {
             if (request == ALLPLAY_EXPAND) manualWarnings |= s.warnings;
-            if (s.settled) return expand();
+            if (s.settled && canExpand(s)) return expand();
             if (request == ALLPLAY_EXPAND) legacyFullRequested = now;
             return Action::Idle;
         }

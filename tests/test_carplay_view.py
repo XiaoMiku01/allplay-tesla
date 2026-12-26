@@ -1316,6 +1316,23 @@ def check_native_layout():
                 root_click(win, 50, 687, left)
                 assert wait_for(take_request) == 1
                 assert rgb(810, 40) == 0x112233
+                # QtCar can leave the toolbar exposed during a temporary
+                # popup. Accept only expand, even with the wide phone video.
+                keep_wide_video, expand_only = 16, 0x200
+                publish(1180, 940, controls | can_expand | multitouch | keep_wide_video)
+                expect(p, "viewport 1920 1040")
+                for x, y in ((590, 470), (50, 775)):
+                    for phase in (1, 3):
+                        finger(0, expand_only | phase, x, y, 1180, 940)
+                finger(0, expand_only | 1, 50, 687, 1180, 940)
+                finger(0, expand_only | 3, 590, 470, 1180, 940)
+                assert next_event(p, .05) is None and take_request() is None
+                assert rgb(35, 664) == 0xFFFFFF
+                for phase in (1, 3):
+                    finger(0, expand_only | phase, 50, 687, 1180, 940)
+                assert wait_for(take_request) == 1
+                publish(1180, 940, controls | can_expand)
+                expect(p, "viewport 1180 940")
                 root_pointer(win, 4, 590, 470, left)
                 expect(p, "down 590 510")
 
