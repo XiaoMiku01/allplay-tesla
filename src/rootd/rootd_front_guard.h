@@ -40,7 +40,10 @@ bool rootd_front_power_begin(FrontPowerGuard *guard, long long now, bool safe);
 bool rootd_front_uart_power_off(void);
 
 bool rootd_front_parked(void);
+// NULL on success. Log only the failed check, never raw signal values.
+const char *rootd_front_park_blocker(void);
 bool rootd_front_stationary(const char *gear, const char *speed);
+bool rootd_front_watch_rear(const FrontGuard *guard, AdapterRole requested, AdapterRole active);
 bool rootd_front_probe_due(const FrontGuard *guard, const AllplayAdapter *a, long long now);
 bool rootd_front_same_patch(const FrontPatch *a, const FrontPatch *b);
 FrontAction rootd_front_sample(FrontGuard *guard, const AllplayAdapter *a, long long now,

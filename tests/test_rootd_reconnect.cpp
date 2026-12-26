@@ -240,6 +240,7 @@ void hotspotHandoff(const Fixture &fixture) {
     rootd_reconnect_link(device);
     rootd_reconnect_tick();
     check(old, false);
+    CHECK(!rootd_reconnect_blocker());
     CHECK(rootd_reconnect_accept(otherPhone, false));
 
     CHECK(rootd_reconnect_accept(device, false));
@@ -252,6 +253,7 @@ void hotspotHandoff(const Fixture &fixture) {
     rootd_reconnect_tick();
     check(old, false);
     check(fresh, true);
+    CHECK(rootd_reconnect_blocker() && !std::strcmp(rootd_reconnect_blocker(), "iap2-handoff"));
     CHECK(!rootd_reconnect_accept(otherPhone, false));
 
     rootd_iap2_receiver(RX_CONNECTING);

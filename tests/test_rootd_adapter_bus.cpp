@@ -288,12 +288,25 @@ struct AdapterBus : Bluez {
         serveAdapter([&] { CHECK(rootd_adapter_live(caller, &adapter) == expected); });
     }
 
-    void front(uint16_t expected, bool idle) {
+    void front(uint16_t expected, bool idle, const char *why = nullptr) {
         serveAdapter([&] {
             uint16_t lmp = UINT16_MAX;
             CHECK(rootd_adapter_front_info(caller, &adapter, &lmp) == (expected != 0));
             CHECK(lmp == expected);
-            CHECK(rootd_adapter_front_idle(caller, &adapter) == idle);
+            const char *reason = rootd_adapter_repair_blocker(caller, &adapter);
+            CHECK(!reason == idle);
+            if (why) CHECK(reason && !std::strcmp(why, reason));
+        });
+    }
+
+    // A temporary rear selection needs its own idle check, independent
+    // of the front native phone and media flags.
+    void rear(const char *expected) {
+        AllplayAdapter active = adapter;
+        active.role = ADAPTER_REAR;
+        serveAdapter([&] {
+            const char *reason = rootd_adapter_repair_blocker(caller, &active);
+            CHECK(expected ? reason && !std::strcmp(reason, expected) : !reason);
         });
     }
 
@@ -306,7 +319,7 @@ struct AdapterBus : Bluez {
         FrontGuard guard{};
         guard.observed = adapter;
         guard.last = FRONT_FW_MISMATCH;
-        guard.patch = {{0x12, 0x200, 0x4d41}, 0x12, 0x400b0200, 0x200, 0xfb9, 0xfb9};
+        guard.patch = {{0x12, 0x200, 0x4d41}, 0x12, 0x400b0200, 0x200, 0xfb9, 0xfb9, nullptr};
         guard.attempts = 1;
         auto snapshot = [&] {
             serveAdapter([&] {
@@ -437,16 +450,23 @@ struct AdapterBus : Bluez {
               DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
         testBluetoothLog();
         front(0x0fb9, true);
+        rear(nullptr);
+        const char *reasons[] = {"phone-connected", "media-connected", "discovery-active", "device-connected"};
+        size_t why = 0;
         for (auto *busy : {&phone, &mediaActive, &scanning, &connected}) {
             *busy = true;
-            front(0x0fb9, false);
+            front(0x0fb9, false, reasons[why]);
+            rear(busy == &phone || busy == &mediaActive ? nullptr : reasons[why]);
+            ++why;
             *busy = false;
         }
         missingConnection = true;
-        front(0x0fb9, false);
+        front(0x0fb9, false, "connection-unknown");
+        rear("connection-unknown");
         missingConnection = false;
         missingAdapter = true;
-        front(0x0fb9, false);
+        front(0x0fb9, false, "adapter-missing");
+        rear("adapter-missing");
         missingAdapter = false;
         for (auto invalid : {Fault::ReadDenied, Fault::BadReply}) {
             fault = invalid;

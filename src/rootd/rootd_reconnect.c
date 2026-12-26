@@ -52,6 +52,15 @@ void rootd_reconnect_ready(bool ready) {
     atomic_store(&enabled, ready);
 }
 
+const char *rootd_reconnect_blocker(void) {
+    pthread_mutex_lock(&lock);
+    const char *reason = state.removing[0] ? "forget-in-progress" :
+                         state.link[0] || state.handoff ? "iap2-handoff" :
+                         state.manual[0] || state.phase == DIAL ? "phone-connecting" : NULL;
+    pthread_mutex_unlock(&lock);
+    return reason;
+}
+
 void rootd_reconnect_hotspot_changed(void) {
     pthread_mutex_lock(&lock);
     rootd_iap2_hotspot_changed();

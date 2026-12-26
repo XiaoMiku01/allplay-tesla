@@ -769,9 +769,10 @@ static bool front_bt_activate(const char *target) {
     // native LGIT migration removes Synergy records even when it imports
     // zero devices. Keep the original inode out of that migration only
     // during this handover, including the QtCar client restart.
-    if (front_bt_service("stop", "btd") || !running ||
-        !rootd_front_store_park(FRONT_BT_STORE)) {
-        logmsg("front Bluetooth: unsafe pairing store transition, cancelling");
+    int stop_status = front_bt_service("stop", "btd");
+    if (stop_status || !running || !rootd_front_store_park(FRONT_BT_STORE)) {
+        logmsg("front Bluetooth: handover failed reason=%s",
+               stop_status ? "btd-stop-failed" : !running ? "shutting-down" : "store-park-failed");
         goto rollback;
     }
     if (!strcmp(target, "bluez-qca") && front_bt_service("cycle", NULL) != 0) {
@@ -784,7 +785,10 @@ static bool front_bt_activate(const char *target) {
     }
     // Allow the new btd and bluetoothd to publish their D-Bus objects.
     for (int i = 0; i < 50 && running; ++i) usleep(100000);
-    if (!running || !front_bt_wait(now_ms() + 10000)) goto rollback;
+    if (!running || !front_bt_wait(now_ms() + 10000)) {
+        logmsg("front Bluetooth: handover failed reason=%s", running ? "marker-timeout" : "shutting-down");
+        goto rollback;
+    }
     // On TCU the running client follows btd's owner change and can already
     // have reconnected. A second client initialization disconnects that phone.
     const char *verb = !strcmp(target, "bluez-tcu") ? "start" : "restart";
@@ -792,7 +796,10 @@ static bool front_bt_activate(const char *target) {
         logmsg("front Bluetooth: sv %s qtcar-bluetooth returned non-zero", verb);
         goto rollback;
     }
-    if (!front_bt_settled()) goto rollback;
+    if (!front_bt_settled()) {
+        logmsg("front Bluetooth: handover failed reason=front-not-stable");
+        goto rollback;
+    }
     if (!rootd_front_store_restore(FRONT_BT_STORE))
         logmsg("front Bluetooth: pairing store conflict, preserving both files");
     logmsg("front Bluetooth: firmware %s attached a controller", target);
@@ -808,9 +815,17 @@ rollback:
     return false;
 }
 
-static bool front_native_idle(void) {
-    return front_native_flag_clear("adapterAbnormal") && front_native_flag_clear("phoneConnected") &&
-           front_native_flag_clear("mediaplayerConnected");
+static const char *front_handover_blocker(void) {
+    FrontStore store = rootd_front_store_inspect(FRONT_BT_STORE);
+    if (store == FRONT_STORE_ERROR) return "pairing-store-unsafe";
+    if (store == FRONT_STORE_LGIT) return "pairing-store-lgit";
+    if (!front_native_flag_clear("adapterAbnormal")) return "native-health-unconfirmed";
+    if (!front_native_flag_clear("phoneConnected")) return "native-phone-not-idle";
+    if (!front_native_flag_clear("mediaplayerConnected")) return "native-media-not-idle";
+    const char *reason = rootd_front_park_blocker();
+    if (reason) return reason;
+    if (!running) return "shutting-down";
+    return (rootd_control_pending() & WAKE_BT) ? "bluetooth-request" : NULL;
 }
 
 // A killed daemon may leave the original inode parked. Resume the
@@ -845,7 +860,7 @@ static bool front_bt_maybe_switch(void) {
         front_bt_ready = false;
     }
     if (t < front_bt_retry_at) return false;
-    // A powered-off btd cannot answer front_native_idle(). The power guard
+    // A powered-off btd cannot report idle. The power guard
     // handles an already selected UART stack without repeating handover.
     if (rootd_adapter_stack_is("bluez-qca")) {
         front_bt_retry_at = t + 30000;
@@ -853,17 +868,13 @@ static bool front_bt_maybe_switch(void) {
     }
     FrontImage image;
     const char *target = front_bt_target(&image);
-    if (!target || !front_bt_supported(target) || !front_bt_target_attached(target)) {
-        logmsg("front Bluetooth: QCA transport or firmware pair not confirmed, deferring");
-        front_bt_retry_at = t + 30000;
-        return false;
-    }
-    FrontStore state = rootd_front_store_inspect(FRONT_BT_STORE);
-    if (state == FRONT_STORE_ERROR || state == FRONT_STORE_LGIT ||
-        !front_native_idle() || !rootd_front_parked() || !running ||
-        (rootd_control_pending() & WAKE_BT)) {
-        logmsg("front Bluetooth: handover deferred, need known store, idle stack and parked vehicle");
-        front_bt_retry_at = now_ms() + 30000;
+    const char *reason = !target ? "transport-or-firmware-unavailable" :
+                         !front_bt_supported(target) ? "missing-helpers" :
+                         !front_bt_target_attached(target) ? "stack-changed" : front_handover_blocker();
+    if (reason) {
+        int delay = front_guard.attempts ? 5000 : 30000;
+        logmsg("front Bluetooth: handover deferred reason=%s retry_ms=%d", reason, delay);
+        front_bt_retry_at = now_ms() + delay;
         return false;
     }
     if (!front_bt_activate(target)) {
@@ -874,6 +885,7 @@ static bool front_bt_maybe_switch(void) {
             return true; // repeat selection with the rear-only policy
         }
         front_bt_retry_at = now_ms() + 120000;
+        logmsg("front Bluetooth: handover failed attempt=%u/2 retry_ms=120000", front_bt_handover_failures);
         return false;
     }
     front_bt_handover_failures = 0;
@@ -1303,86 +1315,189 @@ static void front_power_tick(long long t) {
     next_bluetooth_log = next_switch_check = 0;
 }
 
-static bool front_repair_allowed(void) {
-    return !allplay_native_pairing(&adapter) && running && (radio.wanted & WAKE_BT) && !radio.repair &&
-           now_ms() >= radio.freeze_until && !(rootd_control_pending() & WAKE_BT) &&
-           front_receiver_idle() && !rootd_discovery_active() &&
-           bt_state == BT_ADVERTISING && rootd_bluetooth_running() &&
-           front_bt_mounted() && front_bt_marker_present() &&
-           front_bt_supported(adapter.direct_qca ? "bluez-qca" : "bluez-tcu");
+static void front_deferred(AdapterRole active, const char *stage, const char *reason, long long delay) {
+    long long cooldown = front_guard.retry_after - now_ms();
+    logmsg("front Bluetooth: recovery deferred stage=%s reason=%s selected=%s attempts=%u/2 "
+           "retry_ms=%lld cooldown_ms=%lld", stage, reason, adapter_label(active), front_guard.attempts,
+           delay, front_guard.attempts < 2 && cooldown > 0 ? cooldown : 0LL);
 }
 
-static bool front_mismatch_confirmed(const AllplayAdapter *a, const FrontPatch *previous) {
-    FrontPatch live;
-    return rootd_front_probe(bus, a, &live) == FRONT_FW_MISMATCH &&
-           rootd_front_same_patch(&live, previous);
+static const char *front_radio_blocker(bool probe_only) {
+    if (!running) return "shutting-down";
+    if (!(radio.wanted & WAKE_BT)) return "bluetooth-disabled";
+    if (radio.repair & WAKE_BT) return "bluetooth-resuming";
+    if (radio.repair & WAKE_AP) return "hotspot-resuming";
+    if (now_ms() < radio.freeze_until) return "suspend-freeze";
+    unsigned pending = rootd_control_pending();
+    if (pending & WAKE_BT) return "bluetooth-request";
+    if (pending & WAKE_AP) return "hotspot-request";
+    if (rootd_discovery_active()) return "allplay-discovery";
+    if (rootd_control_phone_pending()) return "phone-request";
+    int rx = rootd_iap2_receiver_state();
+    if (rx == RX_CONNECTING) return "receiver-connecting";
+    if (rx == RX_ACTIVE) return "receiver-active";
+    // Stale heartbeats and pending reconnects must block a restart, but
+    // should not prevent read-only detection of a cold patch indefinitely.
+    if (probe_only) return NULL;
+    if (rx != RX_IDLE && rx != RX_STOPPED) return "receiver-heartbeat-stale";
+    return rootd_reconnect_blocker();
 }
 
-static void front_guard_tick(void) {
+static const char *front_repair_blocker(bool stopped) {
+    const char *reason = front_radio_blocker(false);
+    if (reason) return reason;
+    if (!stopped && (bt_state != BT_ADVERTISING || !rootd_bluetooth_running()))
+        return "advertising-lost";
+    if (!front_bt_mounted()) return "selector-not-owned";
+    if (!front_bt_marker_present()) return "front-marker-missing";
+    if (!front_bt_supported("bluez-tcu")) return "tcu-helpers-missing";
+    return NULL;
+}
+
+// Recheck after stopping our profiles too. The active adapter can be the
+// temporary rear controller, so retain both identities across forget_adapter.
+static const char *front_preflight(const AllplayAdapter *front, const AllplayAdapter *active,
+                                   const FrontPatch *previous, bool stopped, const char **stage) {
+    const char *reason = front_repair_blocker(stopped);
+    if (reason) return reason;
+    FrontStore store = rootd_front_store_inspect(FRONT_BT_STORE);
+    if (store == FRONT_STORE_LGIT) return "pairing-store-lgit";
+    if (store == FRONT_STORE_PARKED) return "pairing-store-parked";
+    if (store != FRONT_STORE_ABSENT && store != FRONT_STORE_SYNERGY) return "pairing-store-unsafe";
+    reason = rootd_front_park_blocker();
+    if (reason) return reason;
+    FrontPatch live = {.failure = "system-bus-unavailable"};
+    FrontFirmware fw = ensure_bus() ? rootd_front_probe(bus, front, &live) : FRONT_FW_UNKNOWN;
+    if (fw != FRONT_FW_MISMATCH || !rootd_front_same_patch(&live, previous)) {
+        // Never reuse the old mismatch after a contradictory or failed read.
+        rootd_front_forget(&front_guard);
+        next_bluetooth_log = 0;
+        if (fw == FRONT_FW_UNKNOWN) return live.failure ? live.failure : "probe-unavailable";
+        return fw == FRONT_FW_WARM ? "patch-already-warm" : "patch-sample-changed";
+    }
+    if (active->role == ADAPTER_REAR) {
+        reason = rootd_adapter_repair_blocker(bus, active);
+        if (reason) {
+            *stage = stopped ? "rear-after-stop" : "rear";
+            return reason;
+        }
+    }
+    reason = rootd_adapter_repair_blocker(bus, front);
+    if (reason) return reason;
+    if (stopped && !rootd_adapter_stack_is("bluez-tcu")) return "stack-changed";
+    return front_repair_blocker(stopped);
+}
+
+static void front_guard_tick(bool requested) {
     long long t = now_ms();
     if (bt_state == BT_STARTING) {
-        front_power_tick(t);
+        if (!requested && !rootd_discovery_active()) front_power_tick(t);
         return;
     }
-    if (bt_state != BT_ADVERTISING || radio.repair || t < radio.freeze_until ||
-        rootd_iap2_receiver_state() >= RX_CONNECTING ||
-        !rootd_front_probe_due(&front_guard, &adapter, t))
+    if (bt_state != BT_ADVERTISING || front_guard.fallback) return;
+    bool rear = rootd_front_watch_rear(&front_guard, required_adapter, adapter.role);
+    if (rear) {
+        if (t < front_guard.next_probe || !front_bt_mounted()) return;
+    } else if (!rootd_front_probe_due(&front_guard, &adapter, t)) return;
+
+    // Do not probe during a search or active session. Report blocked work
+    // at a bounded cadence, but retry on the first idle main-loop tick.
+    static long long next_notice;
+    const char *busy = requested ? "pairing-request" : front_radio_blocker(true);
+    if (busy) {
+        if (t >= next_notice && (front_guard.last == FRONT_FW_MISMATCH ||
+            (!front_guard.observed.path[0] && !allplay_native_pairing(&adapter) && front_bt_mounted()))) {
+            front_deferred(adapter.role, "probe", busy, 1000);
+            next_notice = t + 10000;
+        }
         return;
+    }
+    next_notice = 0;
+    AllplayAdapter current = adapter;
+    if (rear) {
+        // A TCU reboot can leave the rear advertising indefinitely. Only
+        // observe the managed front. A warm result never moves an active link.
+        if (!rootd_adapter_stack_is("bluez-tcu")) {
+            rootd_front_forget(&front_guard);
+            front_guard.next_probe = t + 10000;
+            return;
+        }
+        const char *reason = NULL;
+        if (!front_bt_marker_present()) reason = "front-marker-missing";
+        else if (!ensure_bus()) reason = "system-bus-unavailable";
+        else {
+            int found = rootd_adapter_find(bus, ADAPTER_FRONT, NULL, &current, NULL);
+            if (found < 0) reason = "inventory-unavailable";
+            else if (!found) reason = "front-missing";
+            else if (allplay_native_pairing(&current)) reason = "not-tcu";
+        }
+        if (reason) {
+            rootd_front_forget(&front_guard);
+            front_guard.next_probe = now_ms() + 3000;
+            front_deferred(adapter.role, "lookup", reason, 3000);
+            return;
+        }
+    }
     FrontPatch patch = {0};
-    FrontFirmware fw = ensure_bus() ? rootd_front_probe(bus, &adapter, &patch) : FRONT_FW_UNKNOWN;
-    if (!front_guard.observed.path[0] || fw != front_guard.last ||
+    FrontFirmware fw = FRONT_FW_UNKNOWN;
+    if (ensure_bus()) fw = rootd_front_probe(bus, &current, &patch);
+    else patch.failure = "system-bus-unavailable";
+    if (!allplay_same_adapter(&front_guard.observed, &current) || fw != front_guard.last ||
         !rootd_front_same_patch(&front_guard.patch, &patch)) {
         next_bluetooth_log = 0;
         logmsg("front Bluetooth: hci%u firmware %s (LMP 0x%04X, RAM 0x%04X, expected 0x%04X)",
-               adapter.index, rootd_patch_label(fw), patch.lmp, patch.patch, patch.expected.patch);
+               current.index, rootd_patch_label(fw), patch.lmp, patch.patch, patch.expected.patch);
+        if (front_guard.attempts && !allplay_native_pairing(&current) && fw != FRONT_FW_UNKNOWN)
+            logmsg("front Bluetooth: recovery verification attempt=%u/2 result=%s",
+                   front_guard.attempts, rootd_patch_label(fw));
     }
-    FrontAction action = rootd_front_sample(&front_guard, &adapter, t, fw, &patch);
-    if (front_phone.id[0] && fw == FRONT_FW_WARM) {
-        // The firmware probe confirmed bluez-tcu. Consume the request before
-        // the call, even if btd refuses it or the phone is already connected.
+    t = now_ms();
+    FrontAction action = rootd_front_sample(&front_guard, &current, t, fw, &patch);
+    if (!rear && front_phone.id[0] && fw == FRONT_FW_WARM) {
         char id[DEVICE_ID_SIZE];
         if (rootd_front_phone_take(&front_phone, &adapter, now_ms(), id) &&
-            front_repair_allowed() && !rootd_iap2_busy() && !rootd_control_pending()) {
+            !front_repair_blocker(false)) {
             bool sent = rootd_adapter_front_reconnect(bus, &adapter, id);
             logmsg("front Bluetooth: one-time native phone reconnect %s",
                    sent ? "requested" : "skipped or refused");
         }
     }
-    if (action == FRONT_WAIT || !front_repair_allowed())
-        return;
-
-    // The receiver, phone, media player or an incoming discovery may have
-    // become busy between probes. A timeout is never authority to power down.
-    FrontStore state = rootd_front_store_inspect(FRONT_BT_STORE);
-    if ((state != FRONT_STORE_ABSENT && state != FRONT_STORE_SYNERGY) ||
-        !rootd_front_parked() ||
-        !front_mismatch_confirmed(&adapter, &patch) ||
-        !rootd_adapter_front_idle(bus, &adapter) || !front_repair_allowed()) {
-        front_guard.next_probe = now_ms() + 15000;
+    if (fw == FRONT_FW_WARM || allplay_native_pairing(&current)) return;
+    if (action == FRONT_WAIT) {
+        const char *why = fw == FRONT_FW_UNKNOWN ? patch.failure :
+                          t < front_guard.retry_after && front_guard.attempts < 2 ?
+                          "retry-cooldown" : "confirm-mismatch";
+        front_deferred(adapter.role, "sample", why, front_guard.next_probe - t);
         return;
     }
-    AllplayAdapter current = adapter;
+
+    AllplayAdapter active = adapter;
+    const char *stage = "preflight";
+    const char *reason = front_preflight(&current, &active, &patch, false, &stage);
+    if (reason) {
+        int delay = front_guard.observed.path[0] ? 3000 : 1000;
+        front_guard.next_probe = now_ms() + delay;
+        front_deferred(active.role, stage, reason, delay);
+        return;
+    }
     FrontPhoneRetry retry = front_phone;
-    if (action == FRONT_REPAIR && !retry.id[0])
+    if (!rear && action == FRONT_REPAIR && !retry.id[0])
         rootd_front_phone_arm(&retry, &adapter, rootd_phones_previous(), false, now_ms());
     rootd_reconnect_ready(false);
-    bluetooth_disable();
+    if (!bluetooth_disable())
+        logmsg("front Bluetooth: advertising cleanup incomplete, rechecking both controllers");
     bt_state = BT_STARTING;
     actual_bt = 0;
     publish_switches(0, pending_switches());
-    // Stopping the profile dispatcher can take time. Check again before
-    // touching a vehicle service and leave normal registration to bt_tick
-    // if a driver request, connection or gear change has intervened.
-    if (!running || !rootd_front_parked() || !ensure_bus() ||
-        !front_mismatch_confirmed(&current, &patch) ||
-        !rootd_adapter_front_idle(bus, &current) || !running ||
-        rootd_control_pending() || !front_receiver_idle() || !front_bt_mounted() ||
-        !rootd_adapter_stack_is("bluez-tcu")) {
+    stage = "after-stop";
+    reason = front_preflight(&current, &active, &patch, true, &stage);
+    if (!reason && !rootd_front_begin(&front_guard, action, now_ms())) reason = "retry-budget";
+    if (reason) {
+        front_deferred(active.role, stage, reason, 5000);
         last_bt_tick = now_ms();
         next_switch_check = 0;
         return;
     }
-    if (!rootd_front_begin(&front_guard, action, now_ms())) return;
     front_phone = action == FRONT_REPAIR ? retry : (FrontPhoneRetry){0};
     if (action == FRONT_FALLBACK) {
         // This is a final return to Synergy. Never hand it back to BlueZ
@@ -1396,16 +1511,21 @@ static void front_guard_tick(void) {
     // Stop the H4 attachment and tunnel together via the stock Bluetooth
     // lifecycle. A btd restart alone leaves the UART owned by btattach.
     // Always request wake, even after a partial sleep or termination.
-    if (!front_bt_service("sleep", NULL)) {
+    int sleep_status = front_bt_service("sleep", NULL);
+    if (!sleep_status) {
         front_bt_unmount();
         if (front_bt_mounted())
             logmsg("front Bluetooth: could not return to OEM stack");
     } else {
-        logmsg("front Bluetooth: OEM sleep incomplete, leaving stack selection alone");
+        logmsg("front Bluetooth: OEM sleep incomplete (status %d), leaving stack selection alone",
+               sleep_status);
     }
     int wake_status = front_bt_service("wake", NULL);
-    if (wake_status)
-        front_bt_service("start", "qtcar-bluetooth");
+    if (wake_status) {
+        int client_status = front_bt_service("start", "qtcar-bluetooth");
+        logmsg("front Bluetooth: OEM wake failed (status %d), client start status %d",
+               wake_status, client_status);
+    }
     if (front_guard.fallback) {
         if (wake_status || front_bt_mounted() || !rootd_adapter_stack_is("qca-tcu"))
             logmsg("front Bluetooth: Synergy restoration unconfirmed, leaving front alone");
@@ -2207,7 +2327,7 @@ static int serve(void) {
             now_ms() >= front_phone.expires || radio.repair || !front_receiver_idle() ||
             (adapter.path[0] && strcmp(adapter.address, front_phone.adapter))))
             front_phone = (FrontPhoneRetry){0};
-        if (!requested && !rootd_discovery_active()) front_guard_tick();
+        front_guard_tick(requested);
 #endif
         if (requested || rootd_discovery_active()) {
             bool available = bt_state == BT_ADVERTISING && actual_bt == 1 &&
@@ -2217,8 +2337,10 @@ static int serve(void) {
 #ifndef ALLPLAY_HOSTED
             if (!active && requested && pair.action == PAIR_DISCOVER &&
                 !allplay_native_pairing(&adapter) && front_guard.last == FRONT_FW_MISMATCH &&
-                allplay_same_adapter(&adapter, &front_guard.observed) && front_bt_mounted())
+                allplay_same_adapter(&adapter, &front_guard.observed) && front_bt_mounted()) {
+                logmsg("front Bluetooth: search deferred reason=patch-mismatch hci%u", adapter.index);
                 available = false;
+            }
 #endif
             if (available && requested && pair.action == PAIR_DISCOVER)
                 rootd_reconnect_ready(false);

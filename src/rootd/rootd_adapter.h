@@ -40,8 +40,9 @@ typedef enum { FRONT_FW_UNKNOWN, FRONT_FW_MISMATCH, FRONT_FW_WARM } FrontFirmwar
 // This value is not the controller's RAM patch ID. Failure clears *lmp.
 bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *adapter, uint16_t *lmp);
 bool rootd_adapter_front_marker(const AllplayAdapter *adapter);
-// Uncertain identity, missing properties and incomplete inventories are never idle.
-bool rootd_adapter_front_idle(DBusConnection *bus, const AllplayAdapter *adapter);
+// NULL only for an idle, verified controller. Check the native stack on
+// front and the live BlueZ inventory on either seat before a TCU repair.
+const char *rootd_adapter_repair_blocker(DBusConnection *bus, const AllplayAdapter *adapter);
 // One request to the native front stack, never a BlueZ policy or bond change.
 // The caller must first confirm bluez-tcu and select a specific paired phone.
 bool rootd_adapter_front_reconnect(DBusConnection *bus, const AllplayAdapter *adapter, const char *id);

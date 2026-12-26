@@ -201,8 +201,7 @@ static bool parse_lmp(const char *text, uint16_t *lmp) {
     return true;
 }
 
-static DBusMessage *native_front(DBusConnection *bus, const AllplayAdapter *a,
-                                 bool idle, uint16_t *lmp) {
+static DBusMessage *native_front(DBusConnection *bus, const AllplayAdapter *a, uint16_t *lmp) {
     uint16_t index;
     if (!bus || !a || a->role != ADAPTER_FRONT || a->owner[0] != ':' ||
         strncmp(a->path, HCI_PREFIX, sizeof HCI_PREFIX - 1) ||
@@ -214,10 +213,20 @@ static DBusMessage *native_front(DBusConnection *bus, const AllplayAdapter *a,
     const char *hw;
     if (same_address(props, "adapterAddress", a) &&
         flag_is(props, "adapterAbnormal", false) &&
-        field(props, "adapterHardwareVersion", DBUS_TYPE_STRING, &hw) && parse_lmp(hw, lmp) &&
-        (!idle || (flag_is(props, "phoneConnected", false) &&
-                   flag_is(props, "mediaplayerConnected", false)))) return reply;
+        field(props, "adapterHardwareVersion", DBUS_TYPE_STRING, &hw) && parse_lmp(hw, lmp))
+        return reply;
     dbus_message_unref(reply);
+    return NULL;
+}
+
+static const char *native_idle_blocker(DBusMessage *native) {
+    DBusMessageIter args, props;
+    dbus_message_iter_init(native, &args);
+    dbus_message_iter_recurse(&args, &props);
+    if (!flag_is(props, "phoneConnected", false))
+        return flag_is(props, "phoneConnected", true) ? "phone-connected" : "phone-state-unknown";
+    if (!flag_is(props, "mediaplayerConnected", false))
+        return flag_is(props, "mediaplayerConnected", true) ? "media-connected" : "media-state-unknown";
     return NULL;
 }
 
@@ -244,7 +253,7 @@ bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *a, uint
     if (!lmp) return false;
     *lmp = 0;
     uint16_t value;
-    DBusMessage *native = native_front(bus, a, false, &value);
+    DBusMessage *native = native_front(bus, a, &value);
     if (!native) return false;
     DBusMessageIter props;
     DBusMessage *reply = get_all(bus, BLUEZ, a->path, ADAPTER, &props, 500);
@@ -259,9 +268,9 @@ bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *a, uint
 
 // Do not filter by pairing, UUID or phone class here. Even a transient device
 // can have a live connection that would be lost during front recovery.
-static bool front_idle_inventory(DBusMessage *reply, const AllplayAdapter *a, const char *phone) {
+static const char *inventory_blocker(DBusMessage *reply, const AllplayAdapter *a, const char *phone) {
     if (!dbus_message_has_sender(reply, a->owner) ||
-        !dbus_message_has_signature(reply, "a{oa{sa{sv}}}")) return false;
+        !dbus_message_has_signature(reply, "a{oa{sa{sv}}}")) return "bluez-owner-or-reply";
     bool found = false, verified = false;
     size_t len = strlen(a->path);
     DBusMessageIter args, objects;
@@ -284,55 +293,64 @@ static bool front_idle_inventory(DBusMessage *reply, const AllplayAdapter *a, co
             dbus_message_iter_next(&iface);
             dbus_message_iter_recurse(&iface, &props);
             if (!strcmp(name, ADAPTER) && !strcmp(path, a->path)) {
-                if (found || !same_address(props, "Address", a) ||
-                    !flag_is(props, "Powered", true) || !flag_is(props, "Discovering", false))
-                    return false;
+                if (found || !same_address(props, "Address", a)) return "adapter-identity-changed";
+                if (!flag_is(props, "Powered", true)) return "adapter-power-unconfirmed";
+                if (!flag_is(props, "Discovering", false))
+                    return flag_is(props, "Discovering", true) ? "discovery-active" : "discovery-unknown";
                 found = true;
             } else if (!strcmp(name, BLUEZ ".Device1")) {
                 const char *parent;
                 bool child = !strncmp(path, a->path, len) && path[len] == '/';
                 if (!field(props, "Adapter", DBUS_TYPE_OBJECT_PATH, &parent) ||
-                    child != (!strcmp(parent, a->path)) ||
-                    (child && !flag_is(props, "Connected", false))) return false;
+                    child != (!strcmp(parent, a->path))) return "device-parent-unknown";
+                if (child && !flag_is(props, "Connected", false))
+                    return flag_is(props, "Connected", true) ? "device-connected" : "connection-unknown";
                 if (phone && device_on_adapter(a, path) && !strcmp(path + len + 5, phone)) {
                     const char *address;
                     char mac[18];
                     if (verified || !field(props, "Address", DBUS_TYPE_STRING, &address) ||
                         !allplay_normalize_address(address, mac) || !flag_is(props, "Paired", true) ||
                         !flag_is(props, "Bonded", true) || !flag_is(props, "Trusted", true) ||
-                        !flag_is(props, "Blocked", true)) return false;
+                        !flag_is(props, "Blocked", true)) return "bond-changed";
                     for (int i = 2; i < 17; i += 3) mac[i] = '_';
-                    if (strcmp(mac, phone)) return false;
+                    if (strcmp(mac, phone)) return "phone-identity-changed";
                     verified = true;
                 }
             }
         }
     }
-    return found && (!phone || verified);
+    if (!found) return "adapter-missing";
+    return phone && !verified ? "phone-missing" : NULL;
 }
 
-static bool front_idle(DBusConnection *bus, const AllplayAdapter *a, DBusMessage *native,
-                       const char *id) {
+static const char *idle_blocker(DBusConnection *bus, const AllplayAdapter *a, DBusMessage *native,
+                                const char *id) {
     DBusMessage *request = dbus_message_new_method_call(BLUEZ, "/",
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
     DBusMessage *reply = call(bus, request, 800, NULL);
-    bool idle = reply && front_idle_inventory(reply, a, id) && same_front_owner(bus, native);
-    if (idle && id) {
+    if (!reply) return "bluez-inventory-unavailable";
+    const char *reason = inventory_blocker(reply, a, id);
+    if (!reason && native && !same_front_owner(bus, native)) reason = "native-owner-changed";
+    if (!reason && id) {
         PairedDevices list;
-        idle = devices_parse(reply, &list, a) && list.count == 1 &&
-               !strcmp(list.items[0].id, id) && list.items[0].flags == (DEVICE_IAP | DEVICE_BLOCKED);
+        if (!devices_parse(reply, &list, a) || list.count != 1 ||
+            strcmp(list.items[0].id, id) || list.items[0].flags != (DEVICE_IAP | DEVICE_BLOCKED))
+            reason = "phone-list-changed";
     }
-    if (reply) dbus_message_unref(reply);
-    return idle;
+    dbus_message_unref(reply);
+    return reason;
 }
 
-bool rootd_adapter_front_idle(DBusConnection *bus, const AllplayAdapter *a) {
+const char *rootd_adapter_repair_blocker(DBusConnection *bus, const AllplayAdapter *a) {
+    if (!bus || !a || !a->path[0] || a->owner[0] != ':') return "invalid-controller";
+    if (a->role == ADAPTER_REAR) return idle_blocker(bus, a, NULL, NULL);
     uint16_t lmp;
-    DBusMessage *native = native_front(bus, a, true, &lmp);
-    if (!native) return false;
-    bool idle = front_idle(bus, a, native, NULL);
+    DBusMessage *native = native_front(bus, a, &lmp);
+    if (!native) return "native-front-unverified";
+    const char *reason = native_idle_blocker(native);
+    if (!reason) reason = idle_blocker(bus, a, native, NULL);
     dbus_message_unref(native);
-    return idle;
+    return reason;
 }
 
 // The stack can expose compact or separated IDs. Send its original spelling,
@@ -380,14 +398,14 @@ static bool native_phone_call(DBusConnection *bus, const char *owner, const char
 bool rootd_adapter_front_reconnect(DBusConnection *bus, const AllplayAdapter *a, const char *id) {
     if (allplay_native_pairing(a) || !device_id_valid(id)) return false;
     uint16_t lmp;
-    DBusMessage *native = native_front(bus, a, true, &lmp);
+    DBusMessage *native = native_front(bus, a, &lmp);
     if (!native) return false;
     const char *owner = dbus_message_get_sender(native);
     const char *raw = native_phone_id(native, id);
-    bool ok = raw && owner && owner[0] == ':' &&
+    bool ok = !native_idle_blocker(native) && raw && owner && owner[0] == ':' &&
               native_phone_call(bus, owner, "devicePaired", raw, true) &&
               native_phone_call(bus, owner, "deviceTrusted", raw, true) &&
-              front_idle(bus, a, native, id) &&
+              !idle_blocker(bus, a, native, id) &&
               native_phone_call(bus, owner, "connectDevice", raw, false);
     dbus_message_unref(native);
     return ok; // Request accepted. Device1 still owns the actual connection state.

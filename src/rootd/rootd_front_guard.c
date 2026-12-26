@@ -52,10 +52,16 @@ static bool vehicle_value(const char *name, char out[32]) {
     return read_value("/usr/local/bin/lv", name, "1", out);
 }
 
-bool rootd_front_parked(void) {
+const char *rootd_front_park_blocker(void) {
     char gear[32], speed[32];
-    return vehicle_value("VAPI_vehicleSpeed", speed) && vehicle_value("VAPI_shiftState", gear) &&
-           rootd_front_stationary(gear, speed);
+    if (!vehicle_value("VAPI_vehicleSpeed", speed)) return "speed-read-failed";
+    if (!vehicle_value("VAPI_shiftState", gear)) return "gear-read-failed";
+    if (strcmp(gear, "\"P\"")) return "park-not-confirmed";
+    return rootd_front_stationary(gear, speed) ? NULL : "zero-speed-not-confirmed";
+}
+
+bool rootd_front_parked(void) {
+    return !rootd_front_park_blocker();
 }
 
 static bool service_down(const char *path) {
@@ -128,6 +134,12 @@ AdapterRole rootd_front_target(const FrontGuard *g, AdapterRole requested) {
     return g->attempts ? ADAPTER_FRONT : requested;
 }
 
+bool rootd_front_watch_rear(const FrontGuard *g, AdapterRole requested, AdapterRole active) {
+    // A temporary selection during a TCU outage differs from a pinned rear
+    // or the terminal fallback after exhausting the front repair budget.
+    return active == ADAPTER_REAR && requested == ADAPTER_UNKNOWN && !g->fallback;
+}
+
 bool rootd_front_probe_due(const FrontGuard *g, const AllplayAdapter *a, long long now) {
     return !g->fallback && a->role == ADAPTER_FRONT && !a->native_bcm &&
            (now >= g->next_probe || !allplay_same_adapter(a, &g->observed));
@@ -164,7 +176,13 @@ FrontAction rootd_front_sample(FrontGuard *g, const AllplayAdapter *a, long long
     }
     // Require fresh evidence after the second attempt too. Neither a
     // missing controller nor the passage of time proves that it failed.
-    if (!consecutive) return FRONT_WAIT;
+    // A newly attached TCU may have lost its RAM patch. Confirm promptly
+    // with a second independent read. Never spend an attempt on a deferral.
+    if (!consecutive) {
+        g->next_probe = now + 2000;
+        return FRONT_WAIT;
+    }
+    if (now >= g->retry_after || g->attempts >= 2) g->next_probe = now + 3000;
     if (g->attempts >= 2) return FRONT_FALLBACK;
     return now >= g->retry_after ? FRONT_REPAIR : FRONT_WAIT;
 }
