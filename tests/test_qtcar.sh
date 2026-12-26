@@ -64,15 +64,23 @@ if [ "$1" != 0 ]; then
     grep -Fq "bound AllPlayView xid=$1" "$log"
     grep -Fq "AllPlay: layout controller ready, window signals=1" "$log"
     grep -Fq '[AllPlayRequest] source=poll count=2' "$log"
-    awk '/\[AllPlayRequest\] command=expand / { order = order "E" }
+    expected=ES
+    if [ "$scenario" = explicit-tmp ]; then expected=ESE; fi
+    awk -v expected="$expected" '/\[AllPlayRequest\] command=expand / { order = order "E" }
          /\[AllPlayRequest\] command=shrink / { order = order "S" }
-         END { exit (order != "ES") }' "$log"
+         END { exit (order != expected) }' "$log"
     grep -Fq "AllPlay: blind spot visibility signal=1" "$log"
     grep -F "PASS native layers: cluster < AllPlay 1920x1040 < climate and driver menu < camera" "$log"
     grep -Fq "AllPlay: park assist signal=1" "$log"
-    grep -Fq "AllPlay: driver alert signals=8" "$log"
+    grep -Fq "AllPlay: driver alert signals=9" "$log"
+    grep -F "PASS native forward collision notification shown and cleared" "$log"
+    [ "$(grep -Fc 'PASS native FCW chime requests' "$log")" -eq 2 ]
     grep -Fq "AllPlay: native touch slots=2" "$log"
     case "$scenario" in
+        explicit-tmp)
+            grep -F 'PASS FCW shrink and delayed restore without stopping chime' "$log"
+            grep -F 'PASS short FCW between layout refreshes' "$log"
+            grep -F 'PASS wheel warning restore after foreground loss' "$log" ;;
         registered)
             grep -F 'PASS launcher restored, stable entry and view' "$log"
             [ "$(grep -Fc 'set app available app= AllPlay' "$log")" -eq 2 ]

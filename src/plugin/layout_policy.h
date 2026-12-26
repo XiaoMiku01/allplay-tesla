@@ -85,7 +85,7 @@ class LayoutPolicy {
     bool lastWide = false, lastPark = false;
     long long lastForeground = -1000;
     long long deadline = 0, retry = 0, nextShrink = 0;
-    bool rightOpened = false;
+    bool rightOpened = false, driverRestore = false;
     long long rightSince = -1;
     struct Wake {
         bool pending = false, selected = false, seenActive = false;
@@ -130,20 +130,23 @@ class LayoutPolicy {
         wake = {};
         restore = Layout::Off;
         lastForeground = -1000;
-        rightOpened = false;
+        rightOpened = driverRestore = false;
         rightSince = -1;
     }
 
     void resetTimers(long long now) {
         deadline = now + restoreTimeoutMs;
         retry = now;
-        rightOpened = false;
+        rightOpened = driverRestore = false;
         rightSince = -1;
     }
 
     void interrupted(const WindowState &s, long long now) {
         legacyFullRequested.reset();
-        if (s.otherApp) {
+        const bool recent = now - lastForeground <= foregroundGraceMs;
+        // Don't turn a passive wait for foreground after a driver alert into
+        // a Select request when an unrelated camera appears much later.
+        if (s.otherApp || (driverRestore && !s.active && !recent)) {
             cancelRestore();
         } else if (wake.pending) {
             // The camera can dismiss a still-opening window. Keep the wake
@@ -153,7 +156,6 @@ class LayoutPolicy {
         } else if (restore == Layout::Off) {
             // The host may drop foreground or shrink before a popup or gear
             // notification. A second interruption keeps the original width.
-            const bool recent = now - lastForeground <= foregroundGraceMs;
             if (s.active || recent)
                 restore = s.wide || s.presented || wantWide || (recent && lastWide)
                         ? Layout::Full : Layout::Right;
@@ -184,9 +186,10 @@ class LayoutPolicy {
             if (s.screen != ScreenState::Ready || now - wake.readySince < wakeSettleMs ||
                 !s.connected || !fullWidthGear(s.gear) || s.needsCluster()) return Action::Idle;
         }
-        // Warnings can overlap and outlast the restore timeout. Start
-        // a fresh retry budget when the last one clears.
-        if (rightOpened && s.needsCluster()) deadline = 0;
+        // A driver warning may temporarily leave QtCar with no active app.
+        // Never select it here. Give the host time to return it after the
+        // last warning, and don't time out a still-active window under a popup.
+        if (rightOpened && (s.needsCluster() || (driverRestore && s.active))) deadline = 0;
         else if (!deadline) deadline = now + restoreTimeoutMs;
         // Once the window has opened, the configured hold is additional
         // to the retry budget. Even a 10 s hold must be able to complete.
@@ -198,7 +201,7 @@ class LayoutPolicy {
             // Never reselect after a swipe closed the window. Allow a camera
             // signal just after foreground loss to restart the sequence.
             rightSince = -1;
-            if (now - lastForeground > foregroundGraceMs) cancelRestore();
+            if (!driverRestore && now - lastForeground > foregroundGraceMs) cancelRestore();
             return Action::Idle;
         }
         if (rightOpened) lastForeground = now;
@@ -232,6 +235,7 @@ class LayoutPolicy {
         if (wake.pending && !wake.delayed) return expand();
         if (!rightOpened) {
             rightOpened = true;
+            driverRestore = s.driverAlert;
             lastForeground = now;
             deadline = s.needsCluster() ? 0 : now + restoreTimeoutMs;
         }
@@ -351,7 +355,11 @@ public:
                 wake.delayed = true;
                 deadline = 0;
             }
-            if (s.active && (s.wide || s.presented || wantWide)) {
+            // The controller can detach the full surface before update()
+            // sees the alert. Only inherit a recently confirmed full window.
+            const bool recentFull = s.driverAlert && lastWide &&
+                                    now - lastForeground <= foregroundGraceMs;
+            if ((s.active && (s.wide || s.presented || wantWide)) || recentFull) {
                 if (restore == Layout::Off) {
                     restore = Layout::Full;
                     resetTimers(now);
@@ -360,7 +368,13 @@ public:
                 }
                 wantWide = false;
             }
-            if (restore == Layout::Full) rightSince = -1;
+            if (restore == Layout::Full) {
+                rightSince = -1;
+                if (rightOpened) {
+                    if (s.driverAlert) driverRestore = true;
+                    deadline = 0;
+                }
+            }
             if (s.active && (s.wide || s.presented)) return Action::Shrink;
         }
 

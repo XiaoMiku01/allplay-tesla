@@ -97,6 +97,16 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 
 查看 `[AllPlayRequest]`，`source=notify` 表示收到了属性通知，`source=poll` 表示主动读取发现队列。`legacyFullRequested=1` 表示等窗口就绪，`present=1` 表示策略发出呈现动作。实际结果需对照 `[AllPlayLayer]`。`allplay-layout` 覆盖提前点击、取消、超时及阻止条件。隔离的 QtCar 测试在绑定前写入展开和收窄，核对无通知时也只按顺序处理一次。
 
+### AP 方向盘提醒与前撞预警
+
+- `driver_alerts.h` 独立判断 `DAS_autopilotHandsOnState` 和 `DAS_longCollisionWarning`，不要求启用 FSD。2026.2.11 和 2026.26.200.11 的前撞枚举中，1 至 12 触发收窄，0、保留值、SNA 和缺失值不触发。收到有效前撞信号后保留到下一次布局处理，避免同一轮事件中预警已解除而漏掉收窄。
+- 布局还读取普通 `ClusterNotifications` 中的原厂前撞提示，覆盖可视化单独发出 `drivableSpaceFCWNotification` 的情况。用本地化标题、空副标题、图标、样式和标识完整匹配，避免误判共用图标的其他提示。信号缺失时由 100 毫秒布局轮询补查。
+- 全屏时出现预警，AllPlay 退回右侧。若 QtCar 先移走全屏内容，策略可沿用最近 700 毫秒内确认的全屏状态。预警期间短暂失去前台不会丢掉恢复请求。等最后一项警示或泊车辅助解除、右窗回到前台且允许显示、无遮挡并稳定后，再按设置的秒数计时。期间再次预警会重置计时。原本为右窗、手动收窄或切换应用时不自动展开。
+- 预警恢复只等待前台返回，不主动选中应用。预警结束后一直不在前台时，等待上限为 10 秒加设置的延时。倒车与相机沿用各自的恢复策略。
+- 插件只读前撞信号与通知，不确认或清除原厂提示，也不调用蜂鸣播放、停止或静音接口。由 QtCar 根据预警类型决定是否发声，收窄与蜂鸣条件彼此独立。
+
+运行 `ctest --test-dir build -R '^(allplay-layout|audio-route)$' --output-on-failure` 检查布局与音频路由。用 `tests/test_allplay_native.sh --qtcar` 在 200.11 隔离宿主检查方向盘提醒、前撞通知增删和 1920 → 1180 → 1920 的窗口变化。测试进程在插件绑定前后调用原厂 `ForwardCollisionChime` 和 `QtCarSceneAudio`，在音频服务入口记录请求，核对前车预警、连续播放、单次播放和显式停止的顺序，确保窗口切换未额外停止蜂鸣。该测试不连接扬声器，无法验证最终出声和音量。
+
 ## 构建环境
 
 目标平台为 Linux x86-64，参考固件为 QtCar 2026.26.200.11。

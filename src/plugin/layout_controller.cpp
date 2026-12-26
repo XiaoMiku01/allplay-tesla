@@ -163,6 +163,9 @@ class LayoutController final : public QObject {
     // the space between the host's status bar and bottom dock.
     bool presented = false, recheckLayers = false;
     QPointer<QObject> cluster, cards, cardLayer, cardBelow, cardAbove;
+    QPointer<QObject> clusterNotifications;
+    qint64 nextNotificationCheck = 0;
+    bool pendingCollision = false;
     QRect cardFrame;
     QSize restoreSize;
     LayoutPolicy policy;
@@ -585,7 +588,8 @@ class LayoutController final : public QObject {
         unsigned watched = 0;
         for (const char *key : driver_alerts::watched) {
             auto *value = findQtCarValue(key);
-            if (value && observe(value, "valueChanged(DataValue*)", 2, Qt::AutoConnection))
+            const int slot = key == driver_alerts::forwardCollision ? 11 : 2;
+            if (value && observe(value, "valueChanged(DataValue*)", slot, Qt::AutoConnection))
                 ++watched;
             else
                 std::fprintf(stderr, "AllPlay: polling driver alert %s\n", key);
@@ -640,7 +644,8 @@ class LayoutController final : public QObject {
             (launcher && reinterpret_cast<AppLauncher *>(launcher.data())->isOpen());
         s.allowed = appWindow()->appIsAllowed();
         s.parkAssist = readQtCarValue(parkAssistActive).toBool();
-        s.driverAlert = driver_alerts::active(integerValue);
+        s.driverAlert = driver_alerts::active(integerValue) ||
+                        hasCollisionNotification(clusterNotifications);
         // The center display decides whether to accept a native request.
         // Reflect only the width actually granted to the content view.
         s.wide = contentSize().width() > 1180;
@@ -910,8 +915,14 @@ class LayoutController final : public QObject {
             refreshSoon();
         } else if (id == 10) {
             hideSchedulerBeforePaint(sender());
+        } else if (id == 11) {
+            // A short FCW may clear before the next GUI refresh. Remember
+            // the assertion, but leave all layout changes to the event loop.
+            if (driver_alerts::collisionActive(integerValue(driver_alerts::forwardCollision)))
+                pendingCollision = true;
+            refreshSoon();
         }
-        return id - 11;
+        return id - 12;
     }
 
     QList<unsigned> takeRequests(bool poll) {
@@ -1023,6 +1034,12 @@ class LayoutController final : public QObject {
         checkUpdatePrompt();
         if (!guard) return;
         if (!window || !center || !theAppViewManager || !theCenterDisplay) { deleteLater(); return; }
+        if (!clusterNotifications && clock.elapsed() >= nextNotificationCheck) {
+            clusterNotifications = findClusterNotifications(center);
+            nextNotificationCheck = clock.elapsed() + 1000;
+            if (clusterNotifications)
+                tryObserve(clusterNotifications, "visibleIconIdChanged(QVariant)", 2, Qt::AutoConnection);
+        }
         for (int i = blockers.size()-1; i >= 0; --i) {
             auto *popup = reinterpret_cast<PopupView *>(blockers.at(i).data());
             if (!popup || !popup->isPopupActive()) blockers.removeAt(i);
@@ -1084,6 +1101,13 @@ class LayoutController final : public QObject {
         }
         const Layout previous = policy.savedLayout();
         const bool deferred = policy.fullRequestPending();
+        if (pendingCollision) {
+            pendingCollision = false;
+            if (!s.driverAlert) {
+                s.driverAlert = true;
+                refreshSoon(); // Recheck the clear and start the configured delay.
+            }
+        }
         const Action action = policy.update(s, requestCode, clock.elapsed());
         if (requestCode || deferred != policy.fullRequestPending()) {
             const char *command = requestCode == ALLPLAY_EXPAND ? "expand" :

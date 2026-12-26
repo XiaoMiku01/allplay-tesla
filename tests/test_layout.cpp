@@ -858,6 +858,21 @@ void driverAlertInputs() {
         });
     };
     CHECK(!active());
+    for (int warning = -1; warning <= 16; ++warning) {
+        values["DAS_longCollisionWarning"] = warning;
+        CHECK(active() == (warning >= 1 && warning <= 12));
+    }
+    // Neither acknowledgement may clear the other warning.
+    values["DAS_longCollisionWarning"] = 6;
+    values["DAS_autopilotHandsOnState"] = 3;
+    CHECK(active());
+    values["DAS_autopilotHandsOnState"] = 1;
+    CHECK(active());
+    values["DAS_autopilotHandsOnState"] = 3;
+    values["DAS_longCollisionWarning"] = 0;
+    CHECK(active());
+    values["DAS_autopilotHandsOnState"] = 1;
+    CHECK(!active());
     values["GUI_driverAttentionMonitoringActive"] = 1;
     values["GUI_showingPrimaryContextMessage"] = 1;
     values["APP_ADDWSystemStatus"] = 1; // monitoring active
@@ -888,6 +903,83 @@ void driverAlertInputs() {
     values["APP_DDAWSystemStatus"] = 2;
     values["GUI_driverDrowsinessWarningEnabled"] = 1;
     CHECK(!active());
+}
+
+// Exercise the actual input predicate and the policy together. No FSD state
+// or alert image accompanies the hands-on or forward collision warning here.
+void driverWarningRecovery() {
+    for (unsigned seconds : {1u, 5u, 10u}) {
+        for (bool collision : {false, true}) {
+            LayoutPolicy p;
+            p.configureRestore(false, seconds);
+            auto s = parked();
+            s.gear = Gear::Drive;
+            CHECK(p.update(s, ALLPLAY_EXPAND, 0) == Action::Present);
+            s.wide = s.presented = true;
+            CHECK(p.update(s, 0, 100) == Action::Idle);
+            int hands = collision ? 1 : 3;
+            int fcw = collision ? 6 : 0;
+            auto tick = [&](int now, unsigned request = 0) {
+                s.driverAlert = driver_alerts::active([&](const char *key) {
+                    if (key == driver_alerts::handsOn) return hands;
+                    if (key == driver_alerts::forwardCollision) return fcw;
+                    return -1;
+                });
+                return p.update(s, request, now);
+            };
+            CHECK(tick(200) == Action::Shrink);
+            s.wide = s.presented = false;
+            CHECK(tick(300, ALLPLAY_EXPAND) == Action::Idle);
+            CHECK(!(p.flags(s) & ALLPLAY_CAN_EXPAND));
+            s.active = s.settled = false;
+            CHECK(tick(1200) == Action::Idle);
+            CHECK(tick(25000) == Action::Idle);
+            hands = 1; // Driver acknowledged the wheel prompt.
+            fcw = 0;
+            CHECK(tick(25100) == Action::Idle); // Don't reopen a closed app.
+            s.active = true;
+            CHECK(tick(26500) == Action::Idle);
+            s.settled = true;
+            CHECK(tick(27000) == Action::Idle);
+            CHECK(p.savedLayout() == Layout::Full);
+            const int due = 27000 + seconds * 1000;
+            CHECK(tick(due - 1) == Action::Idle);
+            CHECK(tick(due) == Action::Present);
+        }
+    }
+}
+
+void driverWarningInterrupted() {
+    enum Scenario { Covered, Opening, Disallowed, Closed, Switched };
+    for (auto scenario : {Covered, Opening, Disallowed, Closed, Switched}) {
+        LayoutPolicy p;
+        auto s = parked();
+        s.gear = Gear::Drive;
+        s.wide = s.presented = true;
+        CHECK(p.update(s, 0, 0) == Action::Idle);
+        // QtCar can already have returned the content to its narrow window
+        // when the first warning reaches the layout policy.
+        s.active = s.wide = s.presented = false;
+        s.driverAlert = true;
+        CHECK(p.update(s, 0, 100) == Action::Idle);
+        CHECK(p.update(s, 0, 2000) == Action::Idle);
+        s.active = true;
+        CHECK(p.update(s, 0, 2100) == Action::Idle);
+        s.driverAlert = false;
+        s.covered = scenario == Covered;
+        s.settled = scenario != Opening;
+        s.allowed = scenario != Disallowed;
+        s.active = scenario != Closed && scenario != Switched;
+        s.otherApp = scenario == Switched;
+        const bool shouldRestore = s.active;
+        CHECK(p.update(s, 0, 2200) == Action::Idle);
+        CHECK(p.update(s, 0, 30000) == Action::Idle);
+        s.active = s.settled = s.allowed = true;
+        s.otherApp = s.covered = false;
+        CHECK(p.update(s, 0, 31000) == Action::Idle);
+        CHECK(p.update(s, 0, 35999) == Action::Idle);
+        CHECK(p.update(s, 0, 36000) == (shouldRestore ? Action::Present : Action::Idle));
+    }
 }
 
 void overlappingWarnings() {
@@ -949,6 +1041,10 @@ void swipeDuringWarning(Warning warning) {
     s.*warning = false;
     CHECK(p.update(s, 0, 2000) == Action::Idle);
     CHECK(p.update(s, 0, 8000) == Action::Idle);
+    // A much later camera should not reopen the swiped-away window.
+    p.cameraShown(s, 8500);
+    p.cameraDismissed(9000);
+    CHECK(p.update(s, 0, 9200) == Action::Idle);
 }
 
 void warningInDrive(Warning warning, bool startedWide) {
@@ -1058,6 +1154,8 @@ int main() {
     cameraWithoutShift(allplay::Gear::Drive);
     hiddenBeforeCamera();
     driverAlertInputs();
+    driverWarningRecovery();
+    driverWarningInterrupted();
     overlappingWarnings();
     driverAlertStayNarrow();
     for (Warning warning : {&WindowState::parkAssist, &WindowState::driverAlert}) {
