@@ -362,9 +362,7 @@ static unsigned long publishedFlagsForWidth(unsigned width) {
     return 0;
 }
 
-static void expandDuringWheelWarning(DisplayView *content) {
-    sampleIndicator(allplay::driver_alerts::handsOn, 3);
-    waitForWidth(content, 1180);
+static void expandDuringWarning(DisplayView *content) {
     require(publishedFlagsForWidth(1180) & ALLPLAY_CAN_EXPAND, "expand button during warning");
     Display *display = X11Utils::display();
     const Window root = DefaultRootWindow(display);
@@ -378,9 +376,8 @@ static void expandDuringWheelWarning(DisplayView *content) {
     while (timer.elapsed() < 350) {
         usleep(10000);
         QCoreApplication::processEvents();
-        require(content->size().width() == 1920, "same wheel warning must not shrink again");
+        require(content->size().width() == 1920, "same warning must not shrink again");
     }
-    std::fputs("PASS manual expand held during wheel warning\n", stderr);
 }
 
 static void checkWheelWarning(DisplayView *content) {
@@ -440,7 +437,10 @@ static void checkCollisionChime(DisplayView *content = nullptr) {
         require(publishedFlagsForWidth(1920) & ALLPLAY_WIDE, "full width after FCW");
         require(chimeRequests == std::vector<int>({0, 1}), "no stop during FCW layout changes");
         std::fputs("PASS FCW shrink and delayed restore without stopping chime\n", stderr);
-        expandDuringWheelWarning(content);
+        sampleIndicator(allplay::driver_alerts::handsOn, 3);
+        waitForWidth(content, 1180);
+        expandDuringWarning(content);
+        std::fputs("PASS manual expand held during wheel warning\n", stderr);
     }
     // A short alert can clear before Qt dispatches the next layout refresh.
     sampleIndicator(allplay::driver_alerts::forwardCollision, 6);
@@ -458,8 +458,77 @@ static void checkCollisionChime(DisplayView *content = nullptr) {
     std::fputs("PASS native FCW chime requests\n", stderr);
 }
 
+// Only this isolated host supplies test frames and adds/removes alerts.
+class VizClient {
+public:
+    static VizClient *instance();
+    void readDirect(const unsigned char *, unsigned int);
+};
+class AlertData;
+class AlertLib {
+public:
+    static AlertLib *instance();
+    const AlertData *dataForAlert(const QString &);
+};
+class AlertList {
+public:
+    static AlertList *instance();
+    void alertAddedByVehicle(const AlertData *);
+    void alertClearedByVehicle(const AlertData *);
+};
+
+static void sampleVisualCollision(bool active) {
+    // APVZ root at 64, vtable at 8. No chime, DAS sample or cluster text.
+    unsigned char frame[72] = {64, 0, 0, 0, 'A', 'P', 'V', 'Z', 56, 0, 8, 0};
+    frame[8 + 0x36] = 4;
+    frame[64] = 56;
+    frame[68] = active;
+    VizClient::instance()->readDirect(frame, sizeof(frame));
+}
+
+static void checkVisualCollision(DisplayView *content) {
+    waitForWidth(content, 1920);
+    const auto before = chimeRequests;
+    sampleVisualCollision(false);
+    sampleVisualCollision(true);
+    waitForWidth(content, 1180);
+    expandDuringWarning(content);
+    const auto *event = AlertLib::instance()->dataForAlert("APP_w260_collisionWarningEvent");
+    require(event, "FCW event in native alert library");
+    auto *alerts = AlertList::instance();
+    alerts->alertAddedByVehicle(event);
+    sampleVisualCollision(false);
+    QCoreApplication::processEvents();
+    require(content->size().width() == 1920, "same FCW event after manual expansion");
+    // Re-arm even while a previous event is still on the list. The full
+    // on/off pulse occurs before the layout controller runs again.
+    sampleVisualCollision(true);
+    sampleVisualCollision(false);
+    waitForWidth(content, 1180);
+    alerts->alertClearedByVehicle(event);
+    waitForWidth(content, 1920);
+    std::fputs("PASS visual FCW without cluster text and short repeat after manual expand\n", stderr);
+
+    alerts->alertAddedByVehicle(event);
+    waitForWidth(content, 1180);
+    require(publishedFlagsForWidth(1180) & ALLPLAY_CAN_EXPAND, "expand during APP_w260");
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 1100) {
+        usleep(10000);
+        QCoreApplication::processEvents();
+        require(content->size().width() == 1180, "wait for FCW event clear");
+    }
+    timer.restart();
+    alerts->alertClearedByVehicle(event);
+    waitForWidth(content, 1920);
+    require(timer.elapsed() >= 1000, "FCW event restore delay");
+    require(chimeRequests == before, "visual FCW must leave native audio requests alone");
+    std::fputs("PASS APP_w260 alone, delayed restore and unchanged chime requests\n", stderr);
+}
+
 // Only the normal notification stack at +0x10 is used by this 200.11 slot.
-// Exercise the native add/remove path without a VizClient or vehicle data.
+// Exercise the native add/remove path without vehicle data.
 class ClusterNotificationsController : public QObject {
 public:
     ClusterNotifications *normal;
@@ -901,6 +970,7 @@ static void exercise(Window source, const QString &scenario) {
         XSync(display, False);
         checkCollisionChime(content);
         checkWheelWarning(content);
+        checkVisualCollision(content);
         foreground = nullptr;
         XDeleteProperty(display, DefaultRootWindow(display), restore);
         cluster->~DisplayView();

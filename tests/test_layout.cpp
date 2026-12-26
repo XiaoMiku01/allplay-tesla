@@ -2,6 +2,7 @@
 #include "layout_policy.h"
 #include "expand_trace.h"
 #include "driver_alerts.h"
+#include "qtcar_fcw.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -301,18 +302,53 @@ void manualFullDuringSlideIn() {
     }
 }
 
+void visualCollisionField() {
+    CHECK(!visualCollisionActive(nullptr));
+    // A different valid placement from the native APVZ fixture, with
+    // another active bool immediately preceding the FCW field.
+    unsigned char frame[76] = {58, 0, 12, 0};
+    auto *root = frame + 60;
+    root[0] = 60;
+    frame[0x34] = 4;
+    root[4] = root[7] = 1;
+    CHECK(!visualCollisionActive(root));
+    frame[0x36] = 7;
+    CHECK(visualCollisionActive(root));
+    root[7] = 0;
+    CHECK(!visualCollisionActive(root));
+    root[7] = 1;
+    frame[0] = 54;
+    CHECK(!visualCollisionActive(root)); // older frame without the field
+    frame[0] = 58;
+    frame[0x36] = 12;
+    CHECK(!visualCollisionActive(root)); // outside the object
+    root[0] = 0;
+    CHECK(!visualCollisionActive(root));
+}
+
 void repeatedCollisionDuringNotice() {
     using namespace driver_alerts;
+    CHECK(withCollisionSources(HandsOn, false, false, false) == HandsOn);
+    const Mask visual = withCollisionSources(0, true, false, false);
+    const Mask event = withCollisionSources(0, false, true, false);
+    const Mask notice = withCollisionSources(0, false, false, true);
+    CHECK(visual == withCollisionSources(ForwardCollision, false, false, false));
+    CHECK(visual == (ForwardCollision | CollisionEvent | CollisionNotice));
+    CHECK(event == (CollisionEvent | CollisionNotice));
+    CHECK(notice == CollisionNotice);
     LayoutPolicy p;
     auto s = parked();
     s.gear = Gear::Drive;
-    s.warnings = ForwardCollision | CollisionNotice;
+    s.warnings = visual;
     CHECK(p.update(s, ALLPLAY_EXPAND, 0) == Action::Present);
     s.wide = s.presented = true;
     CHECK(p.update(s, 0, 50) == Action::Idle);
     // Both changes happen before the next poll. The notification is still up.
-    CHECK(p.observeWarnings(CollisionNotice) == 0);
-    CHECK(p.observeWarnings(s.warnings) == ForwardCollision);
+    CHECK(p.observeWarnings(withCollisionSources(ForwardCollision, true, true, true)) == 0);
+    CHECK(p.observeWarnings(event) == 0);
+    CHECK(p.observeWarnings(notice) == 0);
+    CHECK(p.observeWarnings(event) == CollisionEvent);
+    CHECK(p.observeWarnings(visual) == (ForwardCollision | CollisionEvent));
     CHECK(p.update(s, 0, 100) == Action::Shrink);
 }
 
@@ -1366,8 +1402,10 @@ int main() {
     driverAlertStayNarrow();
     manualFullOverlappingWarnings();
     manualFullDuringSlideIn();
+    visualCollisionField();
     repeatedCollisionDuringNotice();
     for (Warning warning : {driver_alerts::ParkAssist, driver_alerts::HandsOn, driver_alerts::ForwardCollision,
+                            driver_alerts::CollisionEvent, driver_alerts::CollisionNotice,
                             driver_alerts::Takeover, driver_alerts::TakeoverNow, driver_alerts::AlertImage,
                             driver_alerts::Distraction, driver_alerts::Drowsiness}) {
         manualFullDuringWarning(warning);

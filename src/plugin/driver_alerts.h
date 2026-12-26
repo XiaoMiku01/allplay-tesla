@@ -25,8 +25,19 @@ enum : Mask {
     AlertImage = 1u << 0, Takeover = 1u << 1, TakeoverNow = 1u << 2,
     HandsOn = 1u << 3, HandsOnChime = 1u << 4, HandsOnEscalated = 1u << 5,
     ForwardCollision = 1u << 6, CollisionNotice = 1u << 7,
-    Distraction = 1u << 8, Drowsiness = 1u << 9, ParkAssist = 1u << 10
+    Distraction = 1u << 8, Drowsiness = 1u << 9, ParkAssist = 1u << 10,
+    CollisionEvent = 1u << 11
 };
+
+// DAS and the visualization can report the same active FCW. Its alert and
+// notification can appear later and outlive it. A tap covers those echoes
+// but a fresh FCW after a clear must still interrupt a lingering alert.
+constexpr Mask withCollisionSources(Mask warnings, bool visual, bool event, bool notice) {
+    if (visual) warnings |= ForwardCollision;
+    if (event || (warnings & ForwardCollision)) warnings |= CollisionEvent;
+    if (notice || (warnings & CollisionEvent)) warnings |= CollisionNotice;
+    return warnings;
+}
 
 // CollisionWarningNameMap on both supported hosts. Include CutInVehicle (7)
 // even though the chime table skips it. None (0), reserved and SNA (15) are idle.

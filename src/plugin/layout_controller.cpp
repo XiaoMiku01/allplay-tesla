@@ -5,6 +5,7 @@
 #include "layout_policy.h"
 #include "expand_trace.h"
 #include "driver_alerts.h"
+#include "qtcar_fcw.h"
 #include "staged_update.h"
 #include "geofence_filter.h"
 #include "update_prompt.h"
@@ -27,6 +28,17 @@
 #include <cstring>
 #include <dlfcn.h>
 
+class VizClient : public QObject {
+public:
+    static VizClient *instance();
+    const unsigned char *data() const;
+};
+class Alert;
+class AlertList : public QObject {
+public:
+    static AlertList *instance();
+    Alert *findAlertByName(const QString &);
+};
 class AppLauncherInfo;
 class CenterDisplay : public DisplayView {
 public:
@@ -164,6 +176,10 @@ class LayoutController final : public QObject {
     bool presented = false, recheckLayers = false;
     QPointer<QObject> cluster, cards, cardLayer, cardBelow, cardAbove;
     QPointer<QObject> clusterNotifications;
+    QPointer<VizClient> viz;
+    QPointer<AlertList> alerts;
+    const QString collisionEvent = QString::fromLatin1("APP_w260_collisionWarningEvent");
+    unsigned lastCollisionSources = 0;
     qint64 nextNotificationCheck = 0;
     driver_alerts::Mask pendingWarnings = 0;
     QRect cardFrame;
@@ -594,6 +610,16 @@ class LayoutController final : public QObject {
                 std::fprintf(stderr, "AllPlay: polling driver alert %s\n", key);
         }
         std::fprintf(stderr, "AllPlay: driver alert signals=%u\n", watched);
+        // Read the scene before it is turned into a cluster notification.
+        // The active alert list can also carry an FCW without a DAS sample.
+        viz = VizClient::instance();
+        alerts = AlertList::instance();
+        if (viz && viz->thread() != thread()) viz = nullptr;
+        if (alerts && alerts->thread() != thread()) alerts = nullptr;
+        const bool visual = viz && observe(viz, "drivableSpaceFcwActiveChanged()", 11, Qt::AutoConnection);
+        const bool added = alerts && observe(alerts, "alertListNewAlert(Alert*)", 11, Qt::AutoConnection);
+        const bool cleared = alerts && observe(alerts, "alertListClearedAlert()", 11, Qt::AutoConnection);
+        std::fprintf(stderr, "AllPlay: FCW signals visual=%d added=%d cleared=%d\n", visual, added, cleared);
         for (const char *key : qtcar_display::watched) {
             auto *value = findQtCarValue(key);
             if (!value || !observe(value, "valueChanged(DataValue*)", 2, Qt::AutoConnection))
@@ -631,17 +657,23 @@ class LayoutController final : public QObject {
         return tryObserve(obj, signal, slot, connection) == qtcar_optional::SignalAttempt::Connected;
     }
 
-    driver_alerts::Mask currentWarnings() const {
+    driver_alerts::Mask currentWarnings() {
         auto warnings = driver_alerts::active(integerValue);
         if (readQtCarValue(parkAssistActive).toBool()) warnings |= driver_alerts::ParkAssist;
-        // The visualization can outlive the vehicle signal. Cover its echo
-        // in the same tap, but let a second FCW interrupt a lingering notice.
-        if ((warnings & driver_alerts::ForwardCollision) || hasCollisionNotification(clusterNotifications))
-            warnings |= driver_alerts::CollisionNotice;
-        return warnings;
+        const bool das = warnings & driver_alerts::ForwardCollision;
+        const bool visual = viz && visualCollisionActive(viz->data());
+        const bool event = alerts && alerts->findAlertByName(collisionEvent);
+        const bool notice = hasCollisionNotification(clusterNotifications);
+        const unsigned sources = das | (visual << 1) | (event << 2) | (notice << 3);
+        if (sources != lastCollisionSources) {
+            lastCollisionSources = sources;
+            std::fprintf(stderr, "[AllPlayFCW] das=%d visual=%d app_w260=%d notice=%d\n",
+                         das, visual, event, notice);
+        }
+        return driver_alerts::withCollisionSources(warnings, visual, event, notice);
     }
 
-    WindowState state() const {
+    WindowState state() {
         WindowState s;
         auto *active = theAppViewManager->activeApp();
         s.active = active && active == theAppViewManager->appByName(name);
@@ -1052,7 +1084,7 @@ class LayoutController final : public QObject {
             clusterNotifications = findClusterNotifications(center);
             nextNotificationCheck = clock.elapsed() + 1000;
             if (clusterNotifications)
-                tryObserve(clusterNotifications, "visibleIconIdChanged(QVariant)", 2, Qt::AutoConnection);
+                tryObserve(clusterNotifications, "visibleIconIdChanged(QVariant)", 11, Qt::AutoConnection);
         }
         for (int i = blockers.size()-1; i >= 0; --i) {
             auto *popup = reinterpret_cast<PopupView *>(blockers.at(i).data());
