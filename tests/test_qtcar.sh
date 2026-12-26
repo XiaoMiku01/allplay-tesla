@@ -65,7 +65,7 @@ if [ "$1" != 0 ]; then
     grep -Fq "AllPlay: layout controller ready, window signals=1" "$log"
     grep -Fq '[AllPlayRequest] source=poll count=2' "$log"
     expected=ES
-    if [ "$scenario" = explicit-tmp ]; then expected=ESE; fi
+    if [ "$scenario" = explicit-tmp ]; then expected=ESEE; fi
     awk -v expected="$expected" '/\[AllPlayRequest\] command=expand / { order = order "E" }
          /\[AllPlayRequest\] command=shrink / { order = order "S" }
          END { exit (order != expected) }' "$log"
@@ -79,6 +79,7 @@ if [ "$1" != 0 ]; then
     case "$scenario" in
         explicit-tmp)
             grep -F 'PASS FCW shrink and delayed restore without stopping chime' "$log"
+            grep -F 'PASS manual expand held during wheel warning' "$log"
             grep -F 'PASS short FCW between layout refreshes' "$log"
             grep -F 'PASS wheel warning restore after foreground loss' "$log" ;;
         registered)

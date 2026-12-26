@@ -165,7 +165,7 @@ class LayoutController final : public QObject {
     QPointer<QObject> cluster, cards, cardLayer, cardBelow, cardAbove;
     QPointer<QObject> clusterNotifications;
     qint64 nextNotificationCheck = 0;
-    bool pendingCollision = false;
+    driver_alerts::Mask pendingWarnings = 0;
     QRect cardFrame;
     QSize restoreSize;
     LayoutPolicy policy;
@@ -581,15 +581,14 @@ class LayoutController final : public QObject {
         // settings can remain on even when no distance warning is visible.
         auto *assist = findQtCarValue(parkAssistActive);
         const bool watchingAssist = assist && observe(assist, "boolValueChanged(BoolDataValue*)",
-                                                       2, Qt::AutoConnection);
+                                                       11, Qt::AutoConnection);
         std::fprintf(stderr, "AllPlay: park assist signal=%d\n", watchingAssist);
         // Both the GUI booleans and vehicle enums emit the base signal.
         // Coalesce on the Qt thread and keep the 100 ms poll as fallback.
         unsigned watched = 0;
         for (const char *key : driver_alerts::watched) {
             auto *value = findQtCarValue(key);
-            const int slot = key == driver_alerts::forwardCollision ? 11 : 2;
-            if (value && observe(value, "valueChanged(DataValue*)", slot, Qt::AutoConnection))
+            if (value && observe(value, "valueChanged(DataValue*)", 11, Qt::AutoConnection))
                 ++watched;
             else
                 std::fprintf(stderr, "AllPlay: polling driver alert %s\n", key);
@@ -632,6 +631,16 @@ class LayoutController final : public QObject {
         return tryObserve(obj, signal, slot, connection) == qtcar_optional::SignalAttempt::Connected;
     }
 
+    driver_alerts::Mask currentWarnings() const {
+        auto warnings = driver_alerts::active(integerValue);
+        if (readQtCarValue(parkAssistActive).toBool()) warnings |= driver_alerts::ParkAssist;
+        // The visualization can outlive the vehicle signal. Cover its echo
+        // in the same tap, but let a second FCW interrupt a lingering notice.
+        if ((warnings & driver_alerts::ForwardCollision) || hasCollisionNotification(clusterNotifications))
+            warnings |= driver_alerts::CollisionNotice;
+        return warnings;
+    }
+
     WindowState state() const {
         WindowState s;
         auto *active = theAppViewManager->activeApp();
@@ -643,9 +652,7 @@ class LayoutController final : public QObject {
         s.covered = s.screen == ScreenState::Inactive || !blockers.isEmpty() ||
             (launcher && reinterpret_cast<AppLauncher *>(launcher.data())->isOpen());
         s.allowed = appWindow()->appIsAllowed();
-        s.parkAssist = readQtCarValue(parkAssistActive).toBool();
-        s.driverAlert = driver_alerts::active(integerValue) ||
-                        hasCollisionNotification(clusterNotifications);
+        s.warnings = currentWarnings();
         // The center display decides whether to accept a native request.
         // Reflect only the width actually granted to the content view.
         s.wide = contentSize().width() > 1180;
@@ -916,10 +923,9 @@ class LayoutController final : public QObject {
         } else if (id == 10) {
             hideSchedulerBeforePaint(sender());
         } else if (id == 11) {
-            // A short FCW may clear before the next GUI refresh. Remember
-            // the assertion, but leave all layout changes to the event loop.
-            if (driver_alerts::collisionActive(integerValue(driver_alerts::forwardCollision)))
-                pendingCollision = true;
+            // Remember short pulses and clears even when Qt coalesces two
+            // changes into one layout pass. Never resize inside the signal.
+            pendingWarnings |= policy.observeWarnings(currentWarnings());
             refreshSoon();
         }
         return id - 12;
@@ -1013,7 +1019,7 @@ class LayoutController final : public QObject {
         traceLayer("publish", false);
         std::fprintf(stderr, "[AllPlayLayer] layout=%dx%d previous=%dx%d assist=%d driver_alert=%d active=%d "
                      "allowed=%d settled=%d covered=%d camera=%d\n", size.width(), size.height(),
-                     publishedSize.width(), publishedSize.height(), int(s.parkAssist), int(s.driverAlert), int(s.active),
+                     publishedSize.width(), publishedSize.height(), int(s.parkAssist()), int(s.driverAlert()), int(s.active),
                      int(s.allowed), int(s.settled), int(s.covered), int(watchingCamera));
         unsigned long values[] = {unsigned(size.width()), unsigned(size.height()), flags};
         XChangeProperty(d, DefaultRootWindow(d), layout, XA_CARDINAL, 32, PropModeReplace,
@@ -1101,13 +1107,11 @@ class LayoutController final : public QObject {
         }
         const Layout previous = policy.savedLayout();
         const bool deferred = policy.fullRequestPending();
-        if (pendingCollision) {
-            pendingCollision = false;
-            if (!s.driverAlert) {
-                s.driverAlert = true;
-                refreshSoon(); // Recheck the clear and start the configured delay.
-            }
+        if (pendingWarnings & ~s.warnings) {
+            s.warnings |= pendingWarnings;
+            refreshSoon(); // Recheck the clear and start the configured delay.
         }
+        pendingWarnings = 0;
         const Action action = policy.update(s, requestCode, clock.elapsed());
         if (requestCode || deferred != policy.fullRequestPending()) {
             const char *command = requestCode == ALLPLAY_EXPAND ? "expand" :
@@ -1125,7 +1129,7 @@ class LayoutController final : public QObject {
         } else if (action == Action::Shrink || action == Action::Dismiss) {
             if (s.needsCluster() && action == Action::Shrink)
                 std::fprintf(stderr, "AllPlay: %s active, right window\n",
-                             s.driverAlert ? "driver alert" : "park assist");
+                             s.driverAlert() ? "driver alert" : "park assist");
             if (presented) {
                 restoreContent(s.needsCluster());
                 s = state();

@@ -18,6 +18,16 @@ constexpr const char *watched[] = {
     distractionEnabled, drowsinessEnabled
 };
 
+// Keep simultaneous warnings distinct. A manual expansion covers only the
+// warnings already present at the time of the tap.
+using Mask = unsigned;
+enum : Mask {
+    AlertImage = 1u << 0, Takeover = 1u << 1, TakeoverNow = 1u << 2,
+    HandsOn = 1u << 3, HandsOnChime = 1u << 4, HandsOnEscalated = 1u << 5,
+    ForwardCollision = 1u << 6, CollisionNotice = 1u << 7,
+    Distraction = 1u << 8, Drowsiness = 1u << 9, ParkAssist = 1u << 10
+};
+
 // CollisionWarningNameMap on both supported hosts. Include CutInVehicle (7)
 // even though the chime table skips it. None (0), reserved and SNA (15) are idle.
 constexpr bool collisionActive(int value) {
@@ -27,19 +37,25 @@ constexpr bool collisionActive(int value) {
 // Read current indicators independently. A takeover can outlive ActiveFsd.
 // Missing/invalid data is -1. Only an explicit preference off suppresses
 // the corresponding standalone distraction or drowsiness warning.
-template<class Read> bool active(Read read) {
-    if (collisionActive(read(forwardCollision))) return true;
-    if (read(alertImage) == 1 || read(takeover) == 1 || read(takeoverNow) == 1) return true;
+template<class Read> Mask active(Read read) {
+    Mask warnings = 0;
+    if (collisionActive(read(forwardCollision))) warnings |= ForwardCollision;
+    if (read(alertImage) == 1) warnings |= AlertImage;
+    if (read(takeover) == 1) warnings |= Takeover;
+    if (read(takeoverNow) == 1) warnings |= TakeoverNow;
+    // Escalation adds a warning. Stepping down does not start another one.
     switch (read(handsOn)) {
-    case 3:          // visual
-    case 4: case 5:  // chimes
     case 6: case 7:  // slowing, struck out
     case 9: case 10: // escalated chimes
-        return true;
-    default: break;  // Includes NotDetected (2), Suspended (8) and SNA.
+        warnings |= HandsOn | HandsOnChime | HandsOnEscalated;
+        break;
+    case 4: case 5: warnings |= HandsOn | HandsOnChime; break;
+    case 3: warnings |= HandsOn; break;
+    default: break; // Includes NotDetected (2), Suspended (8) and SNA.
     }
-    return (read(distraction) == 2 && read(distractionEnabled) != 0) ||
-           (read(drowsiness) == 1 && read(drowsinessEnabled) != 0);
+    if (read(distraction) == 2 && read(distractionEnabled) != 0) warnings |= Distraction;
+    if (read(drowsiness) == 1 && read(drowsinessEnabled) != 0) warnings |= Drowsiness;
+    return warnings;
 }
 } // namespace driver_alerts
 } // namespace allplay

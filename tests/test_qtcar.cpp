@@ -337,7 +337,41 @@ static void sampleIndicator(const char *key, int code) {
     require(current.type() == QVariant::Int && current.toInt() == code, key);
 }
 
+static void expandDuringWheelWarning(DisplayView *content) {
+    sampleIndicator(allplay::driver_alerts::handsOn, 3);
+    waitForWidth(content, 1180);
+    Display *display = X11Utils::display();
+    const Window root = DefaultRootWindow(display);
+    const Atom layout = XInternAtom(display, ALLPLAY_LAYOUT_ATOM, False);
+    Atom type;
+    int format;
+    unsigned long count, extra;
+    unsigned char *data = nullptr;
+    require(XGetWindowProperty(display, root, layout, 0, 3, False, XA_CARDINAL,
+                               &type, &format, &count, &extra, &data) == Success &&
+            type == XA_CARDINAL && format == 32 && count == 3 && data, "warning layout");
+    const auto *values = reinterpret_cast<unsigned long *>(data);
+    require(values[0] == 1180 && (values[2] & ALLPLAY_CAN_EXPAND), "expand button during warning");
+    XFree(data);
+    const unsigned long expand = ALLPLAY_EXPAND;
+    XChangeProperty(display, root, XInternAtom(display, ALLPLAY_REQUEST_ATOM, False),
+                    XA_CARDINAL, 32, PropModeAppend, reinterpret_cast<const unsigned char *>(&expand), 1);
+    XSync(display, False);
+    waitForWidth(content, 1920);
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 350) {
+        usleep(10000);
+        QCoreApplication::processEvents();
+        require(content->size().width() == 1920, "same wheel warning must not shrink again");
+    }
+    std::fputs("PASS manual expand held during wheel warning\n", stderr);
+}
+
 static void checkWheelWarning(DisplayView *content) {
+    // Clear the manually expanded reminder and trigger it again before
+    // Qt processes another layout pass.
+    sampleIndicator(allplay::driver_alerts::handsOn, 1);
     sampleIndicator(allplay::driver_alerts::handsOn, 3);
     waitForWidth(content, 1180);
     auto *app = foreground;
@@ -387,6 +421,7 @@ static void checkCollisionChime(DisplayView *content = nullptr) {
         require(clear.elapsed() >= 1000, "FCW restore delay");
         require(chimeRequests == std::vector<int>({0, 1}), "no stop during FCW layout changes");
         std::fputs("PASS FCW shrink and delayed restore without stopping chime\n", stderr);
+        expandDuringWheelWarning(content);
     }
     // A short alert can clear before Qt dispatches the next layout refresh.
     sampleIndicator(allplay::driver_alerts::forwardCollision, 6);
