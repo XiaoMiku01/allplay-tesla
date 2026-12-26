@@ -83,7 +83,7 @@ typedef struct {
     StatsHud hud;
     ParkOverlay park;
     bool pacing_off;
-    Atom layout_atom, request_atom, touch_atom, restore_atom, geofence_atom;
+    Atom layout_atom, request_atom, touch_atom, restore_atom, fixed_size_atom, geofence_atom;
     Atom ota_atom, ota_status_atom;
     int64_t next_ota_read;
     unsigned long ota_report[3];
@@ -836,10 +836,17 @@ static bool settings_touch(View *v, int phase, long x, long y) {
             } else request(v, hit == SETTINGS_EXPAND ? ALLPLAY_EXPAND : ALLPLAY_SHRINK);
             return true;
         }
+        const bool fixed_size = v->settings.fixed_size;
         const bool auto_restore = v->settings.auto_restore;
         const unsigned seconds = v->settings.restore_seconds;
         const bool geofence = v->settings.geofence;
         settings_activate(&v->settings, hit);
+        if (v->fixed_size_atom && fixed_size != v->settings.fixed_size) {
+            const unsigned long value = v->settings.fixed_size;
+            XChangeProperty(v->d, DefaultRootWindow(v->d), v->fixed_size_atom, XA_CARDINAL,
+                            32, PropModeReplace, (const unsigned char *)&value, 1);
+            XFlush(v->d);
+        }
         if (v->restore_atom && (auto_restore != v->settings.auto_restore ||
                                 seconds != v->settings.restore_seconds)) {
             const unsigned long values[] = {v->settings.auto_restore, v->settings.restore_seconds};
@@ -1485,6 +1492,8 @@ int main(int argc, char **argv) {
     XRenderSetPictureFilter(d, v.source, FilterBilinear, NULL, 0);
     if (v.qtcar_native && v.allplay) {
         v.park.atom = XInternAtom(d, PARK_FRAME_ATOM, False);
+        v.fixed_size_atom = XInternAtom(d, ALLPLAY_FIXED_SIZE_ATOM, False);
+        v.settings.fixed_size = allplay_read_fixed_size(d, v.fixed_size_atom);
         v.restore_atom = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
         const AllPlayRestoreSettings restore = allplay_read_restore(d, v.restore_atom);
         v.settings.auto_restore = restore.enabled;

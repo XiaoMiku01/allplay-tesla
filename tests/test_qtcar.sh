@@ -75,10 +75,13 @@ if [ "$1" != 0 ]; then
     grep -Fq "AllPlay: driver alert signals=9" "$log"
     grep -Fq "AllPlay: FCW signals visual=1 added=1 cleared=1" "$log"
     grep -F "PASS native forward collision notification shown and cleared" "$log"
-    [ "$(grep -Fc 'PASS native FCW chime requests' "$log")" -eq 2 ]
+    chime_checks=2
+    if [ "$scenario" = explicit-tmp ]; then chime_checks=3; fi
+    [ "$(grep -Fc 'PASS native FCW chime requests' "$log")" -eq "$chime_checks" ]
     grep -Fq "AllPlay: native touch slots=2" "$log"
     case "$scenario" in
         explicit-tmp)
+            grep -F 'PASS fixed size during FCW and wheel warnings, adaptive sizing restored' "$log"
             grep -F 'PASS visual FCW without cluster text and short repeat after manual expand' "$log"
             grep -F 'PASS APP_w260 alone, delayed restore and unchanged chime requests' "$log"
             grep -F 'PASS FCW shrink and delayed restore without stopping chime' "$log"

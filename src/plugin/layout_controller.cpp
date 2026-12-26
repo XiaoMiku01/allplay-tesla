@@ -199,7 +199,7 @@ class LayoutController final : public QObject {
     bool requestPending = false, preferencesChanged = false;
     bool applying = false, refreshAfterApply = false;
     Display *d = nullptr;
-    Atom request, layout, lastLayout, restoreSettings;
+    Atom request, layout, lastLayout, restoreSettings, fixedSizeSetting;
     Atom otaSwitch, otaStatus, geofenceSwitch, viewerSelection;
     unsigned long lastOtaStatus[5] = {~0UL};
     QSize publishedSize;
@@ -220,7 +220,9 @@ class LayoutController final : public QObject {
     void readPreferences() {
         preferencesChanged = false;
         const auto settings = allplay_read_restore(d, restoreSettings);
-        policy.configureRestore(settings.enabled, settings.seconds);
+        const bool fixed = allplay_read_fixed_size(d, fixedSizeSetting);
+        policy.configureRestore(settings.enabled, settings.seconds, fixed);
+        if (fixed) pendingWarnings = 0;
     }
 
     // The X server outlives a QtCar restart. Keep the last width separate
@@ -548,6 +550,7 @@ class LayoutController final : public QObject {
         viewerSelection = XInternAtom(d, ALLPLAY_TOUCH_ATOM, False);
         lastLayout = XInternAtom(d, ALLPLAY_LAST_LAYOUT_ATOM, False);
         restoreSettings = XInternAtom(d, ALLPLAY_RESTORE_ATOM, False);
+        fixedSizeSetting = XInternAtom(d, ALLPLAY_FIXED_SIZE_ATOM, False);
         XSelectInput(d, DefaultRootWindow(d), PropertyChangeMask);
         readPreferences();
         unsigned long saved;
@@ -899,7 +902,8 @@ class LayoutController final : public QObject {
             XEvent ev;
             XNextEvent(d, &ev);
             if (ev.type != PropertyNotify || ev.xproperty.window != DefaultRootWindow(d)) continue;
-            if (ev.xproperty.atom == restoreSettings) preferencesChanged = true;
+            if (ev.xproperty.atom == restoreSettings || ev.xproperty.atom == fixedSizeSetting)
+                preferencesChanged = true;
             if (ev.xproperty.atom == otaStatus && ev.xproperty.state == PropertyDelete)
                 lastOtaStatus[0] = ~0UL; // Republish for a replacement viewer.
             if (ev.xproperty.atom == geofenceSwitch) nextUpdateCheck = 0;
@@ -1137,7 +1141,7 @@ class LayoutController final : public QObject {
         // window before a popup, camera or another app can be drawn below it.
         if (presented && ((s.gear != Gear::Park && s.gear != Gear::Drive) || !s.active || !s.allowed ||
                           s.covered || !camera.isNull())) {
-            restoreContent(s.needsCluster());
+            restoreContent(!policy.sizeFixed() && s.needsCluster());
             if (appWindow()->contentRect().width() > 1180)
                 theCenterDisplay->maximizeAppWindow(name, false);
             s = state();
@@ -1168,11 +1172,12 @@ class LayoutController final : public QObject {
             s = state();
             if (presented && !s.wide) refreshSoon();
         } else if (action == Action::Shrink || action == Action::Dismiss) {
-            if (s.needsCluster() && action == Action::Shrink)
+            const bool assist = !policy.sizeFixed() && s.needsCluster();
+            if (assist && action == Action::Shrink)
                 std::fprintf(stderr, "AllPlay: %s active, right window\n",
                              s.driverAlert() ? "driver alert" : "park assist");
             if (presented) {
-                restoreContent(s.needsCluster());
+                restoreContent(assist);
                 s = state();
             }
         }

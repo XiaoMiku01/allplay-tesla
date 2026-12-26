@@ -527,6 +527,37 @@ static void checkVisualCollision(DisplayView *content) {
     std::fputs("PASS APP_w260 alone, delayed restore and unchanged chime requests\n", stderr);
 }
 
+static void checkFixedSize(DisplayView *content) {
+    Display *display = X11Utils::display();
+    const Window root = DefaultRootWindow(display);
+    const Atom fixed = XInternAtom(display, ALLPLAY_FIXED_SIZE_ATOM, False);
+    const unsigned long enabled = 1;
+    sampleVisualCollision(true);
+    waitForWidth(content, 1180);
+    XChangeProperty(display, root, fixed, XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(&enabled), 1);
+    XSync(display, False);
+    waitForWidth(content, 1920);
+    sampleVisualCollision(false);
+    sampleIndicator(allplay::driver_alerts::handsOn, 3);
+    sampleVisualCollision(true);
+    checkCollisionChime();
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 350) {
+        usleep(10000);
+        QCoreApplication::processEvents();
+        require(content->size().width() == 1920, "fixed size during wheel and FCW warnings");
+    }
+    XDeleteProperty(display, root, fixed);
+    XSync(display, False);
+    waitForWidth(content, 1180);
+    sampleIndicator(allplay::driver_alerts::handsOn, 1);
+    sampleVisualCollision(false);
+    waitForWidth(content, 1920);
+    std::fputs("PASS fixed size during FCW and wheel warnings, adaptive sizing restored\n", stderr);
+}
+
 // Only the normal notification stack at +0x10 is used by this 200.11 slot.
 // Exercise the native add/remove path without vehicle data.
 class ClusterNotificationsController : public QObject {
@@ -971,6 +1002,7 @@ static void exercise(Window source, const QString &scenario) {
         checkCollisionChime(content);
         checkWheelWarning(content);
         checkVisualCollision(content);
+        checkFixedSize(content);
         foreground = nullptr;
         XDeleteProperty(display, DefaultRootWindow(display), restore);
         cluster->~DisplayView();

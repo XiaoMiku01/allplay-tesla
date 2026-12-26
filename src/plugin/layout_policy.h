@@ -78,7 +78,7 @@ class LayoutPolicy {
     // Give QtCar time to start its intro and the input link time to
     // expire a stale pre-sleep session (750 ms).
     static constexpr long long wakeSettleMs = 900;
-    bool autoRestore = true;
+    bool autoRestore = true, fixedSize = false;
     long long rightWindowMs = ALLPLAY_RESTORE_DEFAULT_SECONDS * 1000;
     Layout restore = Layout::Off, saved = Layout::Off;
     bool camera = false, reversing = false, wantWide = false;
@@ -99,6 +99,10 @@ class LayoutPolicy {
 
     static bool fullWidthGear(Gear gear) {
         return gear == Gear::Park || gear == Gear::Drive;
+    }
+
+    driver_alerts::Mask unhandledWarnings(driver_alerts::Mask current) const {
+        return fixedSize ? 0 : current & ~manualWarnings;
     }
 
     ExpandBlock rightBlock(const WindowState &s) const {
@@ -231,7 +235,7 @@ class LayoutPolicy {
             retry = now + 1800;
             return Action::Select;
         }
-        if (wake.pending && s.presented && s.settled && restore == Layout::Full) {
+        if ((wake.pending || fixedSize) && s.presented && s.settled && restore == Layout::Full) {
             cancelRestore();
             wantWide = true;
             rememberForeground(s, now);
@@ -248,7 +252,9 @@ class LayoutPolicy {
             rememberForeground(s, now);
             return Action::Idle;
         }
-        if (wake.pending && !wake.delayed) return expand();
+        // A camera can temporarily displace a fixed full window. Return to
+        // the selected size as soon as the host permits it, without a hold.
+        if ((fixedSize && fullWidthGear(s.gear)) || (wake.pending && !wake.delayed)) return expand();
         if (!rightOpened) {
             rightOpened = true;
             driverRestore = s.driverAlert();
@@ -266,16 +272,19 @@ class LayoutPolicy {
 public:
     Layout savedLayout() const { return saved; }
     bool fullRequestPending() const { return legacyFullRequested.has_value(); }
+    bool sizeFixed() const { return fixedSize; }
 
     // Keep a manual expansion only for the uninterrupted lifetime of each
     // warning. Observe clears both on signal delivery and on the fallback poll.
     driver_alerts::Mask observeWarnings(driver_alerts::Mask current) {
         manualWarnings &= current;
-        return current & ~manualWarnings;
+        return unhandledWarnings(current);
     }
 
-    void configureRestore(bool enabled, unsigned seconds) {
+    void configureRestore(bool enabled, unsigned seconds, bool fixed = false) {
         autoRestore = enabled;
+        if (fixed != fixedSize) manualWarnings = 0;
+        fixedSize = fixed;
         rightWindowMs = 1000LL * seconds;
         if (!enabled && wake.pending) cancelRestore();
     }
@@ -298,7 +307,7 @@ public:
     // actually requires the right-hand view (camera, warning or shift).
     bool keepFullSurface(const WindowState &s) const {
         return wantWide && restore == Layout::Off && !camera && !reversing &&
-               !(s.warnings & ~manualWarnings) && !s.otherApp && fullWidthGear(s.gear) &&
+               !unhandledWarnings(s.warnings) && !s.otherApp && fullWidthGear(s.gear) &&
                !s.presented && (!s.active || !s.settled || !s.allowed || s.covered);
     }
 
@@ -334,7 +343,7 @@ public:
         }
         if (legacyFullRequested && (request == ALLPLAY_SHRINK || s.presented || s.wide ||
             now - *legacyFullRequested >= restoreTimeoutMs || !canRequestExpand(s) ||
-            (s.warnings & ~manualWarnings))) {
+            unhandledWarnings(s.warnings))) {
             legacyFullRequested.reset();
             manualWarnings = 0;
         }
@@ -347,7 +356,8 @@ public:
         }
         if (s.otherApp) {
             cancelRestore();
-            wantWide = false;
+            // Never select over another app. Keep the size for a manual reopen.
+            wantWide = fixedSize && saved == Layout::Full;
         }
         // Reverse gear and the camera popup may arrive in either order.
         const bool mustHide = s.gear == Gear::Reverse;
@@ -358,7 +368,7 @@ public:
             reversing = false;
             if (!camera) resetTimers(now);
         }
-        if (!fullWidthGear(s.gear)) wantWide = false;
+        if (!fixedSize && !fullWidthGear(s.gear)) wantWide = false;
         if (camera || reversing) {
             if (restore != Layout::Off && s.active && now >= retry) {
                 retry = now + 1000;
@@ -407,7 +417,7 @@ public:
         }
 
         // Give the camera a chance to appear even on a direct P → D shift.
-        if (restore == Layout::Off && lastPark &&
+        if (!fixedSize && restore == Layout::Off && lastPark &&
             (lastWide || wantWide) && now - lastForeground <= foregroundGraceMs &&
             (s.gear == Gear::Drive || s.gear == Gear::Neutral))
             interrupted(s, now);
@@ -415,8 +425,10 @@ public:
             rememberForeground(s, now);
             // Remember confirmed presentation or the first normal opening.
             // Temporary returns to the right window must not replace Full.
-            if (s.presented && s.wide) saved = Layout::Full;
-            else if (saved == Layout::Off && !s.wide && canShowRight(s)) saved = Layout::Right;
+            if (s.presented && s.wide) {
+                saved = Layout::Full;
+                if (fixedSize) wantWide = true;
+            } else if (saved == Layout::Off && !s.wide && canShowRight(s)) saved = Layout::Right;
         }
         if (s.active && s.wide && !fullWidthGear(s.gear)) return shrink(now);
         // A tap takes priority over the automatic restore countdown.
@@ -433,7 +445,7 @@ public:
             if (s.wide) {
                 // The host can restore its own maximized window. Release
                 // it first so QtCar brings back the cluster and status row.
-                wantWide = true;
+                if (!fixedSize || saved != Layout::Right) wantWide = true;
                 return shrink(now);
             }
             if (wantWide) return Action::Present;

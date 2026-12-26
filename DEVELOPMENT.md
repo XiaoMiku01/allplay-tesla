@@ -98,6 +98,12 @@ cmake --install build/hosted-2026.2.11 --prefix "$PWD/build/hosted-2026.2.11/pac
 
 查看 `[AllPlayRequest]`，`source=notify` 表示收到了属性通知，`source=poll` 表示主动读取发现队列。`legacyFullRequested=1` 表示等窗口就绪，`present=1` 表示策略发出呈现动作。实际结果需对照 `[AllPlayLayer]`。`allplay-layout` 覆盖提前点击、取消、超时及阻止条件。隔离的 QtCar 测试在绑定前写入展开和收窄，核对无通知时也只按顺序处理一次。
 
+### 固定窗口大小
+
+- 原生设置页在「上车自动恢复窗口」之前显示开关。显示进程和插件共用 X11 根窗口属性 `_ALLPLAY_FIXED_SIZE_V1`，仅单个 CARDINAL 值 1 表示开启。缺失或非法值按关闭处理。同一 X 会话中重启显示进程或插件后保留设置，`_ALLPLAY_RESTORE_V1` 的上车开关和延时保持独立。
+- 开启后，`LayoutPolicy` 忽略驾驶警示、泊车辅助和 P → D 起步引起的尺寸切换，清掉已缓存的预警脉冲，保留手动展开与收窄。原车预警、蜂鸣及诊断记录仍按原路径工作。若开启时正在临时收窄，允许显示时直接恢复手选大小。倒车、相机、挡位和前台权限仍优先。关闭后重新按实时信号判断，沿用原延时。
+- `test_carplay_view.py` 覆盖半屏与全屏点击、滚动、独立保存、重启和非法值。用 `allplay-layout` 检查换挡、重叠警示、手动调整和相机返回。隔离 QtCar 测试在前撞期间切换开关，叠加方向盘提醒，核对宽度和原厂蜂鸣请求。
+
 ### AP 方向盘提醒与前撞预警
 
 - `driver_alerts.h` 独立判断 `DAS_autopilotHandsOnState` 和 `DAS_longCollisionWarning`，不要求启用 FSD。2026.2.11 和 2026.26.200.11 的前撞枚举中，1 至 12 触发收窄，0、保留值、SNA 和缺失值不触发。收到有效前撞信号后保留到下一次布局处理，避免同一轮事件中预警已解除而漏掉收窄。

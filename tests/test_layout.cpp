@@ -671,6 +671,81 @@ void wakeInterrupted() {
     CHECK(p.savedLayout() == Layout::Right);
 }
 
+void fixedWindowSize() {
+    using namespace driver_alerts;
+    LayoutPolicy p;
+    auto s = parked();
+    CHECK(!p.sizeFixed());
+    p.configureRestore(false, 10, true);
+    CHECK(p.update(s, ALLPLAY_EXPAND, 0) == Action::Present);
+    s.wide = s.presented = true;
+    CHECK(p.update(s, 0, 10) == Action::Idle);
+    s.gear = Gear::Drive;
+    CHECK(p.update(s, 0, 20) == Action::Idle);
+    s.warnings = withCollisionSources(HandsOn | HandsOnEscalated | Takeover | TakeoverNow |
+                                     AlertImage | ParkAssist | Distraction | Drowsiness, true, true, true);
+    CHECK(p.observeWarnings(s.warnings) == 0);
+    CHECK(p.update(s, 0, 30) == Action::Idle);
+    CHECK(p.savedLayout() == Layout::Full);
+    s.active = s.wide = s.presented = false;
+    CHECK(p.keepFullSurface(s));
+    s.otherApp = true;
+    CHECK(p.update(s, 0, 40) == Action::Idle);
+    CHECK(!p.keepFullSurface(s));
+    s.otherApp = false;
+    s.active = true;
+    CHECK(p.update(s, 0, 50) == Action::Present);
+    s.wide = s.presented = true;
+    CHECK(p.update(s, ALLPLAY_SHRINK, 60) == Action::Shrink);
+    s.wide = s.presented = false;
+    CHECK(p.flags(s) & ALLPLAY_CAN_EXPAND);
+    CHECK(p.update(s, 0, 70) == Action::Idle);
+    s.warnings = 0;
+    CHECK(p.update(s, 0, 20000) == Action::Idle);
+    CHECK(p.savedLayout() == Layout::Right);
+
+    // A short warning must not cancel an expansion waiting for the host.
+    s.settled = false;
+    CHECK(p.update(s, ALLPLAY_EXPAND, 20100) == Action::Idle);
+    s.warnings = ForwardCollision;
+    CHECK(p.update(s, 0, 20200) == Action::Idle && p.fullRequestPending());
+    s.settled = true;
+    CHECK(p.update(s, 0, 20300) == Action::Present);
+    s.wide = s.presented = true;
+    CHECK(p.update(s, 0, 20400) == Action::Idle);
+    p.configureRestore(false, 10, false);
+    CHECK(p.update(s, 0, 20500) == Action::Shrink);
+    s.wide = s.presented = false;
+    CHECK(p.update(s, 0, 20600) == Action::Idle);
+    p.configureRestore(false, 10, true);
+    CHECK(p.update(s, 0, 20700) == Action::Present);
+
+    // Reverse and the camera retain priority, then restore without the delay.
+    s.wide = s.presented = true;
+    p.cameraShown(s, 20800);
+    s.gear = Gear::Reverse;
+    CHECK(p.update(s, ALLPLAY_EXPAND, 20800) == Action::Dismiss);
+    s.wide = s.presented = false;
+    p.cameraDismissed(20900);
+    CHECK(!(p.flags(s) & ALLPLAY_CAN_EXPAND));
+    s.gear = Gear::Drive;
+    CHECK(p.update(s, 0, 21000) == Action::Present);
+
+    // The independent entry preference still decides whether to open.
+    s.active = false;
+    s.connected = true;
+    s.screen = ScreenState::Ready;
+    p.resumeLayout(Layout::Full);
+    CHECK(p.update(s, 0, 22000) == Action::Idle);
+    CHECK(p.update(s, 0, 24000) == Action::Idle);
+    p.configureRestore(true, 10, true);
+    p.resumeLayout(Layout::Full);
+    CHECK(p.update(s, 0, 25000) == Action::Idle);
+    CHECK(p.update(s, 0, 26000) == Action::Select);
+    s.active = true;
+    CHECK(p.update(s, 0, 26100) == Action::Present);
+}
+
 void restorePreferences() {
     LayoutPolicy p;
     p.configureRestore(false, 1);
@@ -1375,6 +1450,7 @@ int main() {
     resumeAfterRestart();
     cancelWake();
     wakeInterrupted();
+    fixedWindowSize();
     restorePreferences();
     driveControls();
     parkToDrive();
