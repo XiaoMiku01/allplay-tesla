@@ -74,6 +74,13 @@ static bool service_down(const char *path) {
     return n == 5 && !memcmp(state, "down\n", 5);
 }
 
+const char *rootd_front_tcu_blocker(void) {
+    if (!service_down("/run/service/qtcar-bluetooth/supervise/stat")) return "qtcar-not-down";
+    if (!service_down("/run/service/btd/supervise/stat")) return "btd-not-down";
+    if (!service_down("/run/service/btattach/supervise/stat")) return "btattach-not-down";
+    return NULL;
+}
+
 bool rootd_front_uart_power_off(void) {
     char mode[32], power[32];
     // BLUETOOTH_serviceState can still say Shutdown on a working controller.
@@ -138,6 +145,36 @@ bool rootd_front_watch_rear(const FrontGuard *g, AdapterRole requested, AdapterR
     // A temporary selection during a TCU outage differs from a pinned rear
     // or the terminal fallback after exhausting the front repair budget.
     return active == ADAPTER_REAR && requested == ADAPTER_UNKNOWN && !g->fallback;
+}
+
+static bool stable_owner(FrontStability *s, long long now, const char *owner, long long duration) {
+    if (!owner || owner[0] != ':' || strlen(owner) >= sizeof s->owner) {
+        *s = (FrontStability){0};
+        return false;
+    }
+    if (strcmp(s->owner, owner) || now < s->last || now - s->last > 3500) {
+        strcpy(s->owner, owner);
+        s->since = now;
+    }
+    s->last = now;
+    return now - s->since >= duration;
+}
+
+bool rootd_front_oem_ready(FrontStability *s, long long now, const char *healthy_owner) {
+    return stable_owner(s, now, healthy_owner, 10000);
+}
+
+FrontHandoverStep rootd_front_handover_step(FrontHandover *h, long long now, bool marker,
+                                            const char *healthy_owner) {
+    if (!h->active) return HANDOVER_WAIT;
+    // One deadline from the btd start request, including the client start
+    // and any number of marker or D-Bus owner changes.
+    if (now - h->started >= FRONT_HANDOVER_LIMIT_MS) return HANDOVER_TIMEOUT;
+    if (now - h->started < 5000 || now < h->next_check) return HANDOVER_WAIT;
+    h->next_check = now + 1000;
+    if (!h->client_started) return marker ? HANDOVER_START_CLIENT : HANDOVER_WAIT;
+    return stable_owner(&h->stable, now, marker ? healthy_owner : NULL, 4000) ?
+           HANDOVER_READY : HANDOVER_WAIT;
 }
 
 bool rootd_front_probe_due(const FrontGuard *g, const AllplayAdapter *a, long long now) {

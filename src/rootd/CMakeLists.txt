@@ -2,7 +2,7 @@ add_library(rootd-iap2 STATIC rootd_iap2.cpp)
 target_link_libraries(rootd-iap2 PUBLIC allplay_core)
 add_library(rootd-devices STATIC rootd_devices.c)
 target_link_libraries(rootd-devices PUBLIC adapter_address PkgConfig::DBUS)
-add_library(rootd-adapter STATIC rootd_adapter.c rootd_front_guard.c rootd_front_store.c
+add_library(rootd-adapter STATIC rootd_adapter.c rootd_front_guard.c rootd_front_idle.c rootd_front_store.c
     rootd_front_image.c rootd_front_patch.c rootd_bluetooth_log.c)
 target_link_libraries(rootd-adapter PUBLIC rootd-devices PRIVATE EXPAT::EXPAT)
 add_library(rootd-bluetooth STATIC rootd_bluetooth.c rootd_profile.c rootd_pairing.c
@@ -20,6 +20,6 @@ target_link_libraries(allplay-rootd PRIVATE rootd-adapter rootd-bluetooth OpenSS
 if(ALLPLAY_HOSTED)
     target_compile_definitions(allplay-rootd PRIVATE ALLPLAY_HOSTED)
 else()
-    target_sources(allplay-rootd PRIVATE rootd_restore.c)
+    target_sources(allplay-rootd PRIVATE rootd_restore.c rootd_front_load.c)
     target_link_libraries(allplay-rootd PRIVATE allplay_appbox_offsets)
 endif()

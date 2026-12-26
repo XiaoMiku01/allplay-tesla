@@ -75,7 +75,8 @@ struct AdapterBus : Bluez {
         dbus_bool_t nativePaired = true, nativeTrusted = true;
         std::string missing, deny;
         bool replaceOwner = false, checkedPair = false, checkedTrust = false;
-        unsigned connects = 0;
+        bool extraDevice = false;
+        unsigned modeCalls = 0;
     } peer;
 
     AdapterBus() { std::strcpy(adapter.owner, dbus_bus_get_unique_name(bus)); }
@@ -149,9 +150,14 @@ struct AdapterBus : Bluez {
                 if (peer.missing != "Bonded") p.prop("Bonded", "b", peer.bonded);
                 if (peer.missing != "Trusted") p.prop("Trusted", "b", peer.trusted);
                 if (peer.missing != "Blocked") p.prop("Blocked", "b", peer.blocked);
-                p.prop("Class", "u", dbus_uint32_t(0x0200));
+                if (peer.missing != "Class") p.prop("Class", "u", dbus_uint32_t(0x0200));
                 p.strings("UUIDs", peer.uuids);
             });
+            if (peer.extraDevice)
+                object(objects, "/org/bluez/hci12/dev_02_00_00_00_00_02", "org.bluez.Device1", [&](Dict &p) {
+                    p.prop("Adapter", "o", adapter.path);
+                    p.prop("Connected", "b", dbus_bool_t(false));
+                });
             if (!missingAdapter)
                 object(objects, adapter.path, "org.bluez.Adapter1", [&](Dict &p) { adapterProps(p); });
             if (peer.replaceOwner) {
@@ -169,20 +175,26 @@ struct AdapterBus : Bluez {
         CHECK(peer.id && service == replacement && dbus_message_has_path(m, "/BluetoothStack"));
         CHECK(!dbus_message_get_auto_start(m) && dbus_message_has_destination(m, dbus_bus_get_unique_name(service)));
         const char *id;
-        CHECK(dbus_message_has_signature(m, "s") &&
-              dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID));
-        CHECK(!std::strcmp(id, peer.id)); // Preserve the raw ID returned by btd.
         const std::string method = dbus_message_get_member(m);
-        if (method == "devicePaired") peer.checkedPair = true;
-        else if (method == "deviceTrusted") peer.checkedTrust = true;
-        else {
-            CHECK(method == "connectDevice" && peer.checkedPair && peer.checkedTrust);
-            CHECK(++peer.connects == 1);
+        if (method == "setIncomingConnectionMode") {
+            dbus_bool_t enable;
+            CHECK(dbus_message_has_signature(m, "sb") &&
+                  dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &id, DBUS_TYPE_BOOLEAN, &enable,
+                                        DBUS_TYPE_INVALID));
+            CHECK(!std::strcmp(id, "phone") && enable == peer.blocked);
+            CHECK(peer.checkedPair && peer.checkedTrust && ++peer.modeCalls == 1);
+        } else {
+            CHECK(dbus_message_has_signature(m, "s") &&
+                  dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID));
+            CHECK(!std::strcmp(id, peer.id));
+            if (method == "devicePaired") peer.checkedPair = true;
+            else if (method == "deviceTrusted") peer.checkedTrust = true;
+            else CHECK(false);
         }
         if (peer.deny == method) return dbus_message_new_error(m, DBUS_ERROR_ACCESS_DENIED, "mock denied");
         auto *reply = dbus_message_new_method_return(m);
         CHECK(reply);
-        if (method != "connectDevice") {
+        if (method != "setIncomingConnectionMode") {
             dbus_bool_t value = method == "devicePaired" ? peer.nativePaired : peer.nativeTrusted;
             CHECK(dbus_message_append_args(reply, DBUS_TYPE_BOOLEAN, &value, DBUS_TYPE_INVALID));
         }
@@ -374,23 +386,40 @@ struct AdapterBus : Bluez {
     void testReconnect() {
         // The front stack has just restarted on a separate bus connection.
         // Only its owner may be asked to reconnect the previously known phone.
-        auto check = [&](bool expected = false, const char *id = "02_00_00_00_00_01") {
+        char granted[256] = {};
+        auto check = [&](bool expected = false, const char *id = "02_00_00_00_00_01", bool enable = true) {
             peer.checkedPair = peer.checkedTrust = false;
-            peer.connects = 0;
-            serveAdapter([&] { CHECK(rootd_adapter_front_reconnect(caller, &adapter, id) == expected); });
-            CHECK(peer.connects == unsigned(expected || peer.deny == "connectDevice"));
+            peer.modeCalls = 0;
+            serveAdapter([&] {
+                const char *why = rootd_adapter_front_phone_mode(caller, &adapter, id, enable, granted);
+                CHECK((why == nullptr) == expected);
+                if (peer.deny == "setIncomingConnectionMode") CHECK(!std::strcmp(why, "native-access-denied"));
+            });
+            CHECK(peer.modeCalls == unsigned(expected || peer.deny == "setIncomingConnectionMode"));
         };
         for (auto id : {"020000000001", "02:00:00:00:00:01"}) {
             peer.id = id;
-            peer.ids = {"020000000002", id};
+            peer.ids = {id};
             check(true);
+            CHECK(!std::strcmp(granted, dbus_bus_get_unique_name(replacement)));
+            peer.blocked = false;
+            check(true, "02_00_00_00_00_01", false);
+            CHECK(!*granted);
+            check(false, "02_00_00_00_00_01", false);
+            peer.blocked = true;
         }
-        for (auto method : {"devicePaired", "deviceTrusted", "connectDevice"}) {
+        peer.ids = {"020000000002", peer.id};
+        check();
+        peer.ids = {peer.id};
+        peer.extraDevice = true;
+        check();
+        peer.extraDevice = false;
+        for (auto method : {"devicePaired", "deviceTrusted", "setIncomingConnectionMode"}) {
             peer.deny = method;
             check();
         }
         peer.deny.clear();
-        for (auto absent : {"deviceIds", "Address", "Adapter", "Paired", "Bonded", "Trusted", "Blocked"}) {
+        for (auto absent : {"deviceIds", "Address", "Adapter", "Class", "Paired", "Bonded", "Trusted", "Blocked"}) {
             peer.missing = absent;
             check();
         }
@@ -446,8 +475,20 @@ struct AdapterBus : Bluez {
         front(0, false); // rear
         adapter.role = ADAPTER_FRONT;
         front(0, false); // stack not running
+        char owner[256] = ":1.123";
+        CHECK(rootd_adapter_front_health(caller, owner) && !*owner);
         CHECK(dbus_bus_request_name(bus, nativeStack, DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
               DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+        serveAdapter([&] {
+            CHECK(!rootd_adapter_front_health(caller, owner));
+            CHECK(!std::strcmp(owner, dbus_bus_get_unique_name(bus)));
+        });
+        abnormal = true;
+        serveAdapter([&] {
+            const char *reason = rootd_adapter_front_health(caller, owner);
+            CHECK(reason && !std::strcmp(reason, "native-abnormal") && !*owner);
+        });
+        abnormal = false;
         testBluetoothLog();
         front(0x0fb9, true);
         rear(nullptr);

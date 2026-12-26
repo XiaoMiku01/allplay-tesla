@@ -8,14 +8,15 @@
 // Run the real timeout/pipe readers against the service-mode exit seen on
 // the car. Neither helper may run on the test host.
 static const char *mode = "\"false\"\n", *power = "BT power=off\n";
-static const char *btd = "down\n", *attach = "down\n";
+static const char *btd = "down\n", *attach = "down\n", *client = "down\n";
 static const char *gear = "\"P\"\n", *speed = "\"0.00\"\n";
 static int power_status;
 
 int __wrap_open(const char *path, int flags, ...) {
     assert((flags & O_ACCMODE) == O_RDONLY);
     const char *state;
-    if (!strcmp(path, "/run/service/btd/supervise/stat")) state = btd;
+    if (!strcmp(path, "/run/service/qtcar-bluetooth/supervise/stat")) state = client;
+    else if (!strcmp(path, "/run/service/btd/supervise/stat")) state = btd;
     else {
         assert(!strcmp(path, "/run/service/btattach/supervise/stat"));
         state = attach;
@@ -65,6 +66,10 @@ static void check_park_reasons(void) {
 }
 
 static void check_power_loss(void) {
+    assert(!rootd_front_tcu_blocker());
+    client = "down, want up\n";
+    assert(!strcmp(rootd_front_tcu_blocker(), "qtcar-not-down"));
+    client = "down\n";
     mode = "\"true\"\n";
     assert(!rootd_front_uart_power_off());
     mode = "\"<invalid>\"\n";
@@ -72,11 +77,13 @@ static void check_power_loss(void) {
     mode = "\"false\"\n";
     assert(rootd_front_uart_power_off());
     btd = "run\n";
+    assert(!strcmp(rootd_front_tcu_blocker(), "btd-not-down"));
     assert(!rootd_front_uart_power_off());
     btd = "down\n";
     attach = "down, want up\n";
     assert(!rootd_front_uart_power_off());
     attach = NULL;
+    assert(!strcmp(rootd_front_tcu_blocker(), "btattach-not-down"));
     assert(!rootd_front_uart_power_off());
     attach = "down\n";
     power = "BT power=on\n";
@@ -144,6 +151,49 @@ static void check_phone_retry(void) {
     assert(!retry.id[0]);
 }
 
+static void check_slow_handover(void) {
+    FrontStability oem = {0};
+    for (int t = 0; t < 10000; t += 1000)
+        assert(!rootd_front_oem_ready(&oem, t, ":1.4"));
+    assert(!rootd_front_oem_ready(&oem, 10000, "")); // service went away
+    for (int t = 11000; t < 20000; t += 1000)
+        assert(!rootd_front_oem_ready(&oem, t, ":1.4"));
+    for (int t = 20000; t < 30000; t += 1000)
+        assert(!rootd_front_oem_ready(&oem, t, ":1.5")); // new service, restart timer
+    assert(rootd_front_oem_ready(&oem, 30000, ":1.5"));
+    assert(!rootd_front_oem_ready(&oem, 40000, ":1.5")); // gap in observations
+
+    FrontHandover h = {.active = true};
+    assert(rootd_front_handover_step(&h, 4999, true, ":1.6") == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 5000, true, NULL) == HANDOVER_START_CLIENT);
+    h.client_started = true;
+    for (int t = 6000; t < 10000; t += 1000)
+        assert(rootd_front_handover_step(&h, t, true, ":1.6") == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 10000, true, ":1.6") == HANDOVER_READY);
+
+    // The front marker arrives after the old 55-second wrapper would exit.
+    h = (FrontHandover){.active = true, .started = 100000};
+    for (int t = 105000; t < 160000; t += 1000)
+        assert(rootd_front_handover_step(&h, t, false, NULL) == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 160000, true, NULL) == HANDOVER_START_CLIENT);
+    h.client_started = true;
+    assert(rootd_front_handover_step(&h, 161000, true, ":1.7") == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 163000, false, ":1.7") == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 164000, true, ":1.7") == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 166000, true, NULL) == HANDOVER_WAIT);
+    for (int t = 167000; t < 171000; t += 1000)
+        assert(rootd_front_handover_step(&h, t, true, ":1.8") == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 171000, true, ":1.8") == HANDOVER_READY);
+
+    h = (FrontHandover){.active = true, .started = 200000};
+    assert(rootd_front_handover_step(&h, 304999, false, NULL) == HANDOVER_WAIT);
+    assert(rootd_front_handover_step(&h, 305000, false, NULL) == HANDOVER_TIMEOUT);
+    h.client_started = true;
+    assert(rootd_front_handover_step(&h, 305001, true, ":1.9") == HANDOVER_TIMEOUT);
+    h = (FrontHandover){0}; // cancellation withdraws pending work
+    assert(rootd_front_handover_step(&h, 350000, true, ":1.9") == HANDOVER_WAIT);
+}
+
 static void check_tcu_reboot(void) {
     AllplayAdapter front = {.role = ADAPTER_FRONT, .index = 1, .path = "/org/bluez/hci1",
                             .owner = ":1.10", .address = "01:02:03:04:05:06"};
@@ -178,6 +228,7 @@ static void check_tcu_reboot(void) {
 }
 
 int main(void) {
+    check_slow_handover();
     check_tcu_reboot();
     check_park_reasons();
     check_phone_retry();

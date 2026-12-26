@@ -4,7 +4,7 @@ set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin" "$tmp/tools"
-for tool in grep tee mktemp mkfifo mv rm cat; do
+for tool in grep setsid flock mktemp mv rm cat sleep; do
     ln -s "$(command -v "$tool")" "$tmp/tools/$tool"
 done
 
@@ -46,13 +46,22 @@ STUB
 # sequence, and fail explicitly if the preflight allows it to run.
 sed -e 's|^PATH=.*|PATH="$sandbox/tools"|' -e 's|^base=.*|base="$sandbox"|' \
     -e '/^patch_runmode_helper()/,/^)/d' -e '/^# Root-only settings backend/,$d' "$1" >>"$tmp/restart"
-echo 'forbidden restart' >>"$tmp/restart"
+cat >>"$tmp/restart" <<'STUB'
+[ "$failure" = disconnect ] || forbidden restart
+echo "preflight ready"
+n=0
+while [ ! -f "$sandbox/continue" ]; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || exit 98
+    sleep 0.1
+done
+echo "restart complete"
+STUB
 
 check_failure() {
     : >"$tmp/events"
     status=0
-    # Capture through a pipe to wait for the log reader to finish. Bound the
-    # wait so a stuck FIFO or a leaked writer fails instead of hanging CI.
+    # Bound the wait so an inherited output pipe cannot hang CI.
     python3 - "$tmp" "$1" "${4:-yes}" >"$tmp/log" <<'PY' || status=$?
 import subprocess
 import sys
@@ -95,15 +104,54 @@ check_failure audioctl "$usb
 pw-cli
 audioctl" "Cannot read native audiod stream state"
 
-# Missing FIFO support and a conflicting log path must not change startup.
+# A conflicting log path must not change startup or overwrite another file.
 mv "$tmp/restart_media.log" "$tmp/previous"
-mv "$tmp/tools/mkfifo" "$tmp/mkfifo"
-check_failure pw-cli "$usb
-pw-cli" "No accessible PipeWire mediaserver sink" no-log
-mv "$tmp/mkfifo" "$tmp/tools/mkfifo"
 ln -s previous "$tmp/restart_media.log"
 cp "$tmp/previous" "$tmp/saved"
 check_failure pw-cli "$usb
 pw-cli" "No accessible PipeWire mediaserver sink" no-log
 cmp "$tmp/previous" "$tmp/saved"
+
+# Disconnect after handoff, with the simulated restart paused until the whole
+# calling process group is gone. No real services or network are involved.
+rm "$tmp/restart_media.log"
+python3 - "$tmp" <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+base = Path(sys.argv[1])
+log = base / "restart_media.log"
+env = dict(sandbox=str(base), failure="disconnect", require_log="yes", PATH=str(base / "tools"))
+args = ["/bin/sh", "./restart", "extra"]
+
+def logged(text):
+    for _ in range(100):
+        if log.is_file() and text in log.read_text():
+            return
+        time.sleep(0.04)
+    raise AssertionError(text)
+
+with subprocess.Popen(args, cwd=base, env=env, start_new_session=True,
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as caller:
+    logged("preflight ready")
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert "keep allplay-usb extra" in (base / "events").read_text()
+    os.killpg(caller.pid, signal.SIGHUP)
+    caller.communicate(timeout=3)
+    assert caller.returncode == -signal.SIGHUP
+    duplicate = subprocess.run(args, cwd=base, env=env, timeout=3, capture_output=True)
+    assert duplicate.returncode == 75 and b"already in progress" in duplicate.stderr
+    assert "preflight ready" in log.read_text()
+    (base / "continue").touch()
+    logged("restart complete\nrestart_media exit=0\n")
+
+# The next invocation can start normally and returns the worker's result.
+result = subprocess.run(args, cwd=base, env=env, timeout=5, capture_output=True, check=True)
+assert result.stdout == log.read_bytes() and result.stdout.endswith(b"restart_media exit=0\n")
+assert not list(base.glob(".restart_media.*"))
+PY
 echo 'PASS USB startup priority, session preservation and restart logs'

@@ -249,6 +249,22 @@ static bool same_front_owner(DBusConnection *bus, DBusMessage *native) {
     return same;
 }
 
+const char *rootd_adapter_front_health(DBusConnection *bus, char owner[256]) {
+    owner[0] = 0;
+    DBusMessageIter props;
+    DBusMessage *native = bus ? get_all(bus, STACK, "/BluetoothStack", STACK, &props, 500) : NULL;
+    if (!native) return "native-service-unavailable";
+    const char *sender = dbus_message_get_sender(native);
+    const char *reason = NULL;
+    if (!flag_is(props, "adapterAbnormal", false))
+        reason = flag_is(props, "adapterAbnormal", true) ? "native-abnormal" : "native-health-unknown";
+    else if (!sender || sender[0] != ':' || strlen(sender) >= 256 || !same_front_owner(bus, native))
+        reason = "native-owner-changed";
+    else strcpy(owner, sender);
+    dbus_message_unref(native);
+    return reason;
+}
+
 bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *a, uint16_t *lmp) {
     if (!lmp) return false;
     *lmp = 0;
@@ -268,7 +284,8 @@ bool rootd_adapter_front_info(DBusConnection *bus, const AllplayAdapter *a, uint
 
 // Do not filter by pairing, UUID or phone class here. Even a transient device
 // can have a live connection that would be lost during front recovery.
-static const char *inventory_blocker(DBusMessage *reply, const AllplayAdapter *a, const char *phone) {
+static const char *inventory_blocker(DBusMessage *reply, const AllplayAdapter *a, const char *phone,
+                                     bool blocked) {
     if (!dbus_message_has_sender(reply, a->owner) ||
         !dbus_message_has_signature(reply, "a{oa{sa{sv}}}")) return "bluez-owner-or-reply";
     bool found = false, verified = false;
@@ -305,13 +322,20 @@ static const char *inventory_blocker(DBusMessage *reply, const AllplayAdapter *a
                     child != (!strcmp(parent, a->path))) return "device-parent-unknown";
                 if (child && !flag_is(props, "Connected", false))
                     return flag_is(props, "Connected", true) ? "device-connected" : "connection-unknown";
-                if (phone && device_on_adapter(a, path) && !strcmp(path + len + 5, phone)) {
+                // Incoming mode is class-wide, not a per-device command. Do
+                // not affect another phone, even an unpaired discovery result.
+                if (phone && child) {
+                    if (!device_on_adapter(a, path) || strcmp(path + len + 5, phone))
+                        return "other-front-device";
                     const char *address;
                     char mac[18];
+                    dbus_uint32_t cod;
+                    if (!field(props, "Class", DBUS_TYPE_UINT32, &cod) ||
+                        (cod & 0x1f00) != 0x0200) return "phone-class-unverified";
                     if (verified || !field(props, "Address", DBUS_TYPE_STRING, &address) ||
                         !allplay_normalize_address(address, mac) || !flag_is(props, "Paired", true) ||
                         !flag_is(props, "Bonded", true) || !flag_is(props, "Trusted", true) ||
-                        !flag_is(props, "Blocked", true)) return "bond-changed";
+                        !flag_is(props, "Blocked", blocked)) return "bond-changed";
                     for (int i = 2; i < 17; i += 3) mac[i] = '_';
                     if (strcmp(mac, phone)) return "phone-identity-changed";
                     verified = true;
@@ -324,17 +348,17 @@ static const char *inventory_blocker(DBusMessage *reply, const AllplayAdapter *a
 }
 
 static const char *idle_blocker(DBusConnection *bus, const AllplayAdapter *a, DBusMessage *native,
-                                const char *id) {
+                                const char *id, bool blocked) {
     DBusMessage *request = dbus_message_new_method_call(BLUEZ, "/",
         "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
     DBusMessage *reply = call(bus, request, 800, NULL);
     if (!reply) return "bluez-inventory-unavailable";
-    const char *reason = inventory_blocker(reply, a, id);
+    const char *reason = inventory_blocker(reply, a, id, blocked);
     if (!reason && native && !same_front_owner(bus, native)) reason = "native-owner-changed";
     if (!reason && id) {
         PairedDevices list;
         if (!devices_parse(reply, &list, a) || list.count != 1 ||
-            strcmp(list.items[0].id, id) || list.items[0].flags != (DEVICE_IAP | DEVICE_BLOCKED))
+            strcmp(list.items[0].id, id) || list.items[0].flags != (unsigned)(DEVICE_IAP | (blocked ? DEVICE_BLOCKED : 0)))
             reason = "phone-list-changed";
     }
     dbus_message_unref(reply);
@@ -343,12 +367,12 @@ static const char *idle_blocker(DBusConnection *bus, const AllplayAdapter *a, DB
 
 const char *rootd_adapter_repair_blocker(DBusConnection *bus, const AllplayAdapter *a) {
     if (!bus || !a || !a->path[0] || a->owner[0] != ':') return "invalid-controller";
-    if (a->role == ADAPTER_REAR) return idle_blocker(bus, a, NULL, NULL);
+    if (a->role == ADAPTER_REAR) return idle_blocker(bus, a, NULL, NULL, false);
     uint16_t lmp;
     DBusMessage *native = native_front(bus, a, &lmp);
     if (!native) return "native-front-unverified";
     const char *reason = native_idle_blocker(native);
-    if (!reason) reason = idle_blocker(bus, a, native, NULL);
+    if (!reason) reason = idle_blocker(bus, a, native, NULL, false);
     dbus_message_unref(native);
     return reason;
 }
@@ -367,17 +391,16 @@ static const char *native_phone_id(DBusMessage *native, const char *id) {
         const char *raw;
         char mac[18];
         dbus_message_iter_get_basic(&ids, &raw);
-        if (!allplay_normalize_address(raw, mac)) continue;
+        if (!allplay_normalize_address(raw, mac)) return NULL;
         for (int i = 2; i < 17; i += 3) mac[i] = '_';
-        if (strcmp(mac, id)) continue;
-        if (match) return NULL;
+        if (strcmp(mac, id) || match) return NULL;
         match = raw;
     }
     return match;
 }
 
 static bool native_phone_call(DBusConnection *bus, const char *owner, const char *method,
-                              const char *id, bool query) {
+                              const char *id) {
     DBusMessage *m = dbus_message_new_method_call(owner, "/BluetoothStack", STACK, method);
     if (!m) return false;
     if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID)) {
@@ -387,28 +410,53 @@ static bool native_phone_call(DBusConnection *bus, const char *owner, const char
     DBusMessage *reply = call(bus, m, 600, NULL);
     if (!reply) return false;
     dbus_bool_t yes;
-    bool ok = dbus_message_has_sender(reply, owner) &&
-              dbus_message_has_signature(reply, query ? "b" : "") &&
-              (!query || (dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &yes,
-                                                 DBUS_TYPE_INVALID) && yes));
+    bool ok = dbus_message_has_sender(reply, owner) && dbus_message_has_signature(reply, "b") &&
+              dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &yes, DBUS_TYPE_INVALID) && yes;
     dbus_message_unref(reply);
     return ok;
 }
 
-bool rootd_adapter_front_reconnect(DBusConnection *bus, const AllplayAdapter *a, const char *id) {
-    if (allplay_native_pairing(a) || !device_id_valid(id)) return false;
+// A direct connectDevice starts the full audio stack and can immediately
+// trigger a native disconnect. Ask the OEM to accept phone traffic instead.
+// The owner recorded on success binds cleanup to this exact native instance.
+const char *rootd_adapter_front_phone_mode(DBusConnection *bus, const AllplayAdapter *a,
+                                          const char *id, bool enable, char granted[256]) {
+    if (!bus || !a || !granted || allplay_native_pairing(a) || !device_id_valid(id))
+        return "invalid-controller";
     uint16_t lmp;
     DBusMessage *native = native_front(bus, a, &lmp);
-    if (!native) return false;
+    if (!native) return "native-front-unverified";
     const char *owner = dbus_message_get_sender(native);
     const char *raw = native_phone_id(native, id);
-    bool ok = !native_idle_blocker(native) && raw && owner && owner[0] == ':' &&
-              native_phone_call(bus, owner, "devicePaired", raw, true) &&
-              native_phone_call(bus, owner, "deviceTrusted", raw, true) &&
-              !idle_blocker(bus, a, native, id) &&
-              native_phone_call(bus, owner, "connectDevice", raw, false);
+    const char *why = native_idle_blocker(native);
+    if (!why && (!owner || owner[0] != ':' || strlen(owner) >= 256 ||
+                 (!enable && strcmp(owner, granted)))) why = "native-owner-changed";
+    if (!why && !raw) why = "native-phone-not-unique";
+    if (!why && !native_phone_call(bus, owner, "devicePaired", raw)) why = "native-pair-unconfirmed";
+    if (!why && !native_phone_call(bus, owner, "deviceTrusted", raw)) why = "native-trust-unconfirmed";
+    if (!why) why = idle_blocker(bus, a, native, id, enable);
+    if (!why) {
+        DBusMessage *m = dbus_message_new_method_call(owner, "/BluetoothStack", STACK,
+                                                      "setIncomingConnectionMode");
+        const char *type = "phone";
+        dbus_bool_t on = enable;
+        if (!m || !dbus_message_append_args(m, DBUS_TYPE_STRING, &type, DBUS_TYPE_BOOLEAN, &on,
+                                             DBUS_TYPE_INVALID)) {
+            if (m) dbus_message_unref(m);
+            why = "mode-request-invalid";
+        } else {
+            DBusError error = DBUS_ERROR_INIT;
+            DBusMessage *reply = call(bus, m, 800, &error);
+            if (!reply || !dbus_message_has_sender(reply, owner) || !dbus_message_has_signature(reply, ""))
+                why = dbus_error_has_name(&error, DBUS_ERROR_ACCESS_DENIED) ?
+                      "native-access-denied" : "mode-unconfirmed";
+            else strcpy(granted, enable ? owner : "");
+            if (reply) dbus_message_unref(reply);
+            dbus_error_free(&error);
+        }
+    }
     dbus_message_unref(native);
-    return ok; // Request accepted. Device1 still owns the actual connection state.
+    return why;
 }
 
 // 99-infoz-bluez-tty.rules writes a kernel name on add and truncates it on remove.

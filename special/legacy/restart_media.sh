@@ -7,32 +7,55 @@ set -eu
 PATH=/sbin:/usr/sbin:/bin:/usr/bin${PATH:+:$PATH}
 export PATH
 base=/tmp/allplay-tesla
-cd "$base/bin"
 [ "$(id -u)" = 0 ] || exit 1
 
-# Publish a fresh, private log before the USB worker starts. Keep tee on its
-# original inode even if another restart replaces the public path.
-publish_log() {
-    fd=/proc/self/fd/3
-    [ -d /proc/self/fd ] || fd=/dev/fd/3
-    mv -f "$dir/log" "$log" || return 1
-    # Drain the pipe even if tee cannot write the log. The reader owns cleanup,
-    # so an inherited descriptor can never hold up script exit.
-    (tee -a "$fd" || cat; rm -r "$dir") <"$dir/output" &
+# Only the observer uses the SSH terminal. The restart owns a separate session
+# and writes directly to a regular file, even after the observer disappears.
+case ${1-} in
+    --restart-log="$base"/.restart_media.??????)
+        tmp=${1#--restart-log=}
+        shift
+        ;;
+    *)
+        tmp=$(mktemp "$base/.restart_media.XXXXXX")
+        exec 3<"$tmp"
+        # Lock the deployment directory for this run only. Do not pass the
+        # lock to rootd or the long-lived supervisor.
+        setsid -f -w flock -n -o -E 75 "$base" /bin/sh "$0" "--restart-log=$tmp" "$@" \
+            </dev/null >>"$tmp" 2>&1 3<&- &
+        observer=$!
+        while command kill -0 "$observer" 2>/dev/null; do
+            cat <&3 || break
+            sleep 0.1
+        done
+        rc=0
+        wait "$observer" || rc=$?
+        cat <&3 || :
+        rm -f "$tmp"
+        if [ "$rc" = 75 ]; then echo "AllPlay restart already in progress" >&2; fi
+        exit "$rc"
+        ;;
+esac
+
+log=$base/restart_media.log
+if [ -d "$log" ] || [ -L "$log" ] || ! mv -f "$tmp" "$log"; then
+    rm -f "$tmp"
+fi
+trap 'status=$?; echo "restart_media exit=$status"; exit "$status"' EXIT
+cd "$base/bin"
+# A USB-triggered run comes from udev without sshd's inherited XPin exception.
+# Allow the AllPlay binaries before launching them.
+if [ -x /usr/bin/xpin ] && [ -e /sys/kernel/security/xpin/control ]; then
+    for xpin_bin in allplay-usb allplay-rootd carplay-supervisor carplay-allplay carplay-view; do
+        /usr/bin/xpin exceptions add -i "$base/bin/$xpin_bin" || :
+    done
+fi
+exe_matches() {
+    case "$(readlink "/proc/$1/exe" 2>/dev/null)" in
+        "$2"|"$2 (deleted)") return 0 ;;
+    esac
+    return 1
 }
-start_log() {
-    log=$base/restart_media.log
-    [ ! -d "$log" ] && [ ! -L "$log" ] && command -v tee >/dev/null || return 0
-    dir=$(mktemp -d "$base/.restart_media.XXXXXX" 2>/dev/null) || return 0
-    if (umask 077; : >"$dir/log") && mkfifo "$dir/output" &&
-        publish_log 3>>"$dir/log"; then
-        exec >"$dir/output" 2>&1
-        trap 'status=$?; echo "restart_media exit=$status"; exit "$status"' EXIT
-    else
-        rm -r "$dir" || :
-    fi
-}
-start_log
 # Keep diagnostics available even when the rest of the release cannot start.
 echo "Starting AllPlay USB diagnostics"
 ./allplay-usb --background || echo "WARNING: USB diagnostics failed to start" >&2
@@ -128,7 +151,7 @@ timeout 4 /sbin/chpst -u "$user" /usr/bin/audioctl stream-dump | grep -qx 'ok' |
 # whitelist used by runmode_helper.
 rootd_pid=$(pgrep -x allplay-rootd 2>/dev/null | head -1 || :)
 if [ -n "$rootd_pid" ]; then
-    [ "$(readlink "/proc/$rootd_pid/exe")" = "$base/bin/allplay-rootd" ] || exit 1
+    exe_matches "$rootd_pid" "$base/bin/allplay-rootd" || exit 1
     kill -TERM "$rootd_pid"
     n=0
     while kill -0 "$rootd_pid" 2>/dev/null; do
@@ -153,9 +176,9 @@ echo "AllPlay rootd=$rootd"
 
 old=$(pgrep -x carplay-allplay || :)
 if [ -n "$old" ]; then
-    [ "$(readlink "/proc/$old/exe")" = "$base/bin/carplay-allplay" ] || exit 1
+    exe_matches "$old" "$base/bin/carplay-allplay" || exit 1
     parent=$(awk '/^PPid:/{print $2}' "/proc/$old/status")
-    [ "$(readlink "/proc/$parent/exe")" = "$base/bin/carplay-supervisor" ] || exit 1
+    exe_matches "$parent" "$base/bin/carplay-supervisor" || exit 1
     [ "$(tr '\000' ' ' <"/proc/$parent/cmdline")" = './carplay-supervisor --allplay --qtcar-native ' ] || exit 1
     kill -TERM "$parent"
     n=0
@@ -167,7 +190,7 @@ if [ -n "$old" ]; then
 fi
 # A supervisor between workers still owns the slot. Never create two.
 for pid in $(pgrep -x carplay-supervi || :); do
-    if [ "$(readlink "/proc/$pid/exe" 2>/dev/null || :)" = "$base/bin/carplay-supervisor" ]; then
+    if exe_matches "$pid" "$base/bin/carplay-supervisor"; then
         echo "AllPlay supervisor already running" >&2
         exit 1
     fi
