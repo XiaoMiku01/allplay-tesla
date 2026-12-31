@@ -1252,6 +1252,11 @@ static int read_boolean(const char *dest, const char *path, const char *iface, c
 }
 
 static int sap_enabled(void) {
+    ExternalWifiConfig ewifi;
+    if (rootd_external_wifi_load(&ewifi)) {
+        explicit_bzero(&ewifi, sizeof ewifi);
+        return 1;
+    }
     if (rootd_ap_owned()) return rootd_ap_enabled(ensure_bus() ? bus : NULL);
     int tcu = rootd_wifi_tcu();
     if (tcu != 1) return tcu; // idle onboard AP, or unknown platform
@@ -1290,10 +1295,17 @@ static void sync_switches(void) {
     actual_bt = bluetooth_active();
     actual_hotspot = sap_enabled();
     Hotspot next;
-    radios.wifi = rootd_wifi_probe(actual_hotspot, now_ms(), &next);
-    if (rootd_ap_owned() && radios.wifi == WIFI_READY && !rootd_ap_matches(&next)) {
-        next = (Hotspot){0};
-        radios.wifi = WIFI_NO_LINK;
+    ExternalWifiConfig ewifi;
+    bool external_wifi = rootd_external_wifi_load(&ewifi);
+    if (external_wifi) {
+        radios.wifi = rootd_external_wifi_probe(&ewifi, &next);
+        explicit_bzero(&ewifi, sizeof ewifi);
+    } else {
+        radios.wifi = rootd_wifi_probe(actual_hotspot, now_ms(), &next);
+        if (rootd_ap_owned() && radios.wifi == WIFI_READY && !rootd_ap_matches(&next)) {
+            next = (Hotspot){0};
+            radios.wifi = WIFI_NO_LINK;
+        }
     }
     // SapEnabled can stay true through a rename, DHCP change or AP restart.
     // Retire the old handoff before publishing a different identity.
@@ -1301,7 +1313,7 @@ static void sync_switches(void) {
     observe_suspend();
     // The board can lose its virtual interface during a driver restart.
     // Reuse the bounded wake path, without adopting another application's AP.
-    if (rootd_ap_owned() && (radio.wanted & WAKE_AP) && !radio.ap_off_requested &&
+    if (!external_wifi && rootd_ap_owned() && (radio.wanted & WAKE_AP) && !radio.ap_off_requested &&
         now_ms() >= radio.freeze_until && (actual_hotspot == 0 || radios.wifi == WIFI_NO_LINK))
         radio.repair |= WAKE_AP;
     resume_radios();
@@ -1320,7 +1332,7 @@ static void sync_switches(void) {
     }
     const bool ap_ready = actual_hotspot == 1 && hotspot.index && radios.wifi == WIFI_READY &&
                           !(radio.repair & WAKE_AP);
-    sync_sharing(ap_ready && running && !(rootd_control_pending() & WAKE_AP) ? &hotspot : NULL);
+    sync_sharing(ap_ready && running && !external_wifi && !(rootd_control_pending() & WAKE_AP) ? &hotspot : NULL);
     const bool usable = actual_bt == 1 && ap_ready;
     // Keep the firmware's policy if it does not use interface-specific chains.
     // Never add a broad fallback to the host's INPUT or OUTPUT chain.
@@ -1372,6 +1384,13 @@ static bool connman_get_string(const char *property, char *out, size_t cap, int 
 }
 
 static bool hotspot_credentials(HotspotInfo *info, int timeout_ms) {
+    ExternalWifiConfig ewifi;
+    if (rootd_external_wifi_load(&ewifi)) {
+        snprintf(info->ssid, sizeof info->ssid, "%s", ewifi.ssid);
+        snprintf(info->password, sizeof info->password, "%s", ewifi.password);
+        explicit_bzero(&ewifi, sizeof ewifi);
+        return true;
+    }
     // A ConnMan change while this AP is running must not change the
     // credentials handed to a phone until the new network is actually up.
     if (rootd_ap_owned()) return rootd_ap_info(info);
@@ -1401,7 +1420,10 @@ static void refresh_iap2_config(void) {
     if (!rootd_bluetooth_running() || adapter_live() != 1 ||
         !allplay_publish_address(ADAPTER_ADDRESS_PATH, adapter.address, viewer_group)) goto done;
     uint8_t channel = 0;
-    if (rootd_ap_owned() && !rootd_ap_channel(&hotspot, &channel)) {
+    ExternalWifiConfig ewifi;
+    bool external_wifi = rootd_external_wifi_load(&ewifi);
+    explicit_bzero(&ewifi, sizeof ewifi);
+    if (!external_wifi && rootd_ap_owned() && !rootd_ap_channel(&hotspot, &channel)) {
         if (!next_iap2_refresh) logmsg("onboard AP channel unavailable, deferring iAP2");
         goto done;
     }
@@ -1822,6 +1844,11 @@ static void front_guard_tick(bool requested) {
 #endif
 
 static bool sap_toggle(bool enabled) {
+    ExternalWifiConfig ewifi;
+    if (rootd_external_wifi_load(&ewifi)) {
+        explicit_bzero(&ewifi, sizeof ewifi);
+        return enabled;
+    }
     if (rootd_ap_owned()) {
         withdraw_hotspot();
         if (!rootd_ap_stop(ensure_bus() ? bus : NULL)) return false;
@@ -1967,6 +1994,11 @@ static int tcu_beaconing(void) {
 }
 
 static int hotspot_link(void) {
+    ExternalWifiConfig ewifi;
+    if (rootd_external_wifi_load(&ewifi)) {
+        explicit_bzero(&ewifi, sizeof ewifi);
+        return radios.wifi == WIFI_READY ? 1 : 0;
+    }
     if (radios.wifi == WIFI_UNKNOWN || radios.wifi == WIFI_STARTING) return -1;
     if (radios.wifi != WIFI_READY) return 0;
     if (rootd_wifi_tcu() != 1) return 1;
