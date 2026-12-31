@@ -12,6 +12,7 @@
 #include <netpacket/packet.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -196,4 +197,80 @@ WifiDevice rootd_wifi_probe(int enabled, long long now_ms, Hotspot *out) {
     if (!deadline) deadline = now_ms + 15000;
     if (now_ms < deadline) return WIFI_STARTING;
     return hardware == 1 ? WIFI_NO_LINK : (hardware < 0 ? WIFI_UNKNOWN : WIFI_MISSING);
+}
+
+static void trim_cr_lf(char *s) {
+    size_t len = strlen(s);
+    while (len && (s[len - 1] == '\n' || s[len - 1] == '\r')) s[--len] = '\0';
+}
+
+bool rootd_external_wifi_load(ExternalWifiConfig *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    const char *path = getenv("ALLPLAY_EXTERNAL_WIFI_CONF");
+    if (!path || !*path) path = EXTERNAL_WIFI_CONF_DEFAULT;
+    FILE *f = fopen(path, "re");
+    if (!f) return false;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        trim_cr_lf(line);
+        char *p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p || *p == '#') continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *val = eq + 1;
+        if (!strcmp(p, "ssid") && strlen(val) < sizeof out->ssid) {
+            strcpy(out->ssid, val);
+        } else if (!strcmp(p, "password") && strlen(val) < sizeof out->password) {
+            strcpy(out->password, val);
+        } else if (!strcmp(p, "ifname") && strlen(val) < sizeof out->ifname) {
+            strcpy(out->ifname, val);
+        }
+    }
+    fclose(f);
+    return out->ssid[0] != '\0';
+}
+
+static int external_iface_score(const char *ifname) {
+    char path[96];
+    snprintf(path, sizeof path, "/sys/class/net/%s/wireless", ifname);
+    if (present(path) == 1) return 3;
+    snprintf(path, sizeof path, "/sys/class/net/%s/phy80211", ifname);
+    if (present(path) == 1) return 3;
+    if (!strncmp(ifname, "wlan", 4) || !strncmp(ifname, "mlan", 4) ||
+        !strcmp(ifname, "eth0.21")) return 2;
+    return 1;
+}
+
+WifiDevice rootd_external_wifi_probe(const ExternalWifiConfig *cfg, Hotspot *out) {
+    *out = (Hotspot){0};
+    if (!cfg || !cfg->ssid[0]) return WIFI_MISSING;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) return WIFI_UNKNOWN;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    Hotspot best = {0};
+    int best_score = 0;
+    for (const struct ifaddrs *p = list; p; p = p->ifa_next) {
+        if (!usable(p, AF_PACKET)) continue;
+        if (cfg->ifname[0]) {
+            if (strcmp(p->ifa_name, cfg->ifname) != 0) continue;
+        } else if (fd >= 0 && tcu_ap(fd, p->ifa_name) == 1) {
+            continue;
+        }
+        Hotspot cand = {0};
+        if (address_on(list, p, &cand) == 1 && hotspot_valid(&cand)) {
+            int score = cfg->ifname[0] ? 10 : external_iface_score(p->ifa_name);
+            if (score > best_score) {
+                best = cand;
+                best_score = score;
+            }
+        }
+    }
+    if (fd >= 0) close(fd);
+    freeifaddrs(list);
+    if (!best_score) return WIFI_NO_LINK;
+    *out = best;
+    return WIFI_READY;
 }
