@@ -274,11 +274,19 @@ bool settings_scroll(AllPlaySettings *s, int w, int h, int delta_pixels) {
 
 static bool can_discover(const AllPlaySettings *s) {
     if (!s->bluetooth.on || s->bluetooth.pending || s->bluetooth.unknown ||
+#ifdef ALLPLAY_ATOM
+        s->bluetooth.wait_until || !s->devices_available ||
+        s->radios.hci != HCI_BSA || s->radios.role != ADAPTER_FRONT) return false;
+    // Starting a search supersedes an outgoing BSA reconnect.
+    const unsigned busy = DEVICE_ACTIVE | DEVICE_REMOVING;
+#else
         s->bluetooth.wait_until || s->radios.hci < 0 || !s->devices_available ||
         (s->radios.role != ADAPTER_FRONT && s->radios.role != ADAPTER_REAR)) return false;
     // Either selected controller can discover phones while idle, even with Wi-Fi off.
+    const unsigned busy = DEVICE_ACTIVE | DEVICE_CONNECTING | DEVICE_REMOVING;
+#endif
     for (size_t i = 0; i < s->devices.count; ++i)
-        if (s->devices.items[i].flags & (DEVICE_ACTIVE | DEVICE_CONNECTING | DEVICE_REMOVING))
+        if (s->devices.items[i].flags & busy)
             return false;
     return true;
 }
@@ -798,6 +806,10 @@ static void wireless_row(cairo_t *c, bool bluetooth, const AllPlaySettings *s) {
         if (r.hci == HCI_MISSING) {
             detail = "无可用蓝牙设备";
             error = true;
+#ifdef ALLPLAY_ATOM
+        } else if (r.hci == HCI_BSA) {
+            detail = "前排 · BSA";
+#endif
         } else if (r.hci >= 0) {
             const char *seat = r.role == ADAPTER_REAR ? "后排 · " :
                                r.role == ADAPTER_FRONT ? "前排 · " : "";

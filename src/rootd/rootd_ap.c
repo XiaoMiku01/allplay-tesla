@@ -6,6 +6,9 @@
 #include "rootd_ap_supplicant.h"
 #include "rootd_net.h"
 #include "rootd_wifi.h"
+#ifdef ALLPLAY_ATOM
+#include "atom/wifi.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -367,7 +370,13 @@ static bool valid_primary_channel(unsigned channel) {
 // running AP itself, never the station or the originally requested frequency.
 static bool bcm_primary_channel(unsigned *out) {
     char text[256], *save;
-    if (wifi_bcm_channel(text, sizeof text)) return false;
+    if (wifi_bcm_channel(text, sizeof text)) {
+#ifdef ALLPLAY_ATOM
+        return atom_wifi_chanspec(out) && valid_primary_channel(*out);
+#else
+        return false;
+#endif
+    }
     unsigned current = 0, target = 0;
     for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         if (!strcmp(line, "No scan in progress.")) continue;
@@ -447,7 +456,11 @@ bool rootd_ap_info(HotspotInfo *out) {
 
 int rootd_ap_enabled(DBusConnection *bus) {
     if (!ap.configured || !marked(ap.link.index) || !rootd_ap_dhcp_running()) return 0;
-    return bus ? rootd_ap_supplicant_ready(bus) : -1;
+    int ready = bus ? rootd_ap_supplicant_ready(bus) : -1;
+#ifdef ALLPLAY_ATOM
+    if (ready == 1 && (atom_wifi_beacon_lost() || !marked(ap.link.index))) return 0;
+#endif
+    return ready;
 }
 
 bool rootd_ap_stop(DBusConnection *bus) {
@@ -476,6 +489,9 @@ static bool start(DBusConnection *bus, const HotspotInfo *info, bool only_24ghz)
     // On BCM4359 a link created directly as __ap can fail to start beaconing.
     // Let the supplicant perform the transition on the dedicated link instead.
     bool managed = bcm4359();
+#ifdef ALLPLAY_ATOM
+    if (!managed || strcmp(radio.station, "wlan0")) return step(false, "atom-radio");
+#endif
     if (wifi_exec((const char *[]){"phy", radio.phy, "interface", "add", ROOTD_AP_NAME, "type",
                                    managed ? "managed" : "__ap", NULL}, NULL, 0)) return step(false, "add-link");
     link.index = if_nametoindex(ROOTD_AP_NAME);

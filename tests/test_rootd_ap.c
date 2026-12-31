@@ -10,7 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define NAME "allplayap0"
+#include "rootd_ap_config.h"
+#define NAME ROOTD_AP_NAME
 #define DEV "phy#78\n\tInterface wlan0\n\t\ttype managed\n"
 #define ACTIVE "phy#78\n\tInterface p2p0\n\t\ttype P2P-device\n\tInterface wlan0\n\t\ttype managed\n" \
                "\t\tchannel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz\n"
@@ -70,6 +71,23 @@ bool write_marker(unsigned index) {
 }
 bool clear_marker(void) { assert(!index_ap && !filter); marker = 0; return true; }
 bool local_ipv4_only(void) { assert(marked(marker)); return fail != IPV6; }
+
+#ifdef ALLPLAY_ATOM
+#include "atom/wifi.h"
+static const char *spec, *bss, *second;
+int wifi_bcm_status(const char *query, char *out, size_t cap) {
+    assert(marked(marker));
+    const char *answer = spec;
+    if (!strcmp(query, "bss")) {
+        answer = bss;
+        bss = second;
+    } else assert(!strcmp(query, "chanspec"));
+    if (!answer) return 1;
+    assert(strlen(answer) < cap);
+    strcpy(out, answer);
+    return 0;
+}
+#endif
 
 int wifi_bcm_channel(char *out, size_t cap) {
     assert(marked(marker));
@@ -364,6 +382,27 @@ static void check_bcm4359(void) {
     station_link = LINK_149;
     assert(rootd_ap_start(bus, &credentials));
     check_bcm_channel();
+#ifdef ALLPLAY_ATOM
+    Hotspot link = {NAME, "192.168.245.1", 29, 244};
+    uint8_t channel = 0;
+    info_ap = AP_INFO;
+    wl_channel = NULL;
+    spec = "149/80 (0xe09b)\n";
+    assert(rootd_ap_channel(&link, &channel) && channel == 149);
+    spec = "6l (0x1808)\n";
+    assert(rootd_ap_channel(&link, &channel) && channel == 6);
+    spec = "149/80 (0xe09b)\n6\n";
+    assert(!rootd_ap_channel(&link, &channel));
+    spec = "37/80";
+    assert(!rootd_ap_channel(&link, &channel));
+    assert(rootd_ap_enabled(bus) == 1); // unknown driver response
+    bss = "down\n";
+    second = "up\n";
+    assert(rootd_ap_enabled(bus) == 1);
+    bss = second = "down\n";
+    assert(!rootd_ap_enabled(bus));
+    bss = second = "up\n";
+#endif
     assert(rootd_ap_stop(bus));
     clean();
 
@@ -414,6 +453,19 @@ int main(void) {
     assert(!rootd_ap_start(bus, &credentials) && !queries && !deletes);
     index_ap = 0;
     check_plan();
+#ifdef ALLPLAY_ATOM
+    assert(!strcmp(NAME, "vtapallplay0"));
+    HotspotInfo a, b;
+    assert(atom_wifi_credentials(&a) && atom_wifi_credentials(&b));
+    assert(!strncmp(a.ssid, "AllPlay-", 8) && strlen(a.ssid) == 16);
+    assert(strlen(a.password) == 32 && strcmp(a.password, b.password));
+    assert(!rootd_ap_start(bus, &credentials) && !adds);
+    bcm = true;
+    check_associated();
+    check_24ghz();
+    check_bcm4359();
+    return 0;
+#endif
     listing = "phy#78\n\tInterface p2p0\n\t\ttype P2P-device\n";
     assert(!rootd_ap_start(bus, &credentials));
     listing = ACTIVE "Interface hotspot0\ntype AP\n";

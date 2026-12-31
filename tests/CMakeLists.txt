@@ -309,3 +309,20 @@ target_link_libraries(test-allplay-hotspot PRIVATE adapter_address)
 add_executable(iap2-fd-test EXCLUDE_FROM_ALL "${lab}/iap2_fd_test.cpp")
 target_compile_options(iap2-fd-test PRIVATE -Wall -Wextra)
 target_link_libraries(iap2-fd-test PRIVATE allplay_core)
+
+if(ALLPLAY_ATOM)
+    add_test(NAME atom-package COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_atom_package.py"
+        "${ALLPLAY_RESTART_SCRIPT}")
+    allplay_test(atom-bsa test_atom_bsa.c)
+    target_link_libraries(test-atom-bsa PRIVATE ${CMAKE_DL_LIBS})
+    allplay_test(atom-phones test_atom_phones.c "${rootd}/rootd_state.c" "${rootd}/atom/phones.c"
+        "${rootd}/atom/radio.c" "${rootd}/atom/bsa.c")
+    target_compile_definitions(test-atom-phones PRIVATE ALLPLAY_ATOM ATOM_PHONES_TEST ROOTD_STATE_TEST)
+    target_link_options(test-atom-phones PRIVATE -Wl,--wrap=dbus_connection_send_with_reply_and_block
+        -Wl,--wrap=allplay_publish_address)
+    target_link_libraries(test-atom-phones PRIVATE rootd-adapter ${CMAKE_DL_LIBS})
+    allplay_test(atom-ap test_rootd_ap.c "${rootd}/rootd_ap.c" "${rootd}/atom/wifi.c")
+    target_compile_definitions(test-atom-ap PRIVATE ROOTD_AP_TEST=1 ALLPLAY_ATOM)
+    target_link_options(test-atom-ap PRIVATE -Wl,--wrap=if_nametoindex)
+    target_link_libraries(test-atom-ap PRIVATE adapter_address PkgConfig::DBUS)
+endif()

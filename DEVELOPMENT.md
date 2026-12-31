@@ -330,7 +330,45 @@ cat /run/allplay-tesla/ready
 
 本地用 `ctest --test-dir <构建目录> -R 'usb-worker|rootd-adapter-bus'` 检查前后排版本、服务延迟启动、快照失效、控制器替换和 USB 日志更新。
 
+### ATOM 蓝牙和 Wi-Fi
+
+实验目标为 CN 2026.26.200.11 的 Intel Atom A3950、无 TCU、前排 BCM 蓝牙和 BCM4359 板载 Wi-Fi。参考 [MCU2-CarPlay](https://github.com/DooperJ/MCU2-CarPlay/tree/53bba5b6897d6e6705cdf139706d8f88ddb54674) 的 BSA 主动建链和虚拟热点方案。无线开关独立于 QtCar 配置，构建前仍须核对目标机的 QtCar Build ID、布局和 AppBox 偏移。默认 QtCar 配置来自 AMD，尚未在目标 ATOM 车机上完成整包验收。
+
+**构建与升级**
+
+```sh
+QT4_INCLUDE=/path/to/qt4 ./scripts/build.sh --test --build-dir atom-mcu2 -DALLPLAY_ATOM=ON
+```
+
+按 [README 的整包流程](README.md#2-打包)将构建目录换成 `build/atom-mcu2`，使用独立的空安装目录。必须使用 `cmake --install` 生成的完整包，包含配套的 `restart_media.sh`。仅注册界面的 `2026.2.11` 不提供整包脚本。默认构建和 `scripts/build.sh` 未传开关时均走 AMD 分支，沿用现有 BlueZ、热点及升级脚本。
+
+每次升级都将完整包上传到 `/tmp/allplay-tesla` 后执行包内升级脚本。只有 ATOM 脚本接受下列 BSA 选项。启用和撤销会短暂断开原厂蓝牙，影响正在进行的通话和媒体播放。
+
+| 整包升级命令 | 蓝牙行为 |
+| --- | --- |
+| `/tmp/allplay-tesla/restart_media.sh` | 保持当前配置。未启用过时只可独立使用热点，蓝牙不会尝试 DG 建链 |
+| `ALLPLAY_ATOM_BSA=on /tmp/allplay-tesla/restart_media.sh` | 首次显式启用并验证。已启用且健康时复用，不重复挂载或重启 BSA |
+| `ALLPLAY_ATOM_BSA=off /tmp/allplay-tesla/restart_media.sh` | 只撤销本包挂载，恢复原厂服务 |
+
+[安装逻辑](special/legacy/atom_bsa.inc)在整包锁内运行。仅对 `bt-type=bcm`、BSA0107_00.63.28 的已知客户端和服务端 Build ID、已知原厂策略摘要启用。先验证库、接口、服务和候选策略。仅在 `/run/allplay-atom` 生成副本，给前排 `bsa_server` 增加 `fcntl(F_GETFL)` 和 `dup`，临时绑定到该服务的策略文件。原厂文件和可执行程序保持原样。新服务的套接字须换代，原厂 D-Bus 要能连续返回有效地址，rootd 还会核对启用标记与策略的设备号和 inode。
+
+本次启用后若 BSA、AllPlay 启动或最终复查失败，脚本撤销标记和挂载，校验原厂策略并重启原厂 BSA。回滚范围仅为本次新启用的蓝牙配置。查看 `restart_media.log` 确认结果。若提示回滚未完成，可通过整包 `off` 重试或重启车机恢复。重启会清除临时配置，后续需重新显式启用。
+
+**连接与恢复**
+
+- [前排配对](src/rootd/atom/phones.c)通过 `com.tesla.BluetoothStack` 搜索并复用原厂配对。仅在 AllPlay 中选择过、地址匹配且已稳定配对的手机可建链。名单按本地适配器区分，放在 `/run/allplay-rootd.atom-phones`。忘记手机仅清除 AllPlay 的选择，不删除原厂配对或读取配对密钥。控制器、服务实例或套接字改变时丢弃旧连接。ATOM 不支持 `ALLPLAY_BT_ADAPTER=rear`。
+- [蓝牙传输](src/rootd/atom/bsa.c)在单次连接子进程中加载固件库，按手机 iAP2 UUID 主动打开 BSA DG，校验对端和 UIPC 通道。通过私有流套接字交给现有 iAP2 和 MFi 流程。投屏期间保持串口并回应 iAP2 心跳，退出后释放。原厂服务继续负责通话和音乐。失败按 5、15、30、60 秒退避。原厂服务等待超过 30 秒会暂停，可恢复后重新打开蓝牙开关。
+- [热点](src/rootd/rootd_ap.c)仅在 `wlan0`、bcmdhd 和 BCM4359 标记匹配时创建 `vtapallplay0`。按 managed 类型创建，由 wpa_supplicant 切到 AP 模式，复用项目的地址分配、DHCP 和防火墙。每次新建单独生成随机凭据。优先跟随原车已关联的信道，空闲时优选可用的 5 GHz 信道。交接前读取实际主信道，必要时用 `wl channel` 或 `wl chanspec` 核对。间隔 500 毫秒两次确认 `wl bss` 为 down 后才据此触发热点修复。保留原车 Wi-Fi 连接和扫描参数。
+
+**验证**
+
+1. 在构建环境中运行 `ctest --test-dir build/atom-mcu2 -R '^atom-' --output-on-failure`，覆盖配对取消、服务更换、子进程交接、UIPC 收发和背压、信道变化、热点清理及整包失败回滚。默认构建另跑全量测试，核对安装脚本与 `special/legacy/restart_media.sh` 一致。
+2. 在隔离的固件环境中可运行 `tests/bin/test-atom-bsa --firmware` 验证 Build ID 和动态符号。使用 x86 QEMU 内核与 200.11 原版 `minijail0`、库和 `/bin/true` 已分别验证原厂和候选策略的运行预检。模拟服务测试不覆盖实际射频、原厂进程重启和手机认证。
+3. 目标机整包启用后，检查 `bin/allplay-rootd --check-bluetooth`、设置页的前排状态、原厂通话和媒体。分别验证已有配对、新配对、取消、断开重连和唤醒。核对 `rootd.log` 的 MFi、`0x5703` 和 `0x4301` 记录与 AP 实际信道，确认手机获址、7000 端口会话和连续出帧。整包撤销后确认临时策略已卸载、原厂蓝牙可用。
+
 ### 蓝牙
+
+以下为默认 AMD 构建的 BlueZ 路径。
 
 `allplay-rootd` 将原厂服务的 `adapterAddress`、udev 标记和 BlueZ 的 `Adapter1.Address` 对应起来，并向内核确认经典蓝牙（BR/EDR）已启用。HCI 编号可能变化。当前地址写入 `/run/allplay-rootd.adapter`，接收器在每次响应 AirPlay `/info` 时读取，快照无效时省略蓝牙标识。
 
@@ -342,7 +380,7 @@ cat /run/allplay-tesla/ready
 
 #### 前排 BlueZ 切换
 
-`allplay-rootd` 在所有车型上默认优先使用前排蓝牙。`restart_media.sh` 保留外部传入的 `ALLPLAY_BT_ADAPTER`，可显式设为 `front` 或 `rear`。
+`allplay-rootd` 在 AMD 构建中默认优先使用前排蓝牙。`restart_media.sh` 保留外部传入的 `ALLPLAY_BT_ADAPTER`，可显式设为 `front` 或 `rear`。
 
 开启 CarPlay 蓝牙时，找不到可用控制器会尝试将前排切换到固件自带的 `bluez-tcu` 或 `bluez-qca`。自动模式下，即使后排可用，只要 BlueZ 清单完整、没有前排标记且原厂前排地址在清单中没有匹配项，rootd 也会先检查能否切换前排。切换成功后重新选卡。硬件不支持、未满足驻车或空闲条件、切换失败时，仍可使用后排。关闭蓝牙时刷新设备列表和执行只读检查均不会触发切换。
 

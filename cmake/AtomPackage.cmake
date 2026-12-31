@@ -1,0 +1,28 @@
+# Scope the native service configuration to the serialized full-package
+# upgrade. There is no standalone policy installer in either package.
+if(ALLPLAY_QTCAR_PROFILE STREQUAL "2026.2.11")
+    message(FATAL_ERROR "The hosted profile requires BlueZ and has no complete-package installer")
+endif()
+set(atom_setup "${CMAKE_CURRENT_LIST_DIR}/../special/legacy/atom_bsa.inc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ALLPLAY_RESTART_SCRIPT}" "${atom_setup}")
+file(READ "${ALLPLAY_RESTART_SCRIPT}" upgrade)
+file(READ "${atom_setup}" setup)
+# The default installer is unchanged. Fail configuration if its ordering or
+# the unique insertion points change, instead of shipping a partial installer.
+set(previous -1)
+function(atom_insert line before after)
+    set(anchor "\n${line}\n")
+    string(FIND "${upgrade}" "${anchor}" first)
+    string(FIND "${upgrade}" "${anchor}" last REVERSE)
+    if(first LESS_EQUAL previous OR NOT first EQUAL last)
+        message(FATAL_ERROR "Missing, duplicated or misplaced upgrade step: ${line}")
+    endif()
+    string(REPLACE "${anchor}" "\n${before}${line}\n${after}" result "${upgrade}")
+    set(upgrade "${result}" PARENT_SCOPE)
+    set(previous "${first}" PARENT_SCOPE)
+endfunction()
+atom_insert([[mkdir -p "$service"]] "${setup}\n" "")
+atom_insert([[sv -w 35 stop "$service"]] "" "atom_apply\n")
+atom_insert("    restore_runmode_helper" "" "    atom_commit\n")
+set(ALLPLAY_RESTART_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/restart_media.sh")
+file(WRITE "${ALLPLAY_RESTART_SCRIPT}" "${upgrade}")

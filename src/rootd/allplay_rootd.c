@@ -46,6 +46,9 @@
 #include "rootd_input_peers.h"
 #include "rootd_restore.h"
 #include "rootd_phones.h"
+#ifdef ALLPLAY_ATOM
+#include "atom/radio.h"
+#endif
 #include <sys/eventfd.h>
 #include <dbus/dbus.h>
 #include <errno.h>
@@ -171,6 +174,9 @@ static void base_path(char *out, size_t cap, const char *rel);
 static void refresh_iap2_config(void);
 static int sap_enabled(void);
 static void clear_handoff(void) {
+#ifdef ALLPLAY_ATOM
+    atom_cancel();
+#endif
     rootd_reconnect_ready(false);
     rootd_iap2_clear_config();
     handoff_ready = false;
@@ -273,9 +279,21 @@ static void observe_suspend(void) {
     if (delta < 500) return;
     radio.freeze_until = 0;
     radio.watch = radio.repair = radio.wanted;
+#ifdef ALLPLAY_ATOM
+    // BSA is owned by btd. Rebind to its new socket, never run BlueZ wake actions.
+    radio.watch &= ~WAKE_BT;
+    radio.repair &= ~WAKE_BT;
+    atom_off(bus);
+    clear_handoff();
+    next_switch_check = 0;
+#endif
     radio.watch_until = t + 30000;
     wifi_resume_window((radio.wanted & WAKE_AP) != 0);
+#ifdef ALLPLAY_ATOM
+    radio.bt_due = t + 30000;
+#else
     radio.bt_due = t + 2000;
+#endif
     radio.ap_due = t + 5000;
     radio.ap_bad_since = 0;
     radio.ap_cycled = radio.ap_restart = radio.ap_link_repair = false;
@@ -916,6 +934,7 @@ static const char *front_handover_blocker(void) {
     return (rootd_control_pending() & WAKE_BT) ? "bluetooth-request" : NULL;
 }
 
+#ifndef ALLPLAY_ATOM
 // A killed daemon may leave the original inode parked. Resume the
 // transaction only if there is no second database at the active name.
 static void front_bt_recover_store(void) {
@@ -932,6 +951,7 @@ static void front_bt_recover_store(void) {
     if (!rootd_front_store_restore(FRONT_BT_STORE))
         logmsg("front Bluetooth: interrupted pairing store restore conflicted, preserving files");
 }
+#endif
 
 static bool front_bt_failed(void) {
     if (++front_bt_handover_failures >= 2 || front_guard.attempts >= 2) {
@@ -1108,6 +1128,12 @@ static void retry_adapter(void) {
 }
 
 static bool bluetooth_enable(void) {
+#ifdef ALLPLAY_ATOM
+    // sync_switches owns all BSA transitions, including delayed btd startup.
+    radio.bt_due = now_ms() + 30000;
+    next_switch_check = 0;
+    return true;
+#endif
     if (bt_state == BT_ADVERTISING) {
         if (rootd_bluetooth_running() && actual_bt == 1 && adapter_live() == 1) return true;
         bluetooth_disable();
@@ -1168,6 +1194,12 @@ failed:
 }
 
 static bool bluetooth_disable(void) {
+#ifdef ALLPLAY_ATOM
+    atom_off(bus);
+    bt_state = BT_OFF;
+    forget_adapter();
+    return true;
+#endif
     logmsg("disable CarPlay Bluetooth advertising");
 #ifndef ALLPLAY_HOSTED
     if (front_mode.owner[0]) {
@@ -1258,11 +1290,13 @@ static int sap_enabled(void) {
     return read_boolean(CONNMAN_DEST, CONNMAN_PATH, CONNMAN_IFACE, "SapEnabled");
 }
 
+#ifndef ALLPLAY_ATOM
 static int bluetooth_active(void) {
     if (bt_state != BT_ADVERTISING || !rootd_bluetooth_running()) return 0;
     // A known peer can reconnect even after discovery/pairing has ended.
     return read_boolean(adapter.owner, adapter.path, ADAPTER_IFACE, "Powered");
 }
+#endif
 
 static unsigned pending_switches(void) {
     return rootd_control_pending() |
@@ -1274,6 +1308,27 @@ static void resume_radios(void);
 // Keep toggles independent. ConnMan can also change the AP outside AllPlay.
 // Do not turn a previously disabled hotspot on just because a phone is nearby.
 static void sync_switches(void) {
+#ifdef ALLPLAY_ATOM
+    if (radio.wanted & WAKE_BT) {
+        bool allowed = atom_transport();
+        bool online = allowed && ensure_bus() && atom_online(bus, viewer_group, adapter.address);
+        if (!online && bt_state == BT_ADVERTISING) {
+            bluetooth_disable();
+            radio.bt_due = now_ms() + 30000;
+        }
+        bool waiting = allowed && !online && now_ms() < radio.bt_due;
+        if (!online && !waiting) {
+            logmsg("ATOM BSA: %s", allowed ? "native service timed out" :
+                   "firmware or full-package approval missing");
+            radio_request(WAKE_BT, false);
+        } else if (bt_state != (online ? BT_ADVERTISING : BT_STARTING))
+            logmsg("ATOM BSA: %s", online ? "native front ready" : "waiting for native service");
+        bt_state = online ? BT_ADVERTISING : waiting ? BT_STARTING : BT_OFF;
+        radios.hci = online ? HCI_BSA : allowed ? HCI_UNKNOWN : HCI_MISSING;
+        radios.role = online ? ADAPTER_FRONT : ADAPTER_UNKNOWN;
+    }
+    actual_bt = bt_state == BT_ADVERTISING;
+#else
     if (bt_state == BT_OFF) {
         // Keep paired phones available for management without powering a radio.
         if (adapter_live() != 1) select_adapter();
@@ -1288,6 +1343,7 @@ static void sync_switches(void) {
         }
     }
     actual_bt = bluetooth_active();
+#endif
     actual_hotspot = sap_enabled();
     Hotspot next;
     radios.wifi = rootd_wifi_probe(actual_hotspot, now_ms(), &next);
@@ -1329,14 +1385,21 @@ static void sync_switches(void) {
     if (!policy && !policy_warned)
         logmsg("cannot synchronize dedicated hotspot firewall rules, check existing policy");
     policy_warned = !policy;
+#ifdef ALLPLAY_ATOM
+    if (!usable || !policy || !rootd_ap_matches(&hotspot)) clear_handoff();
+    else if (now_ms() >= next_iap2_refresh) refresh_iap2_config();
+#else
     if (!usable) clear_handoff();
     else if (!handoff_ready && now_ms() >= next_iap2_refresh) refresh_iap2_config();
+#endif
     unsigned pending = pending_switches();
     publish_switches(actual_bt, pending);
+#ifndef ALLPLAY_ATOM
     rootd_reconnect_ready(running && !pending && !radio.repair && usable && handoff_ready &&
                           !rootd_discovery_active());
     // An incoming toggle may have paused attempts while we published.
     if (rootd_control_pending()) rootd_reconnect_ready(false);
+#endif
     next_switch_check = now_ms() + 3000;
 }
 
@@ -1375,6 +1438,9 @@ static bool hotspot_credentials(HotspotInfo *info, int timeout_ms) {
     // A ConnMan change while this AP is running must not change the
     // credentials handed to a phone until the new network is actually up.
     if (rootd_ap_owned()) return rootd_ap_info(info);
+#ifdef ALLPLAY_ATOM
+    return atom_wifi_credentials(info);
+#endif
     return connman_get_string("SapSsid", info->ssid, sizeof info->ssid, timeout_ms) &&
            connman_get_string("SapPwd", info->password, sizeof info->password, timeout_ms);
 }
@@ -1398,13 +1464,25 @@ static void refresh_iap2_config(void) {
     char dev[64], pk[65];
     HotspotInfo info = {0};
     bool ok = false;
+#ifdef ALLPLAY_ATOM
+    if (actual_bt != 1 || !adapter.address[0] || !rootd_ap_matches(&hotspot)) goto done;
+#else
     if (!rootd_bluetooth_running() || adapter_live() != 1 ||
         !allplay_publish_address(ADAPTER_ADDRESS_PATH, adapter.address, viewer_group)) goto done;
+#endif
     uint8_t channel = 0;
     if (rootd_ap_owned() && !rootd_ap_channel(&hotspot, &channel)) {
         if (!next_iap2_refresh) logmsg("onboard AP channel unavailable, deferring iAP2");
         goto done;
     }
+#ifdef ALLPLAY_ATOM
+    // The station can retune the AP without changing its index or address.
+    // Existing iAP2 workers keep a snapshot, so retire a stale invitation.
+    static uint8_t advertised;
+    if (handoff_ready && advertised == channel) return;
+    if (handoff_ready && rootd_iap2_receiver_state() < RX_CONNECTING) atom_cancel();
+    advertised = channel;
+#endif
     if (!hotspot_credentials(&info, 5000)) goto done;
     if (!rootd_receiver_id(root_base(), dev, pk)) goto done;
     const RootdIap2Config config = {
@@ -1425,6 +1503,10 @@ done:
 }
 
 static void bt_tick(void) {
+#ifdef ALLPLAY_ATOM
+    atom_reap();
+    return;
+#endif
 #ifndef ALLPLAY_HOSTED
     front_bt_watch_store();
 #endif
@@ -2569,7 +2651,7 @@ static void apply_switches(void) {
     if (block >= 0) set_va_block(block != 0);
     int bt = rootd_control_take(true);
     if (bt >= 0) {
-#ifndef ALLPLAY_HOSTED
+#if !defined(ALLPLAY_HOSTED) && !defined(ALLPLAY_ATOM)
         front_enable_until = 0;
         if (!bt) front_phone = (FrontPhoneRetry){0};
         else if (!rootd_phones_previous()) front_enable_until = now_ms() + 60000;
@@ -2720,7 +2802,7 @@ static int serve(bool service, bool *started) {
     logmsg("ready: %s", CONTROL_PATH);
     if (service) rootd_service_ready();
     rootd_state_open();
-#ifndef ALLPLAY_HOSTED
+#if !defined(ALLPLAY_HOSTED) && !defined(ALLPLAY_ATOM)
     front_bt_recover_store();
 #endif
     unlink(PAIRING_PATH);
@@ -2740,13 +2822,25 @@ static int serve(bool service, bool *started) {
         publish_switches(actual_bt, 1);
         bluetooth_enable();
     }
+#ifdef ALLPLAY_ATOM
+    if (actual_hotspot == 1) {
+        radio_request(WAKE_AP, true);
+        radio.repair |= WAKE_AP;
+    }
+#endif
     sync_switches();
+#ifndef ALLPLAY_ATOM
     rootd_phones_sync(ensure_bus() ? bus : NULL, DEVICES_PATH, viewer_group, NULL,
                       adapter.path[0] ? &adapter : NULL);
+#endif
     while (running) {
         bool refresh = false;
         struct pollfd p[] = {{wake, POLLIN, 0}, {info_listener, POLLIN, 0}};
+#ifdef ALLPLAY_ATOM
+        int pr = poll(p, 2, atom_searching() ? 500 : 1000);
+#else
         int pr = poll(p, 2, rootd_discovery_active() ? 500 : 1000);
+#endif
         carplay_limit_log(CARPLAY_LOG_LIMIT);
         observe_suspend();
         if (pr > 0 && (p[0].revents & POLLIN)) {
@@ -2763,6 +2857,17 @@ static int serve(bool service, bool *started) {
         bt_tick();
         PairCommand pair;
         bool requested = rootd_control_pair(&pair);
+#ifdef ALLPLAY_ATOM
+        DeviceCommand device;
+        bool command = rootd_control_device(&device);
+        if (now_ms() >= next_switch_check || requested || command || refresh) sync_switches();
+        if (running && actual_bt == 1) {
+            atom_tick(bus, viewer_group, now_ms(),
+                      handoff_ready && !radio.repair && !pending_switches(),
+                      requested ? &pair : NULL, command ? &device : NULL);
+        }
+        continue;
+#endif
 #ifndef ALLPLAY_HOSTED
         if (requested || rootd_discovery_active() || rootd_control_phone_pending())
             rootd_reconnect_cancel_block();
@@ -2874,6 +2979,32 @@ int main(int argc, char **argv) {
         return 0;
     }
     bool check = argc == 2 && !strcmp(argv[1], "--check-bluetooth");
+#ifdef ALLPLAY_ATOM
+    if (!atom_platform()) {
+        logmsg("ATOM package requires an Intel Atom A3950 without a TCU");
+        return 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--atom-platform")) return 0;
+    if (argc == 2 && !strcmp(argv[1], "--atom-firmware"))
+        return rootd_adapter_stack_is("bcm") && atom_bsa_load() ? 0 : 1;
+    if (argc == 2 && !strcmp(argv[1], "--atom-link")) {
+        struct ucred peer;
+        socklen_t len = sizeof peer;
+        if (geteuid() || getsockopt(3, SOL_SOCKET, SO_PEERCRED, &peer, &len) ||
+            len != sizeof peer || peer.uid || peer.pid != getppid() || !atom_transport()) return 1;
+        return atom_bsa_worker(3);
+    }
+    if (argc == 2 && !strcmp(argv[1], "--check-front-firmware")) return 2;
+    if (getenv("ALLPLAY_BT_ADAPTER") && !strcmp(getenv("ALLPLAY_BT_ADAPTER"), "rear")) return 1;
+    if (check || (argc == 2 && !strcmp(argv[1], "--atom-health"))) {
+        AtomStack native;
+        struct stat st;
+        bool ready = (!check || atom_transport()) && !stat(ATOM_BSA_SOCKET, &st) && S_ISSOCK(st.st_mode) &&
+                     dbus_threads_init_default() && ensure_bus() && atom_stack(bus, &native);
+        printf("front=atom stack=bsa pairing=native ready=%d\n", ready);
+        return ready ? 0 : 1;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--check-front-firmware"))
         return check_bluetooth(true);
     bool service = argc == 2 && !strcmp(argv[1], "--service");
@@ -2889,7 +3020,9 @@ int main(int argc, char **argv) {
             logmsg("ALLPLAY_BT_ADAPTER must be auto, front or rear");
             return 2;
         }
+#ifndef ALLPLAY_ATOM
         logmsg("requiring %s BlueZ adapter matching the native stack", seat);
+#endif
     }
     if (check) return check_bluetooth(false);
     if (!dbus_threads_init_default()) return 1;

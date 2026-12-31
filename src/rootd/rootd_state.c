@@ -17,8 +17,14 @@
 static bool valid(const RootdState *s) {
     RootdRadios r = s->radios;
     return s->bluetooth >= -1 && s->bluetooth <= 1 && s->hotspot >= -1 && s->hotspot <= 1 &&
-           s->pending <= 3 && r.hci >= HCI_MISSING && r.hci < UINT16_MAX &&
+           s->pending <= 3 &&
+#ifdef ALLPLAY_ATOM
+           ((r.hci == HCI_BSA && r.role == ADAPTER_FRONT) ||
+            ((r.hci == HCI_MISSING || r.hci == HCI_UNKNOWN) && r.role == ADAPTER_UNKNOWN)) &&
+#else
+           r.hci >= HCI_MISSING && r.hci < UINT16_MAX &&
            (unsigned)r.role <= ADAPTER_REAR && (r.hci >= 0 || r.role == ADAPTER_UNKNOWN) &&
+#endif
            (unsigned)r.wifi <= WIFI_STARTING && s->va_block >= -1 && s->va_block <= 1 &&
            s->sim_share >= SIM_SHARE_UNAVAILABLE && s->sim_share <= SIM_SHARE_ERROR;
 }

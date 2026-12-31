@@ -15,6 +15,9 @@ target_include_directories(carplay-view PRIVATE common rootd)
 target_compile_definitions(carplay-view PRIVATE DEVICES_VIEW_ONLY ALLPLAY_PRESENT_CLOCK
     ALLPLAY_VERSION="${PROJECT_VERSION}")
 target_link_libraries(carplay-view PRIVATE adapter_address PkgConfig::XRENDER PkgConfig::XCB PkgConfig::CAIRO)
+if(ALLPLAY_ATOM)
+    target_compile_definitions(carplay-view PRIVATE ALLPLAY_ATOM)
+endif()
 
 set(programs allplay-rootd allplay-usb carplay-allplay carplay-view)
 add_dependencies(allplay-rootd allplay-usb carplay-allplay carplay-view)

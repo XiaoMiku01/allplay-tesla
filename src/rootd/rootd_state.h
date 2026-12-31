@@ -9,6 +9,9 @@ extern "C" {
 // A controller can be present while the corresponding switch is off.
 // Unknown (e.g. a bus timeout) must not be presented as missing hardware.
 enum { HCI_MISSING = -2, HCI_UNKNOWN = -1 };
+#ifdef ALLPLAY_ATOM
+enum { HCI_BSA = -3 };
+#endif
 typedef enum {
     WIFI_UNKNOWN, WIFI_MISSING, WIFI_STANDBY, WIFI_READY, WIFI_NO_LINK, WIFI_STARTING
 } WifiDevice;

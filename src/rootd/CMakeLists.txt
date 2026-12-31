@@ -18,6 +18,12 @@ add_executable(allplay-rootd allplay_rootd.c rootd_service.c rootd_receiver_id.c
     rootd_input_peers.c rootd_wifi.c rootd_firewall.c rootd_net.c rootd_sim_share.c
     rootd_rebootguard.c)
 target_link_libraries(allplay-rootd PRIVATE rootd-adapter rootd-bluetooth OpenSSL::Crypto)
+if(ALLPLAY_ATOM)
+    target_compile_definitions(allplay-rootd PRIVATE ALLPLAY_ATOM)
+    target_sources(allplay-rootd PRIVATE atom/bsa.c atom/phones.c atom/radio.c atom/wifi.c)
+    target_include_directories(allplay-rootd PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(allplay-rootd PRIVATE ${CMAKE_DL_LIBS})
+endif()
 if(ALLPLAY_HOSTED)
     target_compile_definitions(allplay-rootd PRIVATE ALLPLAY_HOSTED)
 else()
