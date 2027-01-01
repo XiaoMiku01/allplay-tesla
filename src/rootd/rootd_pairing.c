@@ -29,9 +29,10 @@ static time_t retry_at;
 static unsigned retries;
 
 // On a direct QCA front the native service blocks a paired phone as soon as
-// its link times out, for example when the driver walks away. An earlier phone
-// mode request does not prevent that, a new one lifts it. Only a timeout seen
-// right before the block counts. Any other block may be the user's choice.
+// its link ends, both when the driver walks away (timeout) and when the phone
+// closes it. An earlier phone mode request does not prevent that, a new one
+// lifts it. Only such an end seen right before the block counts. A block after
+// a local disconnect or a failed authentication stays.
 #ifndef PHONE_RETRY_MS
 #define PHONE_RETRY_MS 60000
 #endif
@@ -174,7 +175,7 @@ void rootd_pairing_resume(void) {
 
 static void lost_link(const char *path, const char *reason) {
     if (!device_on_adapter(&selected, path)) return;
-    if (!strcmp(reason, "org.bluez.Reason.Timeout")) {
+    if (!strcmp(reason, "org.bluez.Reason.Timeout") || !strcmp(reason, "org.bluez.Reason.Remote")) {
         // Keep a request that is already due. The phone mode covers all phones.
         snprintf(lost.path, sizeof lost.path, "%s", path);
         lost.at = now_ms();
@@ -201,9 +202,9 @@ static void lost_properties(const char *path, DBusMessageIter props) {
             // Let the native service finish its own disconnect first.
             lost.due = now + 2000;
             if (lost.last && lost.due < lost.last + PHONE_RETRY_MS) lost.due = lost.last + PHONE_RETRY_MS;
-            fputs(LOG_PREFIX "phone blocked after link timeout, will request phone mode\n", stderr);
+            fputs(LOG_PREFIX "phone blocked after disconnect, will request phone mode\n", stderr);
         } else if (!strcmp(name, "Blocked")) {
-            if (lost.tries) fputs(LOG_PREFIX "phone allowed again after link timeout\n", stderr);
+            if (lost.tries) fputs(LOG_PREFIX "phone allowed again after disconnect\n", stderr);
             lost_clear();
             return;
         } else if ((!strcmp(name, "Paired") || !strcmp(name, "Bonded")) && !on) {
@@ -221,7 +222,7 @@ static void lost_tick(void) {
         return;
     }
     if (lost.tries >= 3) {
-        fputs(LOG_PREFIX "phone still blocked after link timeout, leaving it\n", stderr);
+        fputs(LOG_PREFIX "phone still blocked after disconnect, leaving it\n", stderr);
         lost_clear();
         return;
     }
