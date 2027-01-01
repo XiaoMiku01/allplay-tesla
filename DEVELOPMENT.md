@@ -453,6 +453,14 @@ front Bluetooth: recovery verification attempt=1/2 result=warm
 
 设置页仅在已识别且空闲的控制器上提供「配对新手机」。前排调用 `/BluetoothStack`，后排调用 `com.tesla.BluetoothStackRear` 的 `/BluetoothStackRear`。搜索和配对绑定到同一控制器和 D-Bus 服务进程，用户选中后再核对手机身份。原厂 `deviceIds` 支持 12 位十六进制和带分隔符的 17 字符地址。匹配 BlueZ 设备时统一格式，调用原厂方法时保留原始 ID。多个不同 ID 对应同一地址时拒绝配对。后排和原厂 `bluez-bcm`、`bluez-qca` 前排通过各自的原厂栈请求 `setIncomingConnectionMode("phone", true)`。两侧的配对记录独立，切换后可能要在目标控制器上重新配对，原有记录无需清除。
 
+#### 投屏时断开原车蓝牙电话
+
+原车蓝牙电话（HFP）和 CarPlay 同时连着时，两边会接同一个电话。原车把扬声器和麦克风切给 `call` 通道，iPhone 却把通话送到 CarPlay，结果双方都听不到。
+
+前排手机投屏期间，[rootd_reconnect.c](src/rootd/rootd_reconnect.c) 对这部手机调用 `Device1.DisconnectProfile`，只断开 `0000111f`（手机侧 HFP）。投屏 1 秒后首次执行，之后每 5 秒再查一次，因为手机可能自己连回来。蓝牙音乐、手机钥匙和 iAP2 不受影响。投屏结束后不主动重连。
+
+2026-12-31 在 CN 2026.26.300.12、直连 QCA 的 Model Y 上手动执行同一调用：断开后 30 秒内没有重连，投屏保持，普通电话双方都能听到。自动执行的版本随后在同一台车上确认普通电话正常，`rootd.log` 记录 `native hands-free released for CarPlay calls: ok`。`rootd-reconnect` 覆盖触发时机、重复检查和后排不触发。
+
 #### 前排直连 QCA
 
 同为 Spinach，前排也可能使用 QCA 串口。以车机的 `bt-type`、控制器归属和串口设备为准。直连使用 `/dev/ttyBT`、`gnnvNN.bin` 和同代 `gnbtfwNN.tlv`。TCU 使用 `/dev/ttyBtTcu` 和 `gnnvNN_tcu.bin`。两类 NVM 分开匹配。

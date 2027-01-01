@@ -1,6 +1,7 @@
 // Only BlueZ's cached, bonded phone objects are eligible. A directed
 // ConnectProfile asks BlueZ to page the peer and do its own SDP lookup.
 // Do not start discovery, pair, change trust, unblock, or connect audio.
+// While a phone is projecting, only its native hands-free link is dropped.
 #include "rootd_reconnect.h"
 #include "rootd_iap2.h"
 
@@ -38,6 +39,7 @@ static struct {
     FrontBlock block;
     long long retry_after;
     bool blocked;
+    struct { dbus_uint32_t serial; long long due; bool logged; } calls;
 } state;
 
 static long long now_ms(void) {
@@ -204,6 +206,39 @@ static struct Properties properties(DBusMessageIter it) {
         }
     }
     return info;
+}
+
+// With both links up, the native phone and CarPlay answer the same call. The
+// car then takes the speakers and microphone while the iPhone plays the call
+// through CarPlay, so neither side hears anything. Drop only hands-free: media,
+// the phone key and iAP2 stay. The phone can bring it back, so keep checking.
+static void release_calls(int rx, long long t) {
+    if (rx == RX_STALE) return;
+    if (rx != RX_ACTIVE || !state.link[0] || state.adapter.role != ADAPTER_FRONT) {
+        memset(&state.calls, 0, sizeof state.calls);
+        return;
+    }
+    if (!state.calls.due) state.calls.due = t + 1000;
+    if (t < state.calls.due) return;
+    state.calls.due = t + 5000;
+    DBusMessage *m = dbus_message_new_method_call(state.adapter.owner, state.link, DEVICE,
+                                                  "DisconnectProfile");
+    if (!m) return;
+    const char *uuid = PHONE_CALLS_UUID;
+    dbus_message_set_auto_start(m, FALSE);
+    if (!dbus_message_append_args(m, DBUS_TYPE_STRING, &uuid, DBUS_TYPE_INVALID) ||
+        !dbus_connection_send(bus, m, &state.calls.serial)) state.calls.serial = 0;
+    dbus_message_unref(m);
+}
+
+// BlueZ also reports an error when the link is already down. Log one result
+// per projection, a refusal must stay visible.
+static void calls_released(DBusMessage *m) {
+    state.calls.serial = 0;
+    if (state.calls.logged) return;
+    state.calls.logged = true;
+    const char *error = dbus_message_get_error_name(m);
+    fprintf(stderr, LOG "native hands-free released for CarPlay calls: %s\n", error ? error : "ok");
 }
 
 static void path_for(DevicePath path, const AllplayAdapter *adapter, const char *id) {
@@ -407,6 +442,10 @@ static void handle_event(DBusMessage *m) {
     if (!dbus_message_has_sender(m, state.adapter.owner) &&
         !(type == DBUS_MESSAGE_TYPE_ERROR && dbus_message_has_sender(m, DBUS_SERVICE_DBUS))) return;
     if (type == DBUS_MESSAGE_TYPE_METHOD_RETURN || type == DBUS_MESSAGE_TYPE_ERROR) {
+        if (state.calls.serial && dbus_message_get_reply_serial(m) == state.calls.serial) {
+            calls_released(m);
+            return;
+        }
         if (!state.serial || dbus_message_get_reply_serial(m) != state.serial) return;
         state.serial = 0;
         if (!idle()) { wait_ms(2000); return; }
@@ -507,6 +546,7 @@ static void tick(void) {
     }
     if (state.removing[0] && !strcmp(state.removing, state.link)) invalidate(state.removing);
     sync_receiver(rx);
+    release_calls(rx, t);
     if (state.handoff && t >= state.handoff && rx != RX_ACTIVE) {
         rootd_iap2_disconnect(NULL, state.link);
         state.link[0] = 0;

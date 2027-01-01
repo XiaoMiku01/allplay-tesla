@@ -4,6 +4,8 @@
 #include "rootd_devices.h"
 
 #define PHONE_IAP_UUID "00000000-deca-fade-deca-deafdecacafe"
+// The phone side of the car's own hands-free link.
+#define PHONE_CALLS_UUID "0000111f-0000-1000-8000-00805f9b34fb"
 #define PHONE_PROFILE "/org/allplay/profile/phone"
 
 #ifdef __cplusplus
