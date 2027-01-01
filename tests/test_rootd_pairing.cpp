@@ -149,6 +149,25 @@ struct PairingTest : Bluez {
         dbus_connection_flush(bus);
     }
 
+    void disconnect(const char *path, const char *reason) {
+        auto *m = dbus_message_new_signal(path, "org.bluez.Device1", "Disconnected");
+        const char *text = "simulated";
+        CHECK(m && dbus_message_append_args(m, DBUS_TYPE_STRING, &reason,
+                                            DBUS_TYPE_STRING, &text, DBUS_TYPE_INVALID));
+        CHECK(dbus_connection_send(bus, m, nullptr));
+        dbus_message_unref(m);
+        dbus_connection_flush(bus);
+    }
+
+    void block(const char *path, dbus_bool_t blocked) { update(path, "Blocked", "b", &blocked); }
+
+    // Run the dispatcher tick until the expected requests arrive or time is up.
+    void tick(std::chrono::milliseconds time, const std::string &until = {}) {
+        const auto end = std::chrono::steady_clock::now() + time;
+        do drive([] { rootd_pairing_tick(); });
+        while (std::chrono::steady_clock::now() < end && (until.empty() || changes != until));
+    }
+
     void removeDevice(const char *path) {
         auto *m = dbus_message_new_signal("/", objects, "InterfacesRemoved");
         const char *iface = "org.bluez.Device1";
@@ -230,10 +249,115 @@ void testNativePairing(bool directQca) {
         CHECK(b.changes == "++-");
     }
 }
+// The native service blocks a phone when its link times out or the phone closes
+// it. This target uses PHONE_RETRY_MS=3000 instead of one minute.
+void testLinkLost() {
+    constexpr auto timeout = "org.bluez.Reason.Timeout";
+    constexpr auto remote = "org.bluez.Reason.Remote";
+    constexpr auto other = "/org/bluez/hci12/dev_02_00_00_00_00_02";
+    auto adapter = testAdapter;
+    adapter.role = ADAPTER_FRONT;
+    adapter.direct_qca = true;
+    {
+        PairingTest b;
+        b.installStack(address, true);
+        b.start(adapter);
+        CHECK(b.changes == "+");
+        // The phone was paired before this start, so no InterfacesAdded.
+        b.disconnect(device, timeout);
+        b.block(device, TRUE);
+        b.tick(1000ms);
+        CHECK(b.changes == "+"); // The native service finishes first.
+        b.tick(3000ms, "++");
+        CHECK(b.changes == "++");
+        b.block(device, FALSE);
+        // The phone closing the link counts as well. So soon after the first
+        // request it is delayed, but not forgotten.
+        b.disconnect(device, remote);
+        b.block(device, TRUE);
+        b.tick(2300ms);
+        CHECK(b.changes == "++");
+        b.tick(3000ms, "+++");
+        CHECK(b.changes == "+++");
+        b.block(device, FALSE);
+        b.tick(3500ms);
+        CHECK(b.changes == "+++"); // Allowed again, nothing left to do.
+        b.stop();
+        CHECK(b.changes == "+++-");
+    }
+    {
+        // A block that stays is requested three times, then left alone.
+        PairingTest b;
+        b.installStack(address, true);
+        b.start(adapter);
+        b.disconnect(device, timeout);
+        b.block(device, TRUE);
+        b.tick(12000ms, "++++");
+        CHECK(b.changes == "++++");
+        b.tick(4000ms);
+        CHECK(b.changes == "++++");
+        b.stop();
+    }
+    {
+        // Without such an end right before it, a block is not ours to lift.
+        PairingTest b;
+        b.installStack(address, true);
+        b.start(adapter);
+        b.block(device, TRUE);
+        for (auto reason : {"org.bluez.Reason.Local", "org.bluez.Reason.Authentication",
+                            "org.bluez.Reason.Suspend", "org.bluez.Reason.Unknown"}) {
+            b.disconnect(device, reason);
+            b.block(device, TRUE);
+            b.disconnect(device, remote);
+            b.disconnect(device, reason);
+            b.block(device, TRUE);
+        }
+        b.disconnect("/org/bluez/hci1/dev_02_00_00_00_00_01", timeout);
+        b.block("/org/bluez/hci1/dev_02_00_00_00_00_01", TRUE);
+        b.disconnect(device, timeout);
+        b.block(other, TRUE);
+        b.tick(2500ms);
+        b.block(device, TRUE); // Too late to belong to that disconnect.
+        b.tick(2500ms);
+        CHECK(b.changes == "+");
+        b.stop();
+    }
+    {
+        // Forgetting the phone or switching off ends the pending request.
+        PairingTest b;
+        b.installStack(address, true);
+        b.start(adapter);
+        b.disconnect(device, timeout);
+        b.block(device, TRUE);
+        b.removeDevice(device);
+        b.tick(2500ms);
+        CHECK(b.changes == "+");
+        b.disconnect(device, timeout);
+        b.block(device, TRUE);
+        b.tick(200ms);
+        b.stop();
+        b.tick(2500ms);
+        CHECK(b.changes == "+-");
+    }
+    {
+        // Other front stacks keep their behavior.
+        adapter.direct_qca = false;
+        adapter.native_bcm = true;
+        PairingTest b;
+        b.installStack(address, true);
+        b.start(adapter);
+        b.disconnect(device, timeout);
+        b.block(device, TRUE);
+        b.tick(2500ms);
+        CHECK(b.changes == "+");
+        b.stop();
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
+    alarm(60); // The lost link cases wait in real time.
     {
         // Exercise the production registration order and dispatcher as well
         // as the isolated signal parser. A failed agent must not open access.
@@ -259,6 +383,7 @@ int main(int argc, char **argv) {
         CHECK(b.changes.empty());
     }
     for (bool directQca : {false, true}) testNativePairing(directQca);
+    testLinkLost();
     for (auto role : {ADAPTER_FRONT, ADAPTER_UNKNOWN}) {
         PairingTest b;
         b.installStack();
@@ -435,5 +560,5 @@ int main(int argc, char **argv) {
         b.stop();
         CHECK(b.changes == "++-");
     }
-    std::puts("PASS native phone mode, adapter matching, sender, explicit block, duplicate and stack restart");
+    std::puts("PASS native phone mode, adapter matching, sender, explicit block, lost link, duplicate and stack restart");
 }

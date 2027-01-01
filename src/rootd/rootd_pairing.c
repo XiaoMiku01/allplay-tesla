@@ -28,6 +28,32 @@ static atomic_bool resume_requested;
 static time_t retry_at;
 static unsigned retries;
 
+// On a direct QCA front the native service blocks a paired phone as soon as
+// its link ends, both when the driver walks away (timeout) and when the phone
+// closes it. An earlier phone mode request does not prevent that, a new one
+// lifts it. Only such an end seen right before the block counts. A block after
+// a local disconnect or a failed authentication stays.
+#ifndef PHONE_RETRY_MS
+#define PHONE_RETRY_MS 60000
+#endif
+static struct {
+    char path[DEVICE_PATH_SIZE];
+    long long at, due, last; // link lost, next request, previous request
+    unsigned tries;
+} lost;
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void lost_clear(void) {
+    lost.path[0] = 0;
+    lost.at = lost.due = 0;
+    lost.tries = 0;
+}
+
 static DBusMessage *query(DBusMessage *m, bool *denied) {
     if (!m) return NULL;
     dbus_message_set_auto_start(m, FALSE);
@@ -147,10 +173,71 @@ void rootd_pairing_resume(void) {
     atomic_store(&resume_requested, true);
 }
 
+static void lost_link(const char *path, const char *reason) {
+    if (!device_on_adapter(&selected, path)) return;
+    if (!strcmp(reason, "org.bluez.Reason.Timeout") || !strcmp(reason, "org.bluez.Reason.Remote")) {
+        // Keep a request that is already due. The phone mode covers all phones.
+        snprintf(lost.path, sizeof lost.path, "%s", path);
+        lost.at = now_ms();
+    } else if (!strcmp(path, lost.path)) lost_clear();
+}
+
+static void lost_properties(const char *path, DBusMessageIter props) {
+    if (strcmp(path, lost.path)) return;
+    for (; dbus_message_iter_get_arg_type(&props) == DBUS_TYPE_DICT_ENTRY; dbus_message_iter_next(&props)) {
+        DBusMessageIter item, value;
+        const char *name;
+        dbus_bool_t on;
+        dbus_message_iter_recurse(&props, &item);
+        dbus_message_iter_get_basic(&item, &name);
+        dbus_message_iter_next(&item);
+        dbus_message_iter_recurse(&item, &value);
+        if (dbus_message_iter_get_arg_type(&value) != DBUS_TYPE_BOOLEAN) continue;
+        dbus_message_iter_get_basic(&value, &on);
+        if (!strcmp(name, "Blocked") && on) {
+            long long now = now_ms();
+            if (!lost.at || now - lost.at > 2000) continue;
+            lost.at = 0;
+            lost.tries = 0;
+            // Let the native service finish its own disconnect first.
+            lost.due = now + 2000;
+            if (lost.last && lost.due < lost.last + PHONE_RETRY_MS) lost.due = lost.last + PHONE_RETRY_MS;
+            fputs(LOG_PREFIX "phone blocked after disconnect, will request phone mode\n", stderr);
+        } else if (!strcmp(name, "Blocked")) {
+            if (lost.tries) fputs(LOG_PREFIX "phone allowed again after disconnect\n", stderr);
+            lost_clear();
+            return;
+        } else if ((!strcmp(name, "Paired") || !strcmp(name, "Bonded")) && !on) {
+            lost_clear();
+            return;
+        } else if (!strcmp(name, "Connected") && on) lost.at = 0;
+    }
+}
+
+static void lost_tick(void) {
+    long long now = now_ms();
+    if (!lost.due || now < lost.due) return;
+    if (mode_state == MODE_DENIED || (mode_state == MODE_READY && !requested)) {
+        lost_clear();
+        return;
+    }
+    if (lost.tries >= 3) {
+        fputs(LOG_PREFIX "phone still blocked after disconnect, leaving it\n", stderr);
+        lost_clear();
+        return;
+    }
+    ++lost.tries;
+    lost.last = now;
+    lost.due = now + PHONE_RETRY_MS;
+    if (mode_state == MODE_PENDING) attach_stack();
+    else incoming(true);
+}
+
 // The native service can retain its bus name while its controller resets.
 // Revalidate both addresses before requesting phone mode. The adapter
 // sometimes appears several seconds after BlueZ publishes the controller.
 void rootd_pairing_tick(void) {
+    if (bus) lost_tick();
     bool resume = atomic_exchange(&resume_requested, false);
     if (!bus || mode_state == MODE_DENIED || (!resume && !retry_at)) return;
     struct timespec now;
@@ -266,6 +353,7 @@ void rootd_pairing_event(DBusMessage *m) {
             if (!strcmp(iface, DEVICE)) {
                 struct Candidate *c = candidate(path, false);
                 if (c) memset(c, 0, sizeof *c);
+                if (!strcmp(path, lost.path)) lost_clear();
             }
             dbus_message_iter_next(&array);
         }
@@ -276,7 +364,13 @@ void rootd_pairing_event(DBusMessage *m) {
         if (strcmp(iface, DEVICE)) return;
         dbus_message_iter_next(&args);
         dbus_message_iter_recurse(&args, &props);
+        lost_properties(path, props);
         device_event(path, &props, false);
+    } else if (selected.direct_qca && dbus_message_is_signal(m, DEVICE, "Disconnected") &&
+               dbus_message_has_signature(m, "ss")) {
+        const char *reason;
+        dbus_message_iter_get_basic(&args, &reason);
+        lost_link(dbus_message_get_path(m), reason);
     }
 }
 
@@ -288,10 +382,12 @@ void rootd_pairing_start(DBusConnection *connection, const char *owner, const Al
     snprintf(match, sizeof match, "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',"
              "member='PropertiesChanged',path_namespace='%s',arg0='" DEVICE "'", adapter->path);
     dbus_bus_add_match(connection, match, NULL);
-    if (adapter->role == ADAPTER_FRONT && !allplay_native_pairing(adapter)) {
+    if (adapter->role == ADAPTER_FRONT && (adapter->direct_qca || !allplay_native_pairing(adapter))) {
         snprintf(match, sizeof match, "type='signal',sender='org.bluez',interface='" DEVICE "',"
                  "member='Disconnected',path_namespace='%s'", adapter->path);
         dbus_bus_add_match(connection, match, NULL);
+    }
+    if (adapter->role == ADAPTER_FRONT && !allplay_native_pairing(adapter)) {
         dbus_bus_add_match(connection, "type='signal',sender='org.bluez',interface='" OBJECTS "',"
                            "member='InterfacesRemoved'", NULL);
     }
@@ -303,6 +399,7 @@ void rootd_pairing_start(DBusConnection *connection, const char *owner, const Al
         stack_path = "/BluetoothStackRear";
     } else return;
     bus = connection;
+    memset(&lost, 0, sizeof lost);
     selected = *adapter;
     strcpy(selected.owner, owner);
     // These matches live only as long as the private profile connection.
