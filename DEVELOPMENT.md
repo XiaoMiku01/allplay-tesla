@@ -453,6 +453,14 @@ front Bluetooth: recovery verification attempt=1/2 result=warm
 
 设置页仅在已识别且空闲的控制器上提供「配对新手机」。前排调用 `/BluetoothStack`，后排调用 `com.tesla.BluetoothStackRear` 的 `/BluetoothStackRear`。搜索和配对绑定到同一控制器和 D-Bus 服务进程，用户选中后再核对手机身份。原厂 `deviceIds` 支持 12 位十六进制和带分隔符的 17 字符地址。匹配 BlueZ 设备时统一格式，调用原厂方法时保留原始 ID。多个不同 ID 对应同一地址时拒绝配对。后排和原厂 `bluez-bcm`、`bluez-qca` 前排通过各自的原厂栈请求 `setIncomingConnectionMode("phone", true)`。两侧的配对记录独立，切换后可能要在目标控制器上重新配对，原有记录无需清除。
 
+#### 直连 QCA 离车后恢复手机
+
+直连 QCA 前排的手机走远后，BlueZ 报告 `Device1.Disconnected(org.bluez.Reason.Timeout, ...)`，约 20 毫秒后这部手机变为 `Blocked=true`，回到车上也连不上。2026-12-31 在 CN 2026.26.300.12 的 Model Y 上离车 3 次，3 次都如此，期间车机没有休眠，所以唤醒后的恢复流程没有执行。启动时请求过的手机接入模式不能防止阻止，需要在阻止之后重新请求。
+
+[rootd_pairing.c](src/rootd/rootd_pairing.c) 在同一部手机超时断开后 2 秒内变为阻止时，等 2 秒再请求一次 `setIncomingConnectionMode("phone", true)`，由原厂服务解除阻止。两次请求至少间隔 60 秒，仍被阻止时最多请求 3 次。`Local`、`Remote` 断开或没有断开记录的阻止可能是用户的选择，不处理。忘记手机或关闭「CarPlay 蓝牙」会取消。只用于直连 QCA，不写 `Blocked` 和配对库。
+
+同一天在这台车上开关「CarPlay 蓝牙」时，同一请求在 3 到 4 毫秒内解除了两次阻止，当时手机尚未配对。装上自动恢复后完整验证过一次：已配对的手机走远后超时断开并被阻止，约 2 秒后请求接入模式，3 毫秒内解除。离开约 8 分钟期间 15 次连接尝试均未再触发阻止，回到车旁后 CarPlay 自动重连。`rootd.log` 依次记录 `phone blocked after link timeout` 和 `phone allowed again after link timeout`。`rootd-pairing` 覆盖触发条件、间隔、次数上限和取消。
+
 #### 前排直连 QCA
 
 同为 Spinach，前排也可能使用 QCA 串口。以车机的 `bt-type`、控制器归属和串口设备为准。直连使用 `/dev/ttyBT`、`gnnvNN.bin` 和同代 `gnbtfwNN.tlv`。TCU 使用 `/dev/ttyBtTcu` 和 `gnnvNN_tcu.bin`。两类 NVM 分开匹配。
