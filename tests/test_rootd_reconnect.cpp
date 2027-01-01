@@ -288,6 +288,67 @@ void timeoutBlock() {
     rootd_reconnect_stop();
 }
 
+// The native phone must not answer a call that CarPlay already carries.
+void releaseCalls() {
+    for (auto role : {ADAPTER_FRONT, ADAPTER_REAR}) {
+        Bluez b;
+        auto *rootd = connectBus();
+        auto adapter = testAdapter;
+        adapter.role = role;
+        rootd_iap2_receiver(RX_IDLE);
+        rootd_reconnect_start(rootd, dbus_bus_get_unique_name(b.bus), true, &adapter);
+        unsigned requests = 0;
+        auto run = [&](std::chrono::milliseconds time) {
+            const auto end = std::chrono::steady_clock::now() + time;
+            while (std::chrono::steady_clock::now() < end) {
+                rootd_reconnect_tick();
+                CHECK(dbus_connection_read_write(rootd, 5));
+                while (auto *m = dbus_connection_pop_message(rootd)) {
+                    rootd_reconnect_event(m);
+                    dbus_message_unref(m);
+                }
+                CHECK(dbus_connection_read_write(b.bus, 5));
+                while (auto *m = dbus_connection_pop_message(b.bus)) {
+                    if (dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_METHOD_CALL) {
+                        const char *uuid = nullptr;
+                        CHECK(dbus_message_is_method_call(m, deviceInterface, "DisconnectProfile"));
+                        CHECK(dbus_message_has_path(m, device) && dbus_message_has_signature(m, "s"));
+                        CHECK(dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &uuid, DBUS_TYPE_INVALID));
+                        CHECK(!std::strcmp(uuid, "0000111f-0000-1000-8000-00805f9b34fb"));
+                        // A second request finds the link already down.
+                        auto *reply = requests++ ?
+                            dbus_message_new_error(m, "org.bluez.Error.NotConnected", "mock") :
+                            dbus_message_new_method_return(m);
+                        CHECK(reply && dbus_connection_send(b.bus, reply, nullptr));
+                        dbus_connection_flush(b.bus);
+                        dbus_message_unref(reply);
+                    }
+                    dbus_message_unref(m);
+                }
+            }
+        };
+        rootd_reconnect_link(device);
+        run(1300ms);
+        CHECK(!requests); // The handoff alone does not carry a call yet.
+        rootd_iap2_receiver(RX_ACTIVE);
+        run(1500ms);
+        const unsigned expected = role == ADAPTER_FRONT;
+        CHECK(requests == expected);
+        if (expected) {
+            run(5s);
+            CHECK(requests == 2); // The phone may have reconnected hands-free.
+        }
+        rootd_iap2_receiver(RX_IDLE);
+        const unsigned done = requests;
+        run(1300ms);
+        CHECK(requests == done);
+        rootd_reconnect_stop();
+        closeBus(rootd);
+    }
+    rootd_iap2_receiver(RX_STOPPED);
+    std::puts("PASS native hands-free released only for the projecting front phone");
+}
+
 // Drive the dispatcher steps separately so a hotspot switch can land in the
 // middle of a NewConnection callback without depending on thread scheduling.
 void hotspotHandoff(const Fixture &fixture) {
@@ -462,9 +523,10 @@ void deviceActions(const Fixture &fixture) {
 
 int main(int argc, char **argv) {
     if (!usePrivateBus(argc, argv)) return 2;
-    alarm(45);
+    alarm(60);
     Fixture fixture;
     timeoutBlock();
+    releaseCalls();
     hotspotHandoff(fixture);
     deviceActions(fixture);
     {
