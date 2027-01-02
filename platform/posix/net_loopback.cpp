@@ -12,6 +12,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <spawn.h>             // posix_spawnp (wired NCM bring-up, no shell)
 #include <sys/socket.h>
@@ -97,6 +98,18 @@ public:
             off += size_t(w);
         }
         return true;
+    }
+
+    void enableNoDelay() override
+    {
+        const int one = 1;
+        if (::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) < 0)
+            LOG_WARN("Could not enable TCP_NODELAY: %s", std::strerror(errno));
+    }
+
+    void interruptIo() override
+    {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
     void close() override

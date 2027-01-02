@@ -1,4 +1,5 @@
 #include "airplay/video_stream.h"
+#include "airplay/screen_nal.h"
 
 #include "common/log.h"
 #include "crypto/chacha20poly1305.h"
@@ -66,6 +67,11 @@ void ScreenStream::stop()
 {
     if (stop_.exchange(true)) return;
     if (listener_) listener_->stop();
+    {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        // A peer may wait for TEARDOWN before closing its video socket.
+        if (activeStream_) activeStream_->interruptIo();
+    }
     if (thread_.joinable()) thread_.join();
 }
 
@@ -80,9 +86,18 @@ void ScreenStream::run()
     while (!stop_.load()) {
         auto stream = listener_->accept(200);
         if (!stream) continue;
+        {
+            std::lock_guard<std::mutex> lock(streamMutex_);
+            if (stop_.load()) break;
+            activeStream_ = stream.get();
+        }
         LOG_INFO("Screen stream: phone connected");
         winStart_ = std::chrono::steady_clock::now();
         handleConnection(*stream);   // single connection, blocks until disconnect
+        {
+            std::lock_guard<std::mutex> lock(streamMutex_);
+            activeStream_ = nullptr;
+        }
         reportWindow(true);
     }
 }
@@ -200,20 +215,19 @@ void ScreenStream::handleConnection(core::ITcpStream& stream)
             pt = std::move(body);   // defensive: treat a short body as plaintext (fallback)
         }
 
-        auto annexb = avccToAnnexB(pt);
-        if (annexb.empty() || !configured_) {
+        if (pt.empty() || !configured_) {
             ++timing_.unready;
             continue;
         }
 
-        const bool ra = isRandomAccess(codec_, annexb.data(), annexb.size());
+        const bool ra = screen::prepareAnnexB(codec_, pt);
         const int64_t ptsUs = opcode == 0 && bodyLen >= 16 ? screenPtsUs(header) : -1;
         timing_.frame(beforeHeader, afterHeader, arrivalUs, ptsUs, bodyLen, ra);
         ++frames_;
         ++winFrames_;
-        winBytes_ += annexb.size();
+        winBytes_ += pt.size();
         if (frames_ <= 5 || frames_ % 300 == 0)
-            LOG_INFO("Screen stream: video frame %zuB %s%s", annexb.size(), ra ? "IDR" : "non-IDR",
+            LOG_INFO("Screen stream: video frame %zuB %s%s", pt.size(), ra ? "IDR" : "non-IDR",
                      (needsKeyFrame_ && !ra) ? "(gated)" : "->decode");
 
         // IDR is self-contained (instant decoder refresh); the decoder resets the reference chain on IDR, so no explicit flush is needed.
@@ -226,7 +240,7 @@ void ScreenStream::handleConnection(core::ITcpStream& stream)
         }
         if (ra) needsKeyFrame_ = false;
         const auto beginFeed = monoUs();
-        const bool failed = video_ && !video_->feedAnnexBTimed(annexb.data(), annexb.size(),
+        const bool failed = video_ && !video_->feedAnnexBTimed(pt.data(), pt.size(),
                                                                ptsUs, arrivalUs);
         if (video_) timing_.delivered(beginFeed, monoUs());
         if (failed) {
@@ -302,65 +316,6 @@ bool ScreenStream::detectConfig(const std::vector<uint8_t>& body, core::VideoCod
             *codecData = body;
             return true;
         }
-    }
-    return false;
-}
-
-std::vector<uint8_t> ScreenStream::avccToAnnexB(const std::vector<uint8_t>& p)
-{
-    // already AnnexB -> short-circuit
-    if (p.size() >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1) return p;
-
-    // Validate: the whole buffer is 4B big-endian length-prefixed NALUs and exactly filled
-    size_t off = 0;
-    while (off + 4 <= p.size()) {
-        const uint32_t n = (uint32_t(p[off]) << 24) | (uint32_t(p[off + 1]) << 16) |
-                           (uint32_t(p[off + 2]) << 8) | uint32_t(p[off + 3]);
-        if (n == 0 || off + 4 + n > p.size()) return p;   // invalid -> return as-is
-        off += 4 + n;
-    }
-    if (off != p.size()) return p;
-
-    std::vector<uint8_t> out;
-    out.reserve(p.size());
-    off = 0;
-    while (off + 4 <= p.size()) {
-        const uint32_t n = (uint32_t(p[off]) << 24) | (uint32_t(p[off + 1]) << 16) |
-                           (uint32_t(p[off + 2]) << 8) | uint32_t(p[off + 3]);
-        out.insert(out.end(), {0, 0, 0, 1});
-        out.insert(out.end(), p.begin() + off + 4, p.begin() + off + 4 + n);
-        off += 4 + n;
-    }
-    return out;
-}
-
-bool ScreenStream::isRandomAccess(core::VideoCodec codec, const uint8_t* d, size_t n)
-{
-    // Must scan the **entire access unit**, not just the first NAL:
-    // A keyframe AU is commonly laid out as [SPS][PPS][IDR] (the phone inlines parameter sets at keyframes),
-    // so looking only at the first NAL reads SPS(7) and classifies it as a "non-keyframe" — the gate then never opens,
-    // with the symptom "config frame received, decoder created, but the screen stays black". Both real and fake phones hit this.
-    //
-    // Scanning this way is safe: H.264 payloads use emulation prevention bytes,
-    // so 00 00 01 cannot appear inside a NAL payload and payload data is never mistaken for a start code.
-    size_t i = 0;
-    while (i + 3 <= n) {
-        size_t sc = 0;
-        if (d[i] == 0 && d[i + 1] == 0) {
-            if (d[i + 2] == 1) sc = 3;
-            else if (d[i + 2] == 0 && i + 3 < n && d[i + 3] == 1) sc = 4;
-        }
-        if (sc == 0) { ++i; continue; }
-
-        const size_t h = i + sc;            // NAL header byte
-        if (h >= n) break;
-        if (codec == core::VideoCodec::H264) {
-            if ((d[h] & 0x1f) == 5) return true;            // IDR
-        } else {
-            const int type = (d[h] >> 1) & 0x3f;
-            if (type >= 16 && type <= 21) return true;      // HEVC IRAP 16..21
-        }
-        i = h + 1;                          // continue to the next NAL
     }
     return false;
 }

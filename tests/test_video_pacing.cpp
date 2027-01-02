@@ -66,6 +66,36 @@ static void clockAndSpikes() {
     }
 }
 
+static void outputBudget() {
+    // Replay a 60 Hz source at different phases of a 60 Hz display. Assume
+    // the next output costs as much as the previous one. Count only refreshes
+    // that would have been reachable had we submitted immediately.
+    constexpr int64_t nextBlank = base + 33333;
+    int misses = 0, heldLate = 0;
+    for (int cost : {5000, 8000, 10000, 11500, 12000}) {
+        int reachable = 0, missed = 0;
+        for (int phase = 0; phase < 16667; phase += 100) {
+            VideoPacing p;
+            p.vblank(base, base);
+            const int64_t first = base + phase, decoded = first + 16667;
+            CHECK(!p.schedule(1, first, 0, first, false, false));
+            p.submitted(cost);
+            const auto due = p.schedule(2, decoded, 16667, decoded, false, false);
+            if (cost == 5000 && phase == 4000) CHECK(due == base + 25833);
+            if (decoded + cost > nextBlank) {
+                if (due) ++heldLate;
+                continue;
+            }
+            ++reachable;
+            if ((due ? due : decoded) + cost > nextBlank) ++missed;
+        }
+        std::printf("60 Hz simulated output %.1f ms, avoidable misses %d/%d\n",
+                    cost / 1000., missed, reachable);
+        misses += missed;
+    }
+    CHECK(!misses && !heldLate);
+}
+
 static void replay(bool present) {
     VideoPacing p;
     int64_t previous = 0, before = 0, after = 0;
@@ -95,6 +125,7 @@ int main() {
     clockAndSpikes();
     replay(false);
     replay(true);
+    outputBudget();
     const auto tag = carplay_raw_timing(true, 8191000) | CARPLAY_SPLIT_FRAME | CARPLAY_WIDE;
     CHECK((tag & 0x1ffffu) == (CARPLAY_WIDE | CARPLAY_SPLIT_FRAME));
     CHECK(carplay_raw_received_us(tag, 8210222) == 8191000);

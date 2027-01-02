@@ -190,8 +190,28 @@ bool NativeVideo::attach(unsigned long window, unsigned long pixmap) {
     return true;
 }
 
+bool NativeVideo::prepareWait(const AVFrame* frame, SurfaceWait& wait) const {
+    wait = {};
+    if (!state->pixmap || !state->va || !frame || frame->format != AV_PIX_FMT_VAAPI ||
+        !frame->hw_frames_ctx) return false;
+    wait.display = state->va;
+    wait.surface = VASurfaceID(reinterpret_cast<uintptr_t>(frame->data[3]));
+    wait.picture = frame;
+    return true;
+}
+
+void NativeVideo::SurfaceWait::run() {
+    using namespace std::chrono;
+    if (!display || complete) return;
+    const auto start = steady_clock::now();
+    result = vaSyncSurface(display, surface);
+    duration = duration_cast<microseconds>(steady_clock::now() - start).count();
+    complete = true;
+}
+
 bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
-                          int64_t arrivalUs, Timings* timings, CarplayCodec codec) {
+                          int64_t arrivalUs, Timings* timings, CarplayCodec codec,
+                          const SurfaceWait* wait) {
     auto& s = *state;
     if (!s.pixmap || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||
         frame->width <= 0 || frame->height <= 0 || frame->width > 8192 || frame->height > 8192)
@@ -216,8 +236,12 @@ bool NativeVideo::present(const AVFrame* frame, bool fresh, bool split,
         start = now;
         return elapsed.count();
     };
-    auto status = vaSyncSurface(s.va, id);
-    if (timings) timings->vaSyncUs = elapsedUs();
+    // A synchronous caller or a different picture must still wait for its
+    // own surface. A failed asynchronous wait follows the usual readback path.
+    const bool prepared = wait && wait->complete && wait->picture == frame &&
+                          wait->display == s.va && wait->surface == id;
+    auto status = prepared ? wait->result : vaSyncSurface(s.va, id);
+    if (timings) timings->vaSyncUs = prepared ? wait->duration : elapsedUs();
     if (status == VA_STATUS_SUCCESS) {
         if (!s.backing) s.usedViewerDrawable = true;
         status = vaPutSurface(s.va, id, s.backing ? s.backing : s.pixmap,

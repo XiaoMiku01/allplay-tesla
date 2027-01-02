@@ -132,19 +132,24 @@ class Player {
         uint64_t written = 0;
         int peak = 0;
         auto report = Clock::time_point{};
-        bool prebuffer = true;
+        bool prebuffer = true, initial = true;
         while (!stopping.load()) {
             Block block;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 ready.wait(lock, [&]{ return stopping.load() || !queue.empty(); });
-                // iPhone AAC arrives in bursts of 18 packets (~384 ms). Leave
-                // headroom for network jitter before consuming the first burst.
                 if (prebuffer && !stopping.load()) {
-                    ready.wait_for(lock, music ? 75ms : 80ms, [&]{
-                        return stopping.load() || (!music && queued >= 3840 * queueChannels);
+                    const auto start = Clock::now();
+                    ready.wait_until(lock, start + (music ? 75ms : 80ms), [&]{
+                        return stopping.load() || allplay::audioPrebufferReady(
+                            music, initial, queue.size(), queued / queueChannels);
                     });
+                    // Keep a full 2048-frame mixer period of jitter headroom
+                    // even when an entire initial AAC burst arrives at once.
+                    if (music && initial)
+                        ready.wait_until(lock, start + 43ms, [&]{ return stopping.load(); });
                     prebuffer = false;
+                    initial = false;
                 }
                 if (stopping.load()) break;
                 block = std::move(queue.front());

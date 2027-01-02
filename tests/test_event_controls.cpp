@@ -90,6 +90,7 @@ void waitFor(Predicate ready) {
 
 struct Link {
     std::atomic<int> requested{0}, disconnected{0}, writes{0};
+    std::atomic<int> noDelayCalls{0};
     std::atomic<bool> resumeWriter{false};
 };
 
@@ -97,11 +98,14 @@ struct Stream final : core::ITcpStream {
     Link& link;
     int id;
     Stream(Link& l, int n) : link(l), id(n) {}
+    void enableNoDelay() override { CHECK(++link.noDelayCalls == id); }
     int read(uint8_t*, size_t, int) override {
+        CHECK(link.noDelayCalls == id);
         std::this_thread::sleep_for(1ms);
         return id <= link.disconnected ? -1 : 0;
     }
     bool writeAll(const uint8_t*, size_t) override {
+        CHECK(link.noDelayCalls == id);
         ++link.writes;
         if (id == 1) waitFor([&] { return link.resumeWriter.load(); });
         return true;
@@ -149,6 +153,7 @@ void checkReconnect() {
     link.resumeWriter = true;
     waitFor([&] { return link.writes >= 2; });
     channel.stop();
+    CHECK(link.noDelayCalls == 2);
     CHECK(link.writes == 2 && !channel.controlsGeneration());
 }
 } // namespace

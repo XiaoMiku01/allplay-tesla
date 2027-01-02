@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,9 +60,9 @@ private:
     /// Logged every 5s: how many frames/bitrate the sender provided vs. how many we gated
     void reportWindow(bool disconnected = false);
 
-    static std::vector<uint8_t> avccToAnnexB(const std::vector<uint8_t>& p);
-    static bool isRandomAccess(core::VideoCodec codec, const uint8_t* d, size_t n);
-
+    // Protect only the lifetime of the reader's borrowed stream, never its I/O.
+    std::mutex streamMutex_;
+    core::ITcpStream* activeStream_ = nullptr;
     std::unique_ptr<core::ITcpListener> listener_;
     std::vector<uint8_t> key_;           // 32-byte stream key
     core::IVideoOutput* video_ = nullptr;

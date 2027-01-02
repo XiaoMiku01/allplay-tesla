@@ -26,12 +26,14 @@
 #include "posix/posix.h"
 extern "C" {
 #include <libswscale/swscale.h>
+#include <libavutil/opt.h>
 }
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +44,8 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <fcntl.h>
 #include <poll.h>
@@ -287,7 +291,52 @@ struct Canvas {
     Rect image;
     int sourceWidth = 0, sourceHeight = 0;
     int sourceFormat = AV_PIX_FMT_NONE;
-    ~Canvas() { sws_freeContext(scaler); }
+    Page cachedStatus = Page::Video; // Sentinel: the pixel buffer has no status page.
+    AVFrame* target = nullptr;
+    ~Canvas() { sws_freeContext(scaler); av_frame_free(&target); }
+
+    // Only the full-sized software path needs this. VAAPI direct presentation
+    // bypasses Canvas. Use FFmpeg's own slice threads and keep bilinear output.
+    bool parallelScale(uint8_t* pixels) {
+        constexpr int w = nativeContent.w, h = nativeContent.h;
+        if (image.w != w || image.h != h ||
+            (sourceFormat != AV_PIX_FMT_YUV420P && sourceFormat != AV_PIX_FMT_NV12))
+            return false;
+        const char* mode = std::getenv("ALLPLAY_SCALE_THREADS");
+        int threads = 3;
+        if (mode && mode[0] >= '1' && mode[0] <= '4' && !mode[1]) threads = mode[0] - '0';
+        if (threads == 1) return false;
+        scaler = sws_alloc_context();
+        auto set = [&](const char* key, int value) {
+            return av_opt_set_int(scaler, key, value, 0) >= 0;
+        };
+        if (!scaler || !set("srcw", sourceWidth) || !set("srch", sourceHeight) ||
+            !set("src_format", sourceFormat) || !set("dstw", w) || !set("dsth", h) ||
+            !set("dst_format", AV_PIX_FMT_BGR0) || !set("sws_flags", SWS_BILINEAR) ||
+            !set("threads", threads) || sws_init_context(scaler, nullptr, nullptr) < 0)
+            return false;
+        target = av_frame_alloc();
+        if (!target) return false;
+        // bytes is fixed-size for the lifetime of this Canvas. The header
+        // stays outside FFmpeg's buffer and sws_scale_frame joins all slices.
+        target->buf[0] = av_buffer_create(pixels, size_t(w)*h*4, [](void*, uint8_t*) {}, nullptr, 0);
+        if (!target->buf[0]) return false;
+        target->format = AV_PIX_FMT_BGR0;
+        target->width = w;
+        target->height = h;
+        target->data[0] = pixels;
+        target->linesize[0] = w*4;
+        return true;
+    }
+
+    bool serialScale() {
+        sws_freeContext(scaler);
+        av_frame_free(&target);
+        scaler = sws_getContext(sourceWidth, sourceHeight, AVPixelFormat(sourceFormat),
+                                image.w, image.h, AV_PIX_FMT_BGR0, SWS_BILINEAR,
+                                nullptr, nullptr, nullptr);
+        return scaler != nullptr;
+    }
 
     bool render(Page page, const AVFrame* f, bool split, uint32_t flags) {
         constexpr int width = nativeContent.w, height = nativeContent.h;
@@ -298,6 +347,9 @@ struct Canvas {
         image = {};
         uint8_t* pixels = bytes.data()+4;
         if (page != Page::Video) {
+            // The header above can change independently. Reuse only the pixels
+            // when reopening a viewer or sending an unchanged status heartbeat.
+            if (page == cachedStatus) return true;
             auto* surface = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_RGB24,
                                                                  width, height, width*4);
             auto* c = cairo_create(surface);
@@ -306,31 +358,112 @@ struct Canvas {
             cairo_destroy(c);
             cairo_surface_flush(surface);
             cairo_surface_destroy(surface);
+            cachedStatus = ok ? page : Page::Video;
             return ok;
         }
+        const bool afterStatus = cachedStatus != Page::Video;
+        cachedStatus = Page::Video;
         if (!f || f->width <= 0 || f->height <= 0) return false;
         image = compactFrame(*f) ? Rect{0, 0, f->width, f->height} : fitPhoneVideo(*f);
-        if (image.w != width || image.h != height)
+        const bool changed = !scaler || sourceWidth != f->width ||
+                             sourceHeight != f->height || sourceFormat != f->format;
+        // Letterbox pixels stay black until a resize or a status page overwrites them.
+        if ((changed || afterStatus) && (image.w != width || image.h != height))
             std::memset(pixels, 0, bytes.size() - 4);
-        if (!scaler || sourceWidth != f->width || sourceHeight != f->height ||
-            sourceFormat != f->format) {
+        if (changed) {
             sourceWidth = f->width;
             sourceHeight = f->height;
             sourceFormat = f->format;
-            scaler = sws_getCachedContext(scaler, sourceWidth, sourceHeight, AVPixelFormat(sourceFormat),
-                                          image.w, image.h, AV_PIX_FMT_BGR0, SWS_BILINEAR,
-                                          nullptr, nullptr, nullptr);
-            if (!scaler) return false;
+            sws_freeContext(scaler);
+            scaler = nullptr;
+            av_frame_free(&target);
+            if (!parallelScale(pixels) && !serialScale()) return false;
             std::fprintf(stderr, "AllPlay video source=%dx%d content=%dx%d+%d+%d\n",
                          sourceWidth, sourceHeight, image.w, image.h, image.x, image.y);
         }
         uint8_t* out[4] = {pixels + (image.y*width + image.x)*4};
         int stride[4] = {width*4};
-        if (sws_scale(scaler, f->data, f->linesize, 0, f->height, out, stride) != image.h)
+        if (target && sws_scale_frame(scaler, target, f) < 0 && !serialScale()) return false;
+        if (!target && sws_scale(scaler, f->data, f->linesize, 0, f->height, out, stride) != image.h)
             return false;
         // The viewer already mapped both touch slots into the full HID space.
         if (split) image = nativeContent;
         return true;
+    }
+};
+
+// Only the pump writes to the viewer. Its single worker either scales a raw
+// picture or waits for a VA surface. No X calls or additional frame queue:
+// the decoder already retains the most recent picture.
+class FrameWorker {
+    Canvas& canvas;
+    const int wake;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::thread thread;
+    Frame frame;
+    NativeVideo::SurfaceWait* surface = nullptr;
+    bool split = false, stop = false, ok = false;
+    uint32_t flags = 0;
+    bool enabled = !pipeFlagEnabled("ALLPLAY_SYNC_RENDER");
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            ready.wait(lock, [&] { return stop || frame; });
+            if (stop) return;
+            // The pump grants exclusive access until it observes completion
+            // under this mutex. The frame pins the decoder surface throughout.
+            lock.unlock();
+            bool rendered = true;
+            if (surface) surface->run();
+            else rendered = canvas.render(Page::Video, frame.get(), split, flags);
+            lock.lock();
+            ok = rendered;
+            frame.reset();
+            eventfd_write(wake, 1);
+        }
+    }
+
+public:
+    FrameWorker(Canvas& target, int fd) : canvas(target), wake(fd) {}
+    ~FrameWorker() {
+        if (!thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        ready.notify_one();
+        thread.join();
+    }
+
+    bool start(const Frame& picture, bool narrow, uint32_t tags,
+               NativeVideo::SurfaceWait* wait = nullptr) {
+        if (!enabled) return false;
+        if (!thread.joinable()) {
+            try {
+                thread = std::thread(&FrameWorker::run, this);
+            } catch (const std::system_error&) {
+                enabled = false;
+                return false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            frame = picture;
+            surface = wait;
+            split = narrow;
+            flags = tags;
+        }
+        ready.notify_one();
+        return true;
+    }
+
+    enum class Status { Busy, Ready, Failed };
+    Status status() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (frame) return Status::Busy;
+        return ok ? Status::Ready : Status::Failed;
     }
 };
 
@@ -443,14 +576,19 @@ struct Pump {
     int64_t arrival = 0, outputStart = 0, pipeStart = 0;
     ViewAreas areas{};
     Canvas canvas{};
+    // Worker is destroyed first and joins before these borrowed objects go away.
+    NativeVideo::SurfaceWait surfaceWait{};
+    Picture pendingGpu{};
+    FrameWorker worker{canvas, video.ready};
+    bool preparing = false;
     std::string input{};
     unsigned layout = 1, rendering = 0;
     Page rendered = Page::Waiting;
     bool renderedSplit = false;
-    uint64_t frame = 0, first = 0, written = 0;
+    uint64_t frame = 0, submitted = 0, first = 0, written = 0;
     long long age = 0;
     Clock::time_point refresh{}, decoded{};
-    bool measure = false;
+    bool measure = false, timed = false;
 
     ~Pump() { touch.reset(rx); }
 
@@ -461,6 +599,8 @@ struct Pump {
     long long sampleAge = 0;
     void reportFrame(const NativeVideo::Timings* gpu) {
         const auto now = Clock::now();
+        submitted = frame;
+        if (timed) ++metrics.ptsFrames;
         metrics.submit(arrival, micros(decoded), outputStart, micros(now), gpu, pipeStart);
         pacer.submitted(micros(now) - outputStart);
         ++written;
@@ -540,6 +680,45 @@ struct Pump {
         }
     }
 
+    // Present and notify the viewer on its owning thread. Synchronous mode
+    // and failed VA presentations keep the same raw readback fallback.
+    enum class Output { Accepted, Resnapshot, Failed };
+    Output outputPicture(Picture& pic, Page page, bool fresh, bool split,
+                         const NativeVideo::SurfaceWait* wait = nullptr) {
+        const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
+        if (hardware) {
+            NativeVideo::Timings timings{};
+            if (output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec, wait)) {
+                touch.image = nativeContent;
+                if (fresh) reportFrame(&timings);
+                measure = false;
+                return Output::Accepted;
+            }
+            pacer.detach();
+            pic.frame = NativeVideo::download(pic.frame.get());
+            if (!pic.frame) {
+                std::fputs("VAAPI readback failed, requesting software decode\n", stderr);
+                video.requestSoftware(pic.source);
+                measure = false;
+                return Output::Resnapshot;
+            }
+        }
+        uint32_t flags = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
+                         rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
+        if (decoderTags && page == Page::Video) {
+            flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
+            if (codecTags) flags |= pic.codec;
+        }
+        preparing = page == Page::Video && !hardware && worker.start(pic.frame, split, flags);
+        if (preparing) return Output::Accepted;
+        if (!canvas.render(page, pic.frame.get(), split, flags)) {
+            std::fputs("Cannot render AllPlay frame\n", stderr);
+            return Output::Failed;
+        }
+        pipeStart = micros(Clock::now());
+        return Output::Accepted;
+    }
+
     void detachView() {
         touch.reset(rx);
         output.detach();
@@ -549,7 +728,8 @@ struct Pump {
 #endif
         input.clear();
         rawTiming = measure = false;
-        canvas.offset = canvas.bytes.size(); // Never resume a partial frame on a new stream.
+        // An outstanding render is discarded on completion by the layout check.
+        if (!preparing) canvas.offset = canvas.bytes.size();
         ++layout;
     }
 
@@ -603,9 +783,36 @@ struct Pump {
                 ++layout;
             }
             if (page != Page::Video) touch.reset(rx);
+            if (preparing) {
+                const auto result = worker.status();
+                if (result == FrameWorker::Status::Failed) {
+                    std::fputs("Cannot render AllPlay frame\n", stderr);
+                    return 1;
+                }
+                if (result == FrameWorker::Status::Ready) {
+                    preparing = false;
+                    // A new viewer, source or layout may have arrived while
+                    // waiting. Do not present the old surface on the new target.
+                    if (rendering != layout || page != rendered || split != renderedSplit) {
+                        canvas.offset = canvas.bytes.size();
+                        measure = false;
+                    } else if (pendingGpu.frame) {
+                        const auto sent = outputPicture(pendingGpu, page, measure, split, &surfaceWait);
+                        if (sent == Output::Failed) return 1;
+                        if (sent == Output::Resnapshot) {
+                            pendingGpu = {};
+                            continue; // readback failed and invalidated this iteration's snapshot
+                        }
+                    } else {
+                        pipeStart = micros(Clock::now());
+                    }
+                    pendingGpu = {};
+                }
+            }
             int64_t wake = 0;
-            if ((!service || peer >= 0) && canvas.offset == canvas.bytes.size()) {
-                const bool fresh = page == Page::Video && frame != pic.number;
+            if (!preparing && (!service || peer >= 0) && canvas.offset == canvas.bytes.size()) {
+                // A layout change may discard a conversion before the first byte.
+                const bool fresh = page == Page::Video && submitted != pic.number;
                 const bool redraw = rendered != page || rendering != layout;
                 if (redraw) pacer.reset();
                 if (pacing && fresh) {
@@ -633,42 +840,21 @@ struct Pump {
                         frame = pic.number;
                         decoded = pic.decoded;
                         arrival = allplay::FfmpegVideoDecoder::arrivalUs(pic.frame.get());
-                        if (pic.frame->pts >= 0) ++metrics.ptsFrames;
+                        timed = pic.frame->pts >= 0;
                         outputStart = micros(Clock::now());
                     }
                     measure = fresh;
                     rendering = layout;
                     rendered = page;
                     refresh = Clock::now() + 2s; // Heartbeat on static video and waiting pages.
-                    const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
-                    NativeVideo::Timings timings{};
-                    if (hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec)) {
-                        touch.image = nativeContent;
-                        if (fresh) reportFrame(&timings);
-                        measure = false;
+                    if (page == Page::Video && output.prepareWait(pic.frame.get(), surfaceWait) &&
+                        worker.start(pic.frame, split, 0, &surfaceWait)) {
+                        pendingGpu = std::move(pic);
+                        preparing = true;
                     } else {
-                        if (hardware) pacer.detach();
-                        // Use a complete raw frame until the viewer publishes its pixmap.
-                        if (hardware) {
-                            pic.frame = NativeVideo::download(pic.frame.get());
-                            if (!pic.frame) {
-                                std::fputs("VAAPI readback failed, requesting software decode\n", stderr);
-                                video.requestSoftware(pic.source);
-                                measure = false;
-                                continue;
-                            }
-                        }
-                        uint32_t flags = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
-                                         rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
-                        if (decoderTags && page == Page::Video) {
-                            flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
-                            if (codecTags) flags |= pic.codec;
-                        }
-                        if (!canvas.render(page, pic.frame.get(), split, flags)) {
-                            std::fputs("Cannot render AllPlay frame\n", stderr);
-                            return 1;
-                        }
-                        pipeStart = micros(Clock::now());
+                        const auto sent = outputPicture(pic, page, fresh, split);
+                        if (sent == Output::Failed) return 1;
+                        if (sent == Output::Resnapshot) continue;
                     }
                 }
             }
@@ -676,7 +862,7 @@ struct Pump {
             // Never replace a partly written frame. Keep consuming input while the
             // pipe is full, and pick up only the newest AVFrame at the next boundary.
             pollfd fds[] = {{service ? peer : 0, POLLIN, 0}, {video.ready, POLLIN, 0},
-                            {service ? peer : 1, short(canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0},
+                            {service ? peer : 1, short(!preparing && canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0},
                             {service ? STDIN_FILENO : -1, POLLIN, 0}};
             // A frame deadline only shortens the existing poll. HID always
             // wakes it, and a new decode replaces the pending picture.

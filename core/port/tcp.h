@@ -26,6 +26,8 @@ public:
     virtual UdpPeer peerAddress() const { return {}; }
     virtual int  read(uint8_t* buf, size_t n, int timeoutMs) = 0;  // >0 n; 0 timeout; <0 disconnected
     virtual bool writeAll(const uint8_t* buf, size_t n) = 0;
+    // Best-effort hint for small interactive writes, before publishing the stream.
+    virtual void enableNoDelay() {}
     // May be called from another thread to wake blocked I/O. The owner
     // still closes the stream after joining. Optional on simulated ports.
     virtual void interruptIo() {}

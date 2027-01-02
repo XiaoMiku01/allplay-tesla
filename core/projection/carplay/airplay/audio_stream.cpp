@@ -126,33 +126,12 @@ void AudioStream::run()
 
 void AudioStream::deliver(const uint8_t* payload, size_t len, uint32_t sample, uint16_t seq)
 {
-    // 16-bit RTP sequence number -> 64-bit extended sequence number (signed delta handles both wraparound and reordering)
-    if (!haveSeq_) {
-        haveSeq_ = true;
-        nextSeq_ = seq;
-        lastRaw_ = seq;
-        lastExt_ = seq;
-    } else {
-        lastExt_ += int16_t(uint16_t(seq - lastRaw_));
-        lastRaw_ = seq;
-    }
-    if (lastExt_ < nextSeq_) return;   // arrived too late (already played), drop
-
-    pending_[lastExt_] = Pkt{std::vector<uint8_t>(payload, payload + len), sample};
-
-    // Skip a gap only when the jitter buffer fills, then drain consecutive packets.
-    constexpr size_t kMaxJitter = 8;   // ~170ms (21.3ms per packet for 48kHz AAC)
-    while (!pending_.empty() && (pending_.begin()->first == nextSeq_ || pending_.size() > kMaxJitter)) {
-        auto it = pending_.begin();
-        if (output_) output_->feed(it->second.payload.data(), it->second.payload.size(), it->second.sample);
+    reorder_.deliver(payload, len, sample, seq, [this](const uint8_t* data, size_t size, uint32_t stamp) {
+        if (output_) output_->feed(data, size, stamp);
         // Pair the RTP sample and wall time at delivery, not at the next /feedback poll.
-        {
-            std::lock_guard<std::mutex> lock(timingMutex_);
-            timing_ = {it->second.sample, std::chrono::system_clock::now()};
-        }
-        nextSeq_ = it->first + 1;
-        pending_.erase(it);
-    }
+        std::lock_guard<std::mutex> lock(timingMutex_);
+        timing_ = {stamp, std::chrono::system_clock::now()};
+    });
 }
 
 }  // namespace core::airplay
