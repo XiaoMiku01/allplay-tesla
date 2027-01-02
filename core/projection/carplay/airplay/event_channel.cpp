@@ -1,4 +1,5 @@
 #include "airplay/event_channel.h"
+#include "airplay/touch_command.h"
 
 #include "airplay/rtsp.h"
 #include "bplist/bplist.h"
@@ -18,26 +19,6 @@ namespace core::airplay {
 
 namespace {
 constexpr int kTimeoutMs = 100;   // short read timeout so we do not hold the lock long and stall sendTouch
-
-/// HID report: 2 contacts x 6 bytes (slot | down | x u16le | y u16le), per the AirPlay HID touchReport format.
-std::vector<uint8_t> touchReport(const std::vector<TouchPoint>& contacts, int width, int height)
-{
-    std::vector<uint8_t> r(12, 0);
-    for (int slot = 0; slot < 2; ++slot) {
-        const size_t off = size_t(slot) * 6;
-        r[off] = uint8_t(slot);
-        if (size_t(slot) >= contacts.size()) continue;
-        const auto& c = contacts[slot];
-        const uint16_t x = uint16_t(c.x * float(width));
-        const uint16_t y = uint16_t(c.y * float(height));
-        r[off + 1] = c.down ? 0x01 : 0x00;
-        r[off + 2] = uint8_t(x & 0xff);
-        r[off + 3] = uint8_t((x >> 8) & 0xff);
-        r[off + 4] = uint8_t(y & 0xff);
-        r[off + 5] = uint8_t((y >> 8) & 0xff);
-    }
-    return r;
-}
 
 /// Extract complete RTSP requests from the plaintext buffer; complete ones go to out and are removed, an incomplete tail stays in buf (wait for more bytes).
 /// RTSP message parsing: find the \r\n\r\n header terminator, then take the body per Content-Length.
@@ -588,14 +569,14 @@ bool EventChannel::sendIapMessage(const std::vector<uint8_t>& data, uint64_t gen
 
 bool EventChannel::sendTouch(const std::vector<TouchPoint>& contacts)
 {
-    const auto report = touchReport(contacts, width_, height_);
-    const auto cmd = bplist::dict({
-        {"type",      bplist::str("hidSendReport")},
-        {"uuid",      bplist::str("2a2a2a2a")},
-        {"hidReport", bplist::data(report)},
-    });
-    // Keep both edges of quick taps in the bounded, asynchronous queue.
-    return sendCommandImpl(cmd, false);
+    const auto report = touch::encode(contacts, width_, height_);
+    static const touch::CommandTemplate packet;
+    if (!packet.valid()) return sendCommandImpl(touch::command(report), false);
+
+    // Keep the same ordering, sequence counter and non-droppable tap edges.
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!stream_ || !cipher_ || stop_) return false;
+    return submit(packet.build(report, ++cseq_), false);
 }
 
 bool EventChannel::sendCommandImpl(const std::shared_ptr<core::bplist::Value>& cmd, bool droppable,

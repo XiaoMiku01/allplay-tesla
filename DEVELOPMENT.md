@@ -668,6 +668,26 @@ python3 tests/test_allplay_gpu.py --wide --hevc build/tests/hevc.bin
 ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 ```
 
+### CarPlay 软件渲染和首帧测试
+
+接收器把 YUV420P 或 NV12 画面缩放到完整的 1920×1080 画布时，默认使用 3 个 FFmpeg 线程。可在启动接收器前设置 `ALLPLAY_SCALE_THREADS=1` 切回单线程，或设置为 `2`、`3`、`4` 比较不同负载。带黑边的画面和紧凑布局沿用单线程。多线程初始化或转换失败时回退到单线程。VA-API 直显不经过这一步。
+
+音乐首次预缓冲满 18 块且达到 18432 个采样帧时，最早在等待 43 ms 后开始播放，给 48 kHz 混音器留出一个 2048 帧周期。首批不足或欠载后重新缓冲时仍等待 75 ms。导航提示音的缓冲条件保持不变。
+
+在启用 `BUILD_TESTING` 的 Linux 构建中，可用以下命令检查画面、停流、音频和触控。回环测试需要带 libx264 的 FFmpeg，样片仅在本地生成。
+
+```sh
+cmake --build build --target test-canvas-pixels test-screen-nal test-screen-stop \
+  test-audio-reorder test-touch-command test-receiver-touch fake_phone
+ctest --test-dir build -R '^(canvas-pixels|screen-nal|screen-stop|audio-reorder|touch-command|media-service)$' --output-on-failure
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 2 -c:v libx264 -preset veryfast \
+  -pix_fmt yuv420p -g 30 -bf 0 -f h264 build/sample.h264
+python3 tests/test_video_pacing.py build/tests/bin build/sample.h264
+timeout 90s python3 tests/test_first_frame.py build/tests/bin build/sample.h264
+```
+
+帧率看接收器的 `submitted_fps`，解码完成到提交的平均耗时看 `mean_decode_to_submit_ms`。首帧测试取 5 轮中位数，依次输出接收器启动到读完等待页、首次启动模拟发送端到读完视频首帧、重连时启动模拟发送端到读完视频首帧的毫秒数。回环测试不包含实际显示器和无线网络的延迟。
+
 ### 全屏、设置按钮和调试框同步闪烁
 
 QtCar 通过 XDamage 监听 AllPlay 窗口。旧版逐次把视频、按钮和调试框画到窗口，宿主在第一次更新后取图就会看到三者同时消失。只检查绘制结束后的截图容易漏掉这个中间状态。

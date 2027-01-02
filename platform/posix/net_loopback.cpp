@@ -99,6 +99,11 @@ public:
         return true;
     }
 
+    void interruptIo() override
+    {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+    }
+
     void close() override
     {
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }

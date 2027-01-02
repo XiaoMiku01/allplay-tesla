@@ -38,6 +38,11 @@ add_test(NAME receiver-check COMMAND carplay-allplay --check)
 allplay_test(vaapi-device test_vaapi_device.cpp)
 target_link_libraries(test-vaapi-device PRIVATE native_video)
 target_link_options(test-vaapi-device PRIVATE -Wl,--wrap=readlink -Wl,--wrap=__readlink_chk)
+# Exercise the receiver's Canvas without linking the unused service entry point.
+allplay_test(canvas-pixels test_canvas_pixels.cpp)
+target_compile_options(test-canvas-pixels PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(test-canvas-pixels PRIVATE -Wl,--gc-sections)
+target_link_libraries(test-canvas-pixels PRIVATE app_icon native_video PkgConfig::CAIRO)
 allplay_test(screen-negotiation test_screen_negotiation.cpp)
 target_link_libraries(test-screen-negotiation PRIVATE allplay_core)
 allplay_test(screen-decoder test_screen_decoder.cpp)
@@ -97,7 +102,8 @@ endforeach()
 
 allplay_test(audio-route test_audio_route.cpp)
 target_link_libraries(test-audio-route PRIVATE allplay_audio)
-foreach(name IN ITEMS event-controls location route-guidance iap_tunnel tunnel_link
+foreach(name IN ITEMS screen-nal screen-stop audio-reorder touch-command
+                      event-controls location route-guidance iap_tunnel tunnel_link
                       iap_projection iap_plist iap_event park_diagnostics park_classic park_session)
     string(REPLACE "-" "_" source "${name}")
     allplay_test(${name} test_${source}.cpp)

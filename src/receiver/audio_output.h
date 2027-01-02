@@ -5,6 +5,15 @@
 #include <chrono>
 #include <memory>
 
+namespace allplay {
+// One iPhone AAC burst is 18 blocks (~384 ms at 48 kHz). Require both a full
+// burst and enough resampled frames. Keep the timed jitter margin on recovery.
+inline bool audioPrebufferReady(bool music, bool initial, size_t blocks, size_t frames) {
+    if (!music) return frames >= 3840;
+    return initial && blocks >= 18 && frames >= 18 * 1024;
+}
+} // namespace allplay
+
 // The navigation PCM itself stays enabled even when no prompt is playing.
 // Bridge short gaps between consecutive 101 streams on the volume test page.
 class PromptActivity {

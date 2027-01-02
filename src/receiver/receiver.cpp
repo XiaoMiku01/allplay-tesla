@@ -26,6 +26,7 @@
 #include "posix/posix.h"
 extern "C" {
 #include <libswscale/swscale.h>
+#include <libavutil/opt.h>
 }
 
 #include <algorithm>
@@ -287,7 +288,52 @@ struct Canvas {
     Rect image;
     int sourceWidth = 0, sourceHeight = 0;
     int sourceFormat = AV_PIX_FMT_NONE;
-    ~Canvas() { sws_freeContext(scaler); }
+    Page cachedStatus = Page::Video; // Sentinel: the pixel buffer has no status page.
+    AVFrame* target = nullptr;
+    ~Canvas() { sws_freeContext(scaler); av_frame_free(&target); }
+
+    // Only the full-sized software path needs this. VAAPI direct presentation
+    // bypasses Canvas. Use FFmpeg's own slice threads and keep bilinear output.
+    bool parallelScale(uint8_t* pixels) {
+        constexpr int w = nativeContent.w, h = nativeContent.h;
+        if (image.w != w || image.h != h ||
+            (sourceFormat != AV_PIX_FMT_YUV420P && sourceFormat != AV_PIX_FMT_NV12))
+            return false;
+        const char* mode = std::getenv("ALLPLAY_SCALE_THREADS");
+        int threads = 3;
+        if (mode && mode[0] >= '1' && mode[0] <= '4' && !mode[1]) threads = mode[0] - '0';
+        if (threads == 1) return false;
+        scaler = sws_alloc_context();
+        auto set = [&](const char* key, int value) {
+            return av_opt_set_int(scaler, key, value, 0) >= 0;
+        };
+        if (!scaler || !set("srcw", sourceWidth) || !set("srch", sourceHeight) ||
+            !set("src_format", sourceFormat) || !set("dstw", w) || !set("dsth", h) ||
+            !set("dst_format", AV_PIX_FMT_BGR0) || !set("sws_flags", SWS_BILINEAR) ||
+            !set("threads", threads) || sws_init_context(scaler, nullptr, nullptr) < 0)
+            return false;
+        target = av_frame_alloc();
+        if (!target) return false;
+        // bytes is fixed-size for the lifetime of this Canvas. The header
+        // stays outside FFmpeg's buffer and sws_scale_frame joins all slices.
+        target->buf[0] = av_buffer_create(pixels, size_t(w)*h*4, [](void*, uint8_t*) {}, nullptr, 0);
+        if (!target->buf[0]) return false;
+        target->format = AV_PIX_FMT_BGR0;
+        target->width = w;
+        target->height = h;
+        target->data[0] = pixels;
+        target->linesize[0] = w*4;
+        return true;
+    }
+
+    bool serialScale() {
+        sws_freeContext(scaler);
+        av_frame_free(&target);
+        scaler = sws_getContext(sourceWidth, sourceHeight, AVPixelFormat(sourceFormat),
+                                image.w, image.h, AV_PIX_FMT_BGR0, SWS_BILINEAR,
+                                nullptr, nullptr, nullptr);
+        return scaler != nullptr;
+    }
 
     bool render(Page page, const AVFrame* f, bool split, uint32_t flags) {
         constexpr int width = nativeContent.w, height = nativeContent.h;
@@ -298,6 +344,9 @@ struct Canvas {
         image = {};
         uint8_t* pixels = bytes.data()+4;
         if (page != Page::Video) {
+            // The header above can change independently. Reuse only the pixels
+            // when reopening a viewer or sending an unchanged status heartbeat.
+            if (page == cachedStatus) return true;
             auto* surface = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_RGB24,
                                                                  width, height, width*4);
             auto* c = cairo_create(surface);
@@ -306,27 +355,33 @@ struct Canvas {
             cairo_destroy(c);
             cairo_surface_flush(surface);
             cairo_surface_destroy(surface);
+            cachedStatus = ok ? page : Page::Video;
             return ok;
         }
+        const bool afterStatus = cachedStatus != Page::Video;
+        cachedStatus = Page::Video;
         if (!f || f->width <= 0 || f->height <= 0) return false;
         image = compactFrame(*f) ? Rect{0, 0, f->width, f->height} : fitPhoneVideo(*f);
-        if (image.w != width || image.h != height)
+        const bool changed = !scaler || sourceWidth != f->width ||
+                             sourceHeight != f->height || sourceFormat != f->format;
+        // Letterbox pixels stay black until a resize or a status page overwrites them.
+        if ((changed || afterStatus) && (image.w != width || image.h != height))
             std::memset(pixels, 0, bytes.size() - 4);
-        if (!scaler || sourceWidth != f->width || sourceHeight != f->height ||
-            sourceFormat != f->format) {
+        if (changed) {
             sourceWidth = f->width;
             sourceHeight = f->height;
             sourceFormat = f->format;
-            scaler = sws_getCachedContext(scaler, sourceWidth, sourceHeight, AVPixelFormat(sourceFormat),
-                                          image.w, image.h, AV_PIX_FMT_BGR0, SWS_BILINEAR,
-                                          nullptr, nullptr, nullptr);
-            if (!scaler) return false;
+            sws_freeContext(scaler);
+            scaler = nullptr;
+            av_frame_free(&target);
+            if (!parallelScale(pixels) && !serialScale()) return false;
             std::fprintf(stderr, "AllPlay video source=%dx%d content=%dx%d+%d+%d\n",
                          sourceWidth, sourceHeight, image.w, image.h, image.x, image.y);
         }
         uint8_t* out[4] = {pixels + (image.y*width + image.x)*4};
         int stride[4] = {width*4};
-        if (sws_scale(scaler, f->data, f->linesize, 0, f->height, out, stride) != image.h)
+        if (target && sws_scale_frame(scaler, target, f) < 0 && !serialScale()) return false;
+        if (!target && sws_scale(scaler, f->data, f->linesize, 0, f->height, out, stride) != image.h)
             return false;
         // The viewer already mapped both touch slots into the full HID space.
         if (split) image = nativeContent;

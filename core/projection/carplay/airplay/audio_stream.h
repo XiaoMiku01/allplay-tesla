@@ -14,6 +14,7 @@
 //                       "DataStream-Output-Encryption-Key", 32) (same derivation as the screen stream)
 #pragma once
 
+#include "airplay/audio_reorder.h"
 #include "airplay/audio_uplink.h"
 #include "port/media.h"
 #include "port/udp.h"
@@ -23,7 +24,6 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -83,13 +83,7 @@ private:
     std::atomic<bool> stop_{false};
     std::thread thread_;
 
-    // Reorder state (accessed only by the run thread)
-    struct Pkt { std::vector<uint8_t> payload; uint32_t sample = 0; };
-    std::map<uint64_t, Pkt> pending_;   // extended sequence number -> packet
-    uint64_t nextSeq_ = 0;              // next extended sequence number to emit
-    uint16_t lastRaw_ = 0;              // previous raw sequence number (for wraparound/reorder delta)
-    uint64_t lastExt_ = 0;
-    bool     haveSeq_ = false;
+    AudioReorder reorder_; // Only accessed by the RTP thread.
 };
 
 }  // namespace core::airplay
