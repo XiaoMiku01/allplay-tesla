@@ -70,6 +70,38 @@ struct Checks {
         render(Page::Video, frame.get(), split, CARPLAY_DECODE_SOFTWARE);
     }
 };
+
+void workerFrames() {
+    const int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) std::abort();
+    unsetenv("ALLPLAY_SYNC_RENDER");
+    setenv("ALLPLAY_SCALE_THREADS", "4", 1);
+    Canvas canvas;
+    {
+        CanvasWorker worker(canvas, fd);
+        for (int i = 0; i < 6; ++i) {
+            const bool split = i % 2;
+            auto input = picture(split ? 1188 : 1280, split ? 1028 : 720,
+                                 i % 3 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P, i);
+            Canvas reference;
+            if (!reference.render(Page::Video, input.get(), split, CARPLAY_DECODE_SOFTWARE) ||
+                !worker.start(input, split, CARPLAY_DECODE_SOFTWARE)) std::abort();
+            input.reset(); // The worker keeps the frame alive through conversion.
+            pollfd done{fd, POLLIN, 0};
+            eventfd_t count;
+            if (poll(&done, 1, 5000) != 1 || eventfd_read(fd, &count) || count != 1 ||
+                worker.status() != CanvasWorker::Status::Ready || canvas.offset ||
+                canvas.bytes != reference.bytes) std::abort();
+        }
+        // Destruction must join an outstanding conversion before releasing the canvas.
+        if (!worker.start(picture(1280, 720, AV_PIX_FMT_NV12, 9), false, 0)) std::abort();
+    }
+    setenv("ALLPLAY_SYNC_RENDER", "1", 1);
+    CanvasWorker sync(canvas, fd);
+    if (sync.start(picture(1280, 720, AV_PIX_FMT_NV12, 10), false, 0)) std::abort();
+    close(fd);
+    std::puts("PASS asynchronous canvas ownership, reuse, shutdown and synchronous override");
+}
 } // namespace
 
 int main() {
@@ -94,4 +126,5 @@ int main() {
     }
     std::printf("PASS %d Canvas renders x 1/2/3/4 threads, all headers and pixels byte-identical\n",
                 test.steps);
+    workerFrames();
 }

@@ -51,14 +51,18 @@ class VideoPacing {
         const int64_t target = predicted + jitter;
         // Leave headroom for a slow GPU or pipe. Never build a standing queue
         // just to smooth input when the last output already took a full tick.
-        const int64_t budget = second / hz - outputCost - 2000;
+        const int64_t reserve = outputCost + 2000;
+        const int64_t budget = second / hz - reserve;
         if (budget <= 0) return decoded;
         if (synced(now)) {
             // Merge jitter correction and scanout alignment into ONE deadline.
             // Never defer a late picture past an imminent refresh for smoothing.
             const int64_t next = blank + (((now - blank) * hz / second + 1) * second + hz/2) / hz;
             const auto slot = nearestTick(blank - lead, target);
-            return std::min({slot, next - lead, decoded + std::min(budget, maxSyncWait)});
+            // Keep a stable phase, but leave enough of this particular tick
+            // for the measured output cost and compositor headroom.
+            const auto latest = next - std::max(lead, reserve);
+            return std::min({slot, latest, decoded + std::min(budget, maxSyncWait)});
         }
         // No display clock (including the software/pipe path). Preserve slower,
         // non-divisor PTS cadences instead of rounding 25 ms to 16 or 33 ms.

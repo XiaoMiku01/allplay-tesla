@@ -33,6 +33,7 @@ extern "C" {
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,8 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <fcntl.h>
 #include <poll.h>
@@ -389,6 +392,76 @@ struct Canvas {
     }
 };
 
+// Only the pump writes to the viewer. Lend its single canvas to one worker
+// while scaling, so the pump can still forward HID reports. Do not queue more
+// pictures here: the decoder already retains the most recent picture.
+class CanvasWorker {
+    Canvas& canvas;
+    const int wake;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::thread thread;
+    Frame frame;
+    bool split = false, stop = false, ok = false;
+    uint32_t flags = 0;
+    bool enabled = !pipeFlagEnabled("ALLPLAY_SYNC_RENDER");
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            ready.wait(lock, [&] { return stop || frame; });
+            if (stop) return;
+            // A nonempty frame grants exclusive access to the canvas. The
+            // pump must observe completion under this mutex before using it.
+            lock.unlock();
+            const bool rendered = canvas.render(Page::Video, frame.get(), split, flags);
+            lock.lock();
+            ok = rendered;
+            frame.reset();
+            eventfd_write(wake, 1);
+        }
+    }
+
+public:
+    CanvasWorker(Canvas& target, int fd) : canvas(target), wake(fd) {}
+    ~CanvasWorker() {
+        if (!thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        ready.notify_one();
+        thread.join();
+    }
+
+    bool start(const Frame& picture, bool narrow, uint32_t tags) {
+        if (!enabled) return false;
+        if (!thread.joinable()) {
+            try {
+                thread = std::thread(&CanvasWorker::run, this);
+            } catch (const std::system_error&) {
+                enabled = false;
+                return false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            frame = picture;
+            split = narrow;
+            flags = tags;
+        }
+        ready.notify_one();
+        return true;
+    }
+
+    enum class Status { Busy, Ready, Failed };
+    Status status() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (frame) return Status::Busy;
+        return ok ? Status::Ready : Status::Failed;
+    }
+};
+
 struct ViewAreas {
     bool requested = false, sent = false;
     bool active = false, sawSplitGeometry = false, ackSplit = false;
@@ -498,14 +571,16 @@ struct Pump {
     int64_t arrival = 0, outputStart = 0, pipeStart = 0;
     ViewAreas areas{};
     Canvas canvas{};
+    CanvasWorker worker{canvas, video.ready};
+    bool scaling = false;
     std::string input{};
     unsigned layout = 1, rendering = 0;
     Page rendered = Page::Waiting;
     bool renderedSplit = false;
-    uint64_t frame = 0, first = 0, written = 0;
+    uint64_t frame = 0, submitted = 0, first = 0, written = 0;
     long long age = 0;
     Clock::time_point refresh{}, decoded{};
-    bool measure = false;
+    bool measure = false, timed = false;
 
     ~Pump() { touch.reset(rx); }
 
@@ -516,6 +591,8 @@ struct Pump {
     long long sampleAge = 0;
     void reportFrame(const NativeVideo::Timings* gpu) {
         const auto now = Clock::now();
+        submitted = frame;
+        if (timed) ++metrics.ptsFrames;
         metrics.submit(arrival, micros(decoded), outputStart, micros(now), gpu, pipeStart);
         pacer.submitted(micros(now) - outputStart);
         ++written;
@@ -604,7 +681,8 @@ struct Pump {
 #endif
         input.clear();
         rawTiming = measure = false;
-        canvas.offset = canvas.bytes.size(); // Never resume a partial frame on a new stream.
+        // An outstanding render is discarded on completion by the layout check.
+        if (!scaling) canvas.offset = canvas.bytes.size();
         ++layout;
     }
 
@@ -658,9 +736,26 @@ struct Pump {
                 ++layout;
             }
             if (page != Page::Video) touch.reset(rx);
+            if (scaling) {
+                const auto result = worker.status();
+                if (result == CanvasWorker::Status::Failed) {
+                    std::fputs("Cannot render AllPlay frame\n", stderr);
+                    return 1;
+                }
+                if (result == CanvasWorker::Status::Ready) {
+                    scaling = false;
+                    pipeStart = micros(Clock::now());
+                    // A new viewer, source or layout may have arrived mid-scale.
+                    if (rendering != layout || page != rendered || split != renderedSplit) {
+                        canvas.offset = canvas.bytes.size();
+                        measure = false;
+                    }
+                }
+            }
             int64_t wake = 0;
-            if ((!service || peer >= 0) && canvas.offset == canvas.bytes.size()) {
-                const bool fresh = page == Page::Video && frame != pic.number;
+            if (!scaling && (!service || peer >= 0) && canvas.offset == canvas.bytes.size()) {
+                // A layout change may discard a conversion before the first byte.
+                const bool fresh = page == Page::Video && submitted != pic.number;
                 const bool redraw = rendered != page || rendering != layout;
                 if (redraw) pacer.reset();
                 if (pacing && fresh) {
@@ -688,7 +783,7 @@ struct Pump {
                         frame = pic.number;
                         decoded = pic.decoded;
                         arrival = allplay::FfmpegVideoDecoder::arrivalUs(pic.frame.get());
-                        if (pic.frame->pts >= 0) ++metrics.ptsFrames;
+                        timed = pic.frame->pts >= 0;
                         outputStart = micros(Clock::now());
                     }
                     measure = fresh;
@@ -719,11 +814,14 @@ struct Pump {
                             flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
                             if (codecTags) flags |= pic.codec;
                         }
-                        if (!canvas.render(page, pic.frame.get(), split, flags)) {
-                            std::fputs("Cannot render AllPlay frame\n", stderr);
-                            return 1;
+                        scaling = page == Page::Video && !hardware && worker.start(pic.frame, split, flags);
+                        if (!scaling) {
+                            if (!canvas.render(page, pic.frame.get(), split, flags)) {
+                                std::fputs("Cannot render AllPlay frame\n", stderr);
+                                return 1;
+                            }
+                            pipeStart = micros(Clock::now());
                         }
-                        pipeStart = micros(Clock::now());
                     }
                 }
             }
@@ -731,7 +829,7 @@ struct Pump {
             // Never replace a partly written frame. Keep consuming input while the
             // pipe is full, and pick up only the newest AVFrame at the next boundary.
             pollfd fds[] = {{service ? peer : 0, POLLIN, 0}, {video.ready, POLLIN, 0},
-                            {service ? peer : 1, short(canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0},
+                            {service ? peer : 1, short(!scaling && canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0},
                             {service ? STDIN_FILENO : -1, POLLIN, 0}};
             // A frame deadline only shortens the existing poll. HID always
             // wakes it, and a new decode replaces the pending picture.

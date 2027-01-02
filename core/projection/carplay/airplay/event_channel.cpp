@@ -398,6 +398,8 @@ void EventChannel::run()
     while (!stop_.load()) {
         auto s = listener_->accept(200);
         if (!s) continue;
+        // A new HID report should not wait for the previous small packet's ACK.
+        s->enableNoDelay();
         LOG_INFO("Event channel: phone connected");
 
         {
