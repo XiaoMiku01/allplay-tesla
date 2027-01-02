@@ -78,7 +78,7 @@ void workerFrames() {
     setenv("ALLPLAY_SCALE_THREADS", "4", 1);
     Canvas canvas;
     {
-        CanvasWorker worker(canvas, fd);
+        FrameWorker worker(canvas, fd);
         for (int i = 0; i < 6; ++i) {
             const bool split = i % 2;
             auto input = picture(split ? 1188 : 1280, split ? 1028 : 720,
@@ -90,14 +90,14 @@ void workerFrames() {
             pollfd done{fd, POLLIN, 0};
             eventfd_t count;
             if (poll(&done, 1, 5000) != 1 || eventfd_read(fd, &count) || count != 1 ||
-                worker.status() != CanvasWorker::Status::Ready || canvas.offset ||
+                worker.status() != FrameWorker::Status::Ready || canvas.offset ||
                 canvas.bytes != reference.bytes) std::abort();
         }
         // Destruction must join an outstanding conversion before releasing the canvas.
         if (!worker.start(picture(1280, 720, AV_PIX_FMT_NV12, 9), false, 0)) std::abort();
     }
     setenv("ALLPLAY_SYNC_RENDER", "1", 1);
-    CanvasWorker sync(canvas, fd);
+    FrameWorker sync(canvas, fd);
     if (sync.start(picture(1280, 720, AV_PIX_FMT_NV12, 10), false, 0)) std::abort();
     close(fd);
     std::puts("PASS asynchronous canvas ownership, reuse, shutdown and synchronous override");

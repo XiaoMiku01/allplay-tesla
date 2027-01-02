@@ -22,6 +22,7 @@ allplay_test(update-prompt test_update_prompt.cpp)
 add_test(NAME install-identity COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/test_install_identity.py"
     "${CMAKE_COMMAND}")
 allplay_test(view-stats test_view_stats.c)
+allplay_test(direct-frame test_direct_frame.c)
 allplay_test(receiver-status test_receiver_status.cpp)
 allplay_test(log-limit test_log_limit.c)
 allplay_test(adapter-address test_adapter_address.cpp

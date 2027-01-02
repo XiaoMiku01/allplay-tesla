@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <unistd.h>
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -16,7 +17,10 @@ constexpr auto mesa = "Mesa Gallium driver 23.0 for AMD Radeon (radeonsi, ...)";
 constexpr auto i965 = "Intel i965 driver for Intel(R) Broxton - 2.4.1";
 constexpr auto iHD = "Intel iHD driver for Intel(R) Gen Graphics - 23.4.3";
 const char *driver = nullptr, *vendor = nullptr;
-int opened = 0, active = 0, presents = 0;
+int opened = 0, active = 0, presents = 0, waits = 0;
+bool failWait = false, allowPut = false;
+int notifications = 0;
+const auto presenter = std::this_thread::get_id();
 enum class Hevc { Absent, EncodeOnly, Decode };
 Hevc hevc = Hevc::Absent;
 }
@@ -76,12 +80,25 @@ VAStatus vaQueryConfigEntrypoints(VADisplay, VAProfile profile, VAEntrypoint *en
     *n = hevc == Hevc::Decode ? 2 : 1;
     return VA_STATUS_SUCCESS;
 }
-VAStatus vaSyncSurface(VADisplay, VASurfaceID) { return VA_STATUS_SUCCESS; }
+VAStatus vaSyncSurface(VADisplay, VASurfaceID) {
+    ++waits;
+    return failWait ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+}
 VAStatus vaPutSurface(VADisplay, VASurfaceID, Drawable, short, short, unsigned short,
                       unsigned short, short, short, unsigned short, unsigned short,
                       VARectangle *, unsigned, unsigned) {
+    assert(std::this_thread::get_id() == presenter);
     ++presents;
-    return VA_STATUS_ERROR_UNIMPLEMENTED;
+    return allowPut ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+Status XSendEvent(Display *, Window target, Bool, long, XEvent *event) {
+    assert(std::this_thread::get_id() == presenter);
+    const auto& msg = event->xclient;
+    assert(target == 2 && msg.window == target && msg.type == ClientMessage && msg.format == 32);
+    assert(msg.data.l[0] == 3 && msg.data.l[1] == 1 && msg.data.l[2] == 0);
+    assert(msg.data.l[3] == (CARPLAY_DIRECT_CLOCK | CARPLAY_CODEC_H264) && msg.data.l[4] == 1234);
+    ++notifications;
+    return 1;
 }
 }
 
@@ -126,7 +143,36 @@ int main() {
     frame.height = 1080;
     assert(!output.present(&frame, true, false));
     assert(!output.present(&frame, true, false));
-    assert(presents == 1 && output.device() && output.supportsHevc());
+    assert(presents == 1 && waits == 1 && output.device() && output.supportsHevc());
+    NativeVideo::SurfaceWait sync;
+    assert(!output.prepareWait(&frame, sync)); // No viewer after the failed presentation.
+
+    allowPut = true;
+    auto exercise = [&](bool replace, bool fail, bool detach) {
+        NativeVideo direct(1920, 1080);
+        assert(direct.attach(2, 3));
+        const int previousWaits = waits, previousPuts = presents, previousEvents = notifications;
+        failWait = fail;
+        assert(direct.prepareWait(&frame, sync));
+        std::thread worker([&] { sync.run(); });
+        if (detach) direct.detach();
+        worker.join();
+        assert(waits == previousWaits + 1);
+        AVFrame other = frame;
+        other.data[3] = reinterpret_cast<uint8_t*>(uintptr_t(1));
+        // A matching result is consumed once. Another picture must wait for
+        // its own surface, and a stale or failed one must not hit vaPutSurface.
+        const bool visible = !detach && !fail;
+        assert(direct.present(replace ? &other : &frame, true, false, 1234, nullptr,
+                              CARPLAY_CODEC_H264, &sync) == visible);
+        assert(notifications == previousEvents + int(visible));
+        assert(waits == previousWaits + 1 + int(replace));
+        assert(presents == previousPuts + int(!detach && !fail));
+    };
+    exercise(false, false, false);
+    exercise(true, false, false);
+    exercise(false, true, false);
+    exercise(false, false, true);
     setenv("ALLPLAY_RENDER", "download", 1);
     NativeVideo download(1920, 1080);
     assert(download.device() && download.supportsHevc() && !download.attach(2, 3));

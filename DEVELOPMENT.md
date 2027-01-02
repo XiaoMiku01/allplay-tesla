@@ -668,11 +668,15 @@ python3 tests/test_allplay_gpu.py --wide --hevc build/tests/hevc.bin
 ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 ```
 
-### CarPlay 软件渲染和首帧测试
+### CarPlay 直显、软件渲染和触控测试
+
+VA-API 直显时，接收器把 `vaSyncSurface` 交给工作线程，在等待解码完成时继续处理触控。只保留一张正在等待的画面，窗口、布局或视频源切换后丢弃过期结果。`vaPutSurface`、X11 同步和画面通知仍在主循环执行。设置 `ALLPLAY_SYNC_RENDER=1` 可同时恢复同步等待和同步软件缩放。
+
+显示端只合并 Xlib 队列中相邻、指向同一共享 Pixmap 且布局和编码标记相同的新画面通知。遇到输入、心跳或布局切换时按原顺序处理。Xlib 已经缓存了事件时，主循环仍轮询其他输入，但不休眠。
 
 接收器把 YUV420P 或 NV12 画面缩放到完整的 1920×1080 画布时，默认使用 3 个 FFmpeg 线程。可在启动接收器前设置 `ALLPLAY_SCALE_THREADS=1` 切回单线程，或设置为 `2`、`3`、`4` 比较不同负载。带黑边的画面和紧凑布局沿用单线程。多线程初始化或转换失败时回退到单线程。VA-API 直显不经过这一步。
 
-软件解码的画面交给单独的线程缩放，主循环同时接收和转发触控。缩放期间只保留一张待输出画布，下一帧直接取解码器的最新画面。更换显示端时丢弃旧画布，防止新连接读到上一帧的尾部。设置 `ALLPLAY_SYNC_RENDER=1` 可在主循环同步缩放，便于对照。触控事件连接启用 `TCP_NODELAY`，手势顺序和两个触点的编号保持不变。
+软件解码的画面交给单独的线程缩放，主循环同时接收和转发触控。缩放期间只保留一张待输出画布，下一帧直接取解码器的最新画面。更换显示端时丢弃旧画布，防止新连接读到上一帧的尾部。触控事件连接启用 `TCP_NODELAY`，手势顺序和两个触点的编号保持不变。
 
 有显示时钟时，接收器根据最近的输出耗时收紧等待上限，给下一次刷新至少预留 7.5 ms。如果输出较慢，则按估算耗时再加 2 ms 预留。已来不及的帧直接提交。
 
@@ -682,8 +686,8 @@ ALLPLAY_RENDER=download ./test-native-video --wide --hevc hevc.bin
 
 ```sh
 cmake --build build --target test-canvas-pixels test-screen-nal test-screen-stop \
-  test-audio-reorder test-touch-command test-receiver-touch fake_phone
-ctest --test-dir build -R '^(canvas-pixels|screen-nal|screen-stop|audio-reorder|touch-command|media-service)$' --output-on-failure
+  test-audio-reorder test-touch-command test-receiver-touch fake_phone test-vaapi-device test-direct-frame
+ctest --test-dir build -R '^(canvas-pixels|screen-nal|screen-stop|audio-reorder|touch-command|media-service|vaapi-device|direct-frame)$' --output-on-failure
 ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 2 -c:v libx264 -preset veryfast \
   -pix_fmt yuv420p -g 30 -bf 0 -f h264 build/sample.h264
 python3 tests/test_video_pacing.py build/tests/bin build/sample.h264
@@ -694,6 +698,14 @@ timeout 35s python3 tests/test_drag_latency.py build/tests/bin build/sample.h264
 帧率看接收器的 `submitted_fps`，解码完成到提交的平均耗时看 `mean_decode_to_submit_ms`。首帧测试取 5 轮中位数，依次输出接收器启动到读完等待页、首次启动模拟发送端到读完视频首帧、重连时启动模拟发送端到读完视频首帧的毫秒数。回环测试不包含实际显示器和无线网络的延迟。
 
 拖动测试在 60 fps 回放期间通过本地套接字读完每张 1080p 画面，同时以 120 Hz 发送 480 个触控事件，逐个核对顺序和坐标。`hid_ms` 从写入触控指令前计到测试程序读到模拟手机的触控日志，包含线程调度和日志传输。`gap_ms` 记录相邻两张完整新画面的时间间隔。两项都输出中位数、P95、P99 和最大值。
+
+按 [test_touch_feedback.py](tests/test_touch_feedback.py) 文件开头的 FFmpeg 命令生成带标记的样片，再运行以下命令。
+
+```sh
+timeout 40s python3 tests/test_touch_feedback.py build/tests/bin feedback.h264
+```
+
+每次点击先核对模拟手机收到的按下和抬起坐标，再触发标记闪现。计时到接收器输出第一张包含新标记的完整画面，共 48 次。结果包含测试程序转发、模拟手机发送、解码、缩放和管道读取。此项使用软件回环，无法测量手机端界面绘制、无线传输和屏幕实际显示。直显测试用模拟的 VA 和 X11 接口检查等待、画面通知和断开处理，真实驱动仍需按上面的硬件测试验证。
 
 ### 全屏、设置按钮和调试框同步闪烁
 

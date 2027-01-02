@@ -20,6 +20,7 @@
 #include <unistd.h>
 #define CARPLAY_CONTROLS_CAIRO
 #include "carplay_controls.h"
+#include "direct_frame.h"
 #include "layout_preferences.h"
 #include "park_channel.h"
 #include "settings.h"
@@ -1192,12 +1193,14 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
                 if (direct && v->ready && ev.xclient.message_type == direct &&
                     (uint32_t)m[0] == v->frame) {
                     if (m[2] != 0 && !(m[2] == 1 && v->video.w == WIDE)) break;
+                    bool compact = m[2] == 1;
+                    if (v->direct_video && compact == v->compact && !hidden_reason(v) &&
+                        direct_frame_superseded(d, &ev.xclient)) break;
                     status_page(v, false);
                     v->direct_video = true;
                     v->decoder = CARPLAY_DECODE_HARDWARE; // Direct pixmaps require a VAAPI frame.
                     v->codec = carplay_frame_codec(m[3]);
                     v->await_remap_frame = false;
-                    bool compact = m[2] == 1;
                     bool area_changed = compact != v->compact;
                     if (area_changed) native_area(v, compact);
                     // The receiver has synchronized its writes to this pixmap.
@@ -1279,7 +1282,7 @@ static int run(View *v, Atom close_atom, Atom protocols, Atom input) {
 #ifdef ALLPLAY_PRESENT_CLOCK
         fds[2].fd = v->clock.connection ? xcb_get_file_descriptor(v->clock.connection) : -1;
 #endif
-        if (poll(fds, sizeof fds / sizeof *fds, timeout) < 0) {
+        if (poll(fds, sizeof fds / sizeof *fds, view_poll_timeout(d, timeout)) < 0) {
             if (errno == EINTR) continue;
             perror("poll");
             return 1;

@@ -392,16 +392,17 @@ struct Canvas {
     }
 };
 
-// Only the pump writes to the viewer. Lend its single canvas to one worker
-// while scaling, so the pump can still forward HID reports. Do not queue more
-// pictures here: the decoder already retains the most recent picture.
-class CanvasWorker {
+// Only the pump writes to the viewer. Its single worker either scales a raw
+// picture or waits for a VA surface. No X calls or additional frame queue:
+// the decoder already retains the most recent picture.
+class FrameWorker {
     Canvas& canvas;
     const int wake;
     std::mutex mutex;
     std::condition_variable ready;
     std::thread thread;
     Frame frame;
+    NativeVideo::SurfaceWait* surface = nullptr;
     bool split = false, stop = false, ok = false;
     uint32_t flags = 0;
     bool enabled = !pipeFlagEnabled("ALLPLAY_SYNC_RENDER");
@@ -411,10 +412,12 @@ class CanvasWorker {
         while (true) {
             ready.wait(lock, [&] { return stop || frame; });
             if (stop) return;
-            // A nonempty frame grants exclusive access to the canvas. The
-            // pump must observe completion under this mutex before using it.
+            // The pump grants exclusive access until it observes completion
+            // under this mutex. The frame pins the decoder surface throughout.
             lock.unlock();
-            const bool rendered = canvas.render(Page::Video, frame.get(), split, flags);
+            bool rendered = true;
+            if (surface) surface->run();
+            else rendered = canvas.render(Page::Video, frame.get(), split, flags);
             lock.lock();
             ok = rendered;
             frame.reset();
@@ -423,8 +426,8 @@ class CanvasWorker {
     }
 
 public:
-    CanvasWorker(Canvas& target, int fd) : canvas(target), wake(fd) {}
-    ~CanvasWorker() {
+    FrameWorker(Canvas& target, int fd) : canvas(target), wake(fd) {}
+    ~FrameWorker() {
         if (!thread.joinable()) return;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -434,11 +437,12 @@ public:
         thread.join();
     }
 
-    bool start(const Frame& picture, bool narrow, uint32_t tags) {
+    bool start(const Frame& picture, bool narrow, uint32_t tags,
+               NativeVideo::SurfaceWait* wait = nullptr) {
         if (!enabled) return false;
         if (!thread.joinable()) {
             try {
-                thread = std::thread(&CanvasWorker::run, this);
+                thread = std::thread(&FrameWorker::run, this);
             } catch (const std::system_error&) {
                 enabled = false;
                 return false;
@@ -447,6 +451,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex);
             frame = picture;
+            surface = wait;
             split = narrow;
             flags = tags;
         }
@@ -571,8 +576,11 @@ struct Pump {
     int64_t arrival = 0, outputStart = 0, pipeStart = 0;
     ViewAreas areas{};
     Canvas canvas{};
-    CanvasWorker worker{canvas, video.ready};
-    bool scaling = false;
+    // Worker is destroyed first and joins before these borrowed objects go away.
+    NativeVideo::SurfaceWait surfaceWait{};
+    Picture pendingGpu{};
+    FrameWorker worker{canvas, video.ready};
+    bool preparing = false;
     std::string input{};
     unsigned layout = 1, rendering = 0;
     Page rendered = Page::Waiting;
@@ -672,6 +680,45 @@ struct Pump {
         }
     }
 
+    // Present and notify the viewer on its owning thread. Synchronous mode
+    // and failed VA presentations keep the same raw readback fallback.
+    enum class Output { Accepted, Resnapshot, Failed };
+    Output outputPicture(Picture& pic, Page page, bool fresh, bool split,
+                         const NativeVideo::SurfaceWait* wait = nullptr) {
+        const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
+        if (hardware) {
+            NativeVideo::Timings timings{};
+            if (output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec, wait)) {
+                touch.image = nativeContent;
+                if (fresh) reportFrame(&timings);
+                measure = false;
+                return Output::Accepted;
+            }
+            pacer.detach();
+            pic.frame = NativeVideo::download(pic.frame.get());
+            if (!pic.frame) {
+                std::fputs("VAAPI readback failed, requesting software decode\n", stderr);
+                video.requestSoftware(pic.source);
+                measure = false;
+                return Output::Resnapshot;
+            }
+        }
+        uint32_t flags = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
+                         rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
+        if (decoderTags && page == Page::Video) {
+            flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
+            if (codecTags) flags |= pic.codec;
+        }
+        preparing = page == Page::Video && !hardware && worker.start(pic.frame, split, flags);
+        if (preparing) return Output::Accepted;
+        if (!canvas.render(page, pic.frame.get(), split, flags)) {
+            std::fputs("Cannot render AllPlay frame\n", stderr);
+            return Output::Failed;
+        }
+        pipeStart = micros(Clock::now());
+        return Output::Accepted;
+    }
+
     void detachView() {
         touch.reset(rx);
         output.detach();
@@ -682,7 +729,7 @@ struct Pump {
         input.clear();
         rawTiming = measure = false;
         // An outstanding render is discarded on completion by the layout check.
-        if (!scaling) canvas.offset = canvas.bytes.size();
+        if (!preparing) canvas.offset = canvas.bytes.size();
         ++layout;
     }
 
@@ -736,24 +783,34 @@ struct Pump {
                 ++layout;
             }
             if (page != Page::Video) touch.reset(rx);
-            if (scaling) {
+            if (preparing) {
                 const auto result = worker.status();
-                if (result == CanvasWorker::Status::Failed) {
+                if (result == FrameWorker::Status::Failed) {
                     std::fputs("Cannot render AllPlay frame\n", stderr);
                     return 1;
                 }
-                if (result == CanvasWorker::Status::Ready) {
-                    scaling = false;
-                    pipeStart = micros(Clock::now());
-                    // A new viewer, source or layout may have arrived mid-scale.
+                if (result == FrameWorker::Status::Ready) {
+                    preparing = false;
+                    // A new viewer, source or layout may have arrived while
+                    // waiting. Do not present the old surface on the new target.
                     if (rendering != layout || page != rendered || split != renderedSplit) {
                         canvas.offset = canvas.bytes.size();
                         measure = false;
+                    } else if (pendingGpu.frame) {
+                        const auto sent = outputPicture(pendingGpu, page, measure, split, &surfaceWait);
+                        if (sent == Output::Failed) return 1;
+                        if (sent == Output::Resnapshot) {
+                            pendingGpu = {};
+                            continue; // readback failed and invalidated this iteration's snapshot
+                        }
+                    } else {
+                        pipeStart = micros(Clock::now());
                     }
+                    pendingGpu = {};
                 }
             }
             int64_t wake = 0;
-            if (!scaling && (!service || peer >= 0) && canvas.offset == canvas.bytes.size()) {
+            if (!preparing && (!service || peer >= 0) && canvas.offset == canvas.bytes.size()) {
                 // A layout change may discard a conversion before the first byte.
                 const bool fresh = page == Page::Video && submitted != pic.number;
                 const bool redraw = rendered != page || rendering != layout;
@@ -790,38 +847,14 @@ struct Pump {
                     rendering = layout;
                     rendered = page;
                     refresh = Clock::now() + 2s; // Heartbeat on static video and waiting pages.
-                    const bool hardware = page == Page::Video && pic.frame->format == AV_PIX_FMT_VAAPI;
-                    NativeVideo::Timings timings{};
-                    if (hardware && output.present(pic.frame.get(), fresh, split, arrival, &timings, pic.codec)) {
-                        touch.image = nativeContent;
-                        if (fresh) reportFrame(&timings);
-                        measure = false;
+                    if (page == Page::Video && output.prepareWait(pic.frame.get(), surfaceWait) &&
+                        worker.start(pic.frame, split, 0, &surfaceWait)) {
+                        pendingGpu = std::move(pic);
+                        preparing = true;
                     } else {
-                        if (hardware) pacer.detach();
-                        // Use a complete raw frame until the viewer publishes its pixmap.
-                        if (hardware) {
-                            pic.frame = NativeVideo::download(pic.frame.get());
-                            if (!pic.frame) {
-                                std::fputs("VAAPI readback failed, requesting software decode\n", stderr);
-                                video.requestSoftware(pic.source);
-                                measure = false;
-                                continue;
-                            }
-                        }
-                        uint32_t flags = nativeTags && page != Page::Video ? CARPLAY_STATUS_FRAME :
-                                         rawTiming ? carplay_raw_timing(fresh, arrival) : 0;
-                        if (decoderTags && page == Page::Video) {
-                            flags |= hardware ? CARPLAY_DECODE_HARDWARE : CARPLAY_DECODE_SOFTWARE;
-                            if (codecTags) flags |= pic.codec;
-                        }
-                        scaling = page == Page::Video && !hardware && worker.start(pic.frame, split, flags);
-                        if (!scaling) {
-                            if (!canvas.render(page, pic.frame.get(), split, flags)) {
-                                std::fputs("Cannot render AllPlay frame\n", stderr);
-                                return 1;
-                            }
-                            pipeStart = micros(Clock::now());
-                        }
+                        const auto sent = outputPicture(pic, page, fresh, split);
+                        if (sent == Output::Failed) return 1;
+                        if (sent == Output::Resnapshot) continue;
                     }
                 }
             }
@@ -829,7 +862,7 @@ struct Pump {
             // Never replace a partly written frame. Keep consuming input while the
             // pipe is full, and pick up only the newest AVFrame at the next boundary.
             pollfd fds[] = {{service ? peer : 0, POLLIN, 0}, {video.ready, POLLIN, 0},
-                            {service ? peer : 1, short(!scaling && canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0},
+                            {service ? peer : 1, short(!preparing && canvas.offset < canvas.bytes.size() ? POLLOUT : 0), 0},
                             {service ? STDIN_FILENO : -1, POLLIN, 0}};
             // A frame deadline only shortens the existing poll. HID always
             // wakes it, and a new decode replaces the pending picture.
